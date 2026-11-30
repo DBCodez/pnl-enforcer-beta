@@ -95,7 +95,7 @@ Your API keys stay 100% local on your computer inside `C:\Users\<YourUsername>\e
 
 ## Step 4: Report Bugs, Share Safe Logs & Roll Back Updates (`🐞 Report Bug` & `📜 Logs ▾`)
 Real session logs from fellow traders are what make edge-case fixes fast and rock-solid:
-* **Built-In Bug Report (`🐞 Report Bug`) & Safe Logs (`📜 Logs ▾`):** Submit a bug report in one click or enable **`Auto-Share Daily Safe Logs`**. Every shared log is automatically scrubbed (`$[REDACTED]` account balances, `~` home paths, masked order IDs, and anonymous 6-char Tester ID) while preserving relative PnL ticks and guardrail events—with a **`🔍 Preview Safe Log`** button so you can inspect every line first.
+* **Built-In Bug Report (`🐞 Report Bug`) & Safe Logs (`📜 Logs ▾`):** Submit a bug report in one click or enable **`Auto-Share Daily Safe Logs`** (`OFF` by default). Every shared log automatically scrubs total account balances (`$[REDACTED]`), Windows user paths (`~`), account digits (`[Acct-1]`), and full order IDs while preserving traded symbols, share/contract sizes, fill prices, timestamps, relative PnL ticks, guardrail events, and a pseudonymous 6-char Tester ID—with a **`🔍 Preview Safe Log`** button so you can inspect every line first.
 * **1-Click Version Rollback (`📜 Logs ▾ -> ↺ Revert to Previous Version...`):** Every update automatically backs up your prior working `enforcer.py` and `CHANGELOG.md` as `.prev`. If a new build ever acts up, click **`↺ Revert to Previous Version...`** (available when flat with no active session lock/streak; restores code files while keeping your `~/enforcer_config.json` settings, tokens, and session baselines intact).
 
 ---

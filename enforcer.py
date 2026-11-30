@@ -5,11 +5,26 @@ Not financial advice; no guarantee of loss prevention; not affiliated with Schwa
 See LICENSE.txt for full terms, limitation of liability, and indemnification.
 """
 
-APP_VERSION = "0.9.93"
+APP_VERSION = "0.9.94"
 
 import os
 import io
 import sys
+
+if __name__ == "__main__":
+    try:
+        _boot_sd_nc = os.path.normcase(
+            os.path.abspath(os.path.dirname(__file__))
+        )
+        sys.path[:] = [
+            _sp
+            for _sp in sys.path
+            if _sp
+            and os.path.normcase(os.path.abspath(_sp)) != _boot_sd_nc
+        ]
+    except Exception:
+        pass
+
 import re
 import math
 import wave
@@ -283,16 +298,8 @@ def _pack_rgba_png(w, h, raw_rows_bytes):
 try:
     from PIL import Image as _PILImage, ImageDraw as _PILImageDraw, ImageFilter as _PILImageFilter, ImageTk as _PILImageTk
     _HAS_PIL = True
-except ImportError:
-    try:
-        subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--quiet", "pillow"],
-            check=False,
-        )
-        from PIL import Image as _PILImage, ImageDraw as _PILImageDraw, ImageFilter as _PILImageFilter, ImageTk as _PILImageTk
-        _HAS_PIL = True
-    except Exception:
-        _HAS_PIL = False
+except Exception:
+    _HAS_PIL = False
 
 _GLASS_PIL_IMAGE_CACHE = {}
 _GLASS_PNG_BYTES_CACHE = {}
@@ -3049,7 +3056,6 @@ SPOTLIGHT_PREFS_TARGET_KEYS = frozenset(
         "voice_menu",
         "btn_mobile_push",
         "btn_switch_channel",
-        "cb_zero_id_checkin",
         "cb_win_boot",
     }
 )
@@ -3115,11 +3121,11 @@ SPOTLIGHT_FEATURE_CATALOG = (
         "introduced_in": "0.9.92",
         "title": "Release Channel Switcher",
         "badge": "Preferences & Audio",
-        "desc": "Preview GitHub diffs and switch cleanly between Stable (main) and Experimental (beta), plus Zero-ID daily check-ins.",
+        "desc": "Preview GitHub diffs and switch cleanly between Stable (main) and Experimental (beta) with automatic launcher alignment.",
         "tone": "amber",
         "pf_targets": ("btn_prefs_card3",),
-        "prefs_targets": ("btn_switch_channel", "cb_zero_id_checkin"),
-        "ui_literals": ("Release Channel:", "Count My Install in Daily Version Totals (Zero-ID)"),
+        "prefs_targets": ("btn_switch_channel",),
+        "ui_literals": ("Release Channel:",),
     },
     {
         "id": "mobile_push_alerts",
@@ -3176,6 +3182,10 @@ def _normalize_ui_version_tuple(v_str):
     return tuple(nums)
 
 
+# NOTE: Privacy/backend-only bumps (e.g. v0.9.94) intentionally keep catalog
+# entries at their UI introduction version ("0.9.93") so LATEST_CATALOG_UI_VERSION
+# stays "0.9.93" — ensuring upgraders jumping 0.9.92 -> 0.9.94 still receive the
+# 0.9.93 Spotlight tour while 0.9.93 -> 0.9.94 upgraders are not re-prompted.
 LATEST_CATALOG_UI_VERSION = max(
     (item["introduced_in"] for item in SPOTLIGHT_FEATURE_CATALOG),
     key=_normalize_ui_version_tuple,
@@ -3405,8 +3415,6 @@ DEFAULT_CONFIG = {
     "spotlight_since_version": "",
     "whats_new_ack_version": "",
     "auto_share_sanitized_logs": False,
-    "share_anonymous_version_count": False,
-    "version_count_default_off_migrated": True,
     "show_debug_console": False,
     "check_updates_on_startup": True,
     "start_with_windows": False,
@@ -3422,6 +3430,7 @@ DEFAULT_CONFIG = {
     "mobile_push_flat_recap": True,
     "mobile_push_connection": True,
     "mobile_push_armed_checkin": False,
+    "mobile_push_hide_details": False,
     "skipped_update_version": "",
     "last_uploaded_sanitized_log": "",
     "anonymous_tester_id": "",
@@ -5267,7 +5276,12 @@ def _mask_last4(val):
 
 _SCRIPT_DIR_MASK_CACHE = {"key": None, "patterns": ()}
 _EXT_PY_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_])[A-Za-z]:(?:\\+|/)[^'\"\r\n<>|?*]*?(?:\\+|/)([A-Za-z0-9_.-]+\.pyw?)\b"
+    r"(?<![A-Za-z0-9_])[A-Za-z]:(?:\\+|/)[^'\"\r\n<>|?*]*?(?:\\+|/)([A-Za-z0-9_.-]+\.(?:pyw?|json|bat|lnk|txt|log|ico|pem|vbs))\b",
+    flags=re.IGNORECASE,
+)
+_ONEDRIVE_ORG_RE = re.compile(
+    r"(OneDrive\s*-\s*)[^\\/\r\n'\"]+",
+    flags=re.IGNORECASE,
 )
 
 
@@ -5355,6 +5369,7 @@ def _mask_user_path(text):
                     flags=re.IGNORECASE,
                 )
     out = re.sub(r"[A-Za-z]:(?:\\+Users\\+|/Users/)[^\\/\s'\"]+", "~", out)
+    out = _ONEDRIVE_ORG_RE.sub(r"\1<ORG>", out)
     for sd_pat in _get_external_script_dir_patterns():
         out = sd_pat.sub("<APP_DIR>", out)
     out = _EXT_PY_PATH_RE.sub(r"<PATH>\\\1", out)
@@ -5450,7 +5465,30 @@ def _scrub_log_line(message):
     return msg
 
 
-SANITIZED_LOG_FORMAT_REV = "rev2"
+SANITIZED_LOG_FORMAT_REV = "rev3"
+
+_EXPORT_ACCT_LAST4_PATTERNS = (
+    re.compile(
+        r"(\b(?:Schwab\s+Account|Account|acct)[=:\s]+)\.\.\.([A-Za-z0-9]{4})\b",
+        flags=re.IGNORECASE,
+    ),
+    re.compile(
+        r"(\bWebull\s+[A-Za-z0-9_-]+\s*\()\.\.\.([A-Za-z0-9]{4})(\))",
+        flags=re.IGNORECASE,
+    ),
+    re.compile(
+        r"(/accounts/)\.\.\.([A-Za-z0-9]{4})\b",
+        flags=re.IGNORECASE,
+    ),
+    re.compile(
+        r'(["\'](?:accountNumber|account_id|accountId)["\']\s*:\s*["\'])\.\.\.([A-Za-z0-9]{4})(["\'])',
+        flags=re.IGNORECASE,
+    ),
+)
+_EXPORT_TESTER_ID_RE = re.compile(
+    r"(\bTester\s+ID\s*:\s*)([a-f0-9]{6,8})\b",
+    flags=re.IGNORECASE,
+)
 
 
 def _redact_balance_figures(line_str):
@@ -5466,7 +5504,7 @@ def _redact_balance_figures(line_str):
         flags=re.IGNORECASE,
     )
     s = re.sub(
-        rf"((?:Start|Baseline|LastFlat|TotalAccountValue|NetLiq|Cash|MarketVal)=){amt_pat}",
+        rf"((?:Start|Baseline|LastFlat|TotalAccountValue|NetLiq|Cash|MarketVal|Equity|AccountValue)[=:\s]+){amt_pat}",
         r"\1$[REDACTED]",
         s,
     )
@@ -5492,20 +5530,40 @@ def sanitize_user_report_text(raw_text, max_len=None):
     return out
 
 
-def sanitize_log_for_export(raw_log_text):
+def sanitize_log_for_export(raw_log_text, redact_tester_id=False):
     """Produces a share-safe version of a session log with all total account
-    balances/equities redacted ($[REDACTED]) while keeping all relative PnL
-    (Realized, Open, Net, High, ratchets, and risk floors) intact."""
+    balances/equities redacted ($[REDACTED]), account last-4 digits aliased to
+    deterministic session labels ([Acct-1], [Acct-2]), and relative PnL
+    (Realized, Open, Net, High, ratchets, and risk floors) preserved."""
     lines = str(raw_log_text or "").splitlines()
     out_lines = []
     inserted_notice = False
+    acct_alias_map = {}
+
+    def _alias_acct_token(tok):
+        k = str(tok or "").upper()
+        if k not in acct_alias_map:
+            acct_alias_map[k] = f"[Acct-{len(acct_alias_map) + 1}]"
+        return acct_alias_map[k]
+
     notice_line = (
         f"[SANITIZED EXPORT ({SANITIZED_LOG_FORMAT_REV}): Total account balances, user paths, "
-        "and full order IDs redacted for safe sharing]"
+        "account digits, and full order IDs redacted for safe sharing]"
     )
 
     for line in lines:
         s = _redact_balance_figures(_scrub_log_line(line))
+        for pat in _EXPORT_ACCT_LAST4_PATTERNS:
+            s = pat.sub(
+                lambda m: (
+                    f"{m.group(1)}{_alias_acct_token(m.group(2))}{m.group(3)}"
+                    if m.lastindex and m.lastindex >= 3
+                    else f"{m.group(1)}{_alias_acct_token(m.group(2))}"
+                ),
+                s,
+            )
+        if redact_tester_id:
+            s = _EXPORT_TESTER_ID_RE.sub(r"\1[REDACTED]", s)
         out_lines.append(s)
         if not inserted_notice and s.startswith("==="):
             out_lines.append(notice_line)
@@ -5922,18 +5980,42 @@ def _is_sandboxed_temp_home():
 
 
 def generate_mobile_ntfy_topic():
-    """Generates a high-entropy private ntfy topic string for 1-click setup."""
-    raw = secrets.token_urlsafe(12).replace("_", "-").lower()
-    return f"enf-{raw[:16]}"
+    """Generates a high-entropy (26-char, ~132-bit) private ntfy topic string."""
+    raw = secrets.token_urlsafe(18).replace("_", "-").lower()
+    return f"enf-{raw[:22]}"
+
+
+def _is_remote_insecure_http_ntfy_url(url_val):
+    s = str(url_val or "").strip()
+    if not s.lower().startswith("http://"):
+        return False
+    try:
+        host = (urllib.parse.urlparse(s).hostname or "").strip().lower()
+    except Exception:
+        host = ""
+    return host not in ("127.0.0.1", "localhost", "::1")
 
 
 def _normalize_mobile_ntfy_server(url_val):
     s = str(url_val or "https://ntfy.sh").strip().rstrip("/")
     if not s:
         return "https://ntfy.sh"
-    if not (s.lower().startswith("https://") or s.lower().startswith("http://")):
-        return ""
-    return s
+    low = s.lower()
+    if low.startswith("https://"):
+        try:
+            host = (urllib.parse.urlparse(s).hostname or "").strip()
+        except Exception:
+            host = ""
+        return s if host else ""
+    if low.startswith("http://"):
+        if _is_remote_insecure_http_ntfy_url(s):
+            return ""
+        try:
+            host = (urllib.parse.urlparse(s).hostname or "").strip()
+        except Exception:
+            host = ""
+        return s if host else ""
+    return ""
 
 
 def _should_mask_mobile_server_url(url_val):
@@ -6296,6 +6378,31 @@ def _ensure_mobile_push_worker_started():
         threading.Thread(target=_mobile_push_worker_loop, daemon=True).start()
 
 
+def _apply_mobile_push_privacy(category_key, title, body):
+    """Redacts ticker symbols and dollar PnL/stop amounts from mobile push text
+    when `mobile_push_hide_details` is enabled."""
+    cat = str(category_key or "")
+    if cat == "mobile_push_flat_recap":
+        return (
+            "🔔 Position Closed Flat",
+            "Tracked position closed flat — check HUD for PnL details.",
+        )
+    if cat == "mobile_push_stops":
+        return (
+            "🚨 PnL Enforcer Guardrail Triggered",
+            "A configured stop or lockout engaged — check PnL Enforcer immediately.",
+        )
+    if cat == "mobile_push_warnings":
+        return (
+            "⚠️ PnL Enforcer Alert",
+            "A warning threshold or profit ratchet updated — check HUD.",
+        )
+    if cat == "mobile_push_armed_checkin":
+        return ("🔒 Enforcer Armed", "Live monitoring active.")
+    scrub_amt = re.sub(r"[+-]?\$[0-9,]+(?:\.[0-9]+)?", "$[REDACTED]", str(body or ""))
+    return str(title or ""), scrub_amt
+
+
 def enqueue_mobile_push(
     category_key,
     title,
@@ -6318,9 +6425,16 @@ def enqueue_mobile_push(
     if category_key != "test" and not bool(c.get(category_key, True)):
         return False
 
+    eff_title = str(title or "")
+    eff_body = str(body or "")
+    if category_key != "test" and bool(c.get("mobile_push_hide_details", False)):
+        eff_title, eff_body = _apply_mobile_push_privacy(
+            category_key, eff_title, eff_body
+        )
+
     snap_cfg = _snapshot_mobile_push_cfg(c)
     ts_str = datetime.now().strftime("%H:%M:%S")
-    stamped_body = f"[{ts_str}] {str(body or '').strip()}"
+    stamped_body = f"[{ts_str}] {eff_body.strip()}"
     now_m = time.monotonic()
 
     with _mobile_push_lock:
@@ -6341,7 +6455,7 @@ def enqueue_mobile_push(
             _mobile_push_seq,
             now_m,
             snap_cfg,
-            str(title),
+            eff_title,
             stamped_body,
             str(category_key or ""),
         )
@@ -6417,17 +6531,24 @@ def send_mobile_push_test_sync(cfg_override=None):
     tmp_c["enable_mobile_push"] = True
     if not is_mobile_push_configured(tmp_c):
         prov = str(tmp_c.get("mobile_push_provider", "ntfy") or "ntfy").lower()
+        if prov != "pushover" and _is_remote_insecure_http_ntfy_url(
+            tmp_c.get("mobile_ntfy_server", "")
+        ):
+            return (
+                False,
+                "⚠️ Custom ntfy server must use https:// (http:// is only allowed on localhost).",
+            )
         return (
             False,
             "Enter both Pushover User Key & App Token first."
             if prov == "pushover"
-            else f"Enter (or Generate) a private ntfy Topic Name (>= {MOBILE_NTFY_MIN_TOPIC_LEN} chars) first.",
+            else f"Enter (or Generate) a private ntfy Topic Name (>= {MOBILE_NTFY_MIN_TOPIC_LEN} chars) & https:// URL first.",
         )
     snap_cfg = _snapshot_mobile_push_cfg(tmp_c)
     ts_str = datetime.now().strftime("%H:%M:%S")
     ok, detail = _send_mobile_push_http(
         snap_cfg,
-        "📱 PnL Enforcer Test Alert (BETA)",
+        "📱 PnL Enforcer Test Alert",
         f"[{ts_str}] 1-way mobile alerts are connected ({snap_cfg['provider']}). Silence never guarantees your account is safe.",
         prio_rank=2,
     )
@@ -9053,9 +9174,12 @@ def load_config(log_restore=False):
         if isinstance(saved, dict):
             try:
                 was_signed = bool(saved.get("signed_tier_stops", False))
-                was_vcnt_migrated = bool(
-                    saved.get("version_count_default_off_migrated", False)
+                _pruned_legacy_vcnt = (
+                    ("share_anonymous_version_count" in saved)
+                    or ("version_count_default_off_migrated" in saved)
                 )
+                saved.pop("share_anonymous_version_count", None)
+                saved.pop("version_count_default_off_migrated", None)
                 saved_brokers = saved.pop("brokers", {})
                 saved_sessions = saved.pop("account_sessions", {})
                 saved_user_defs = saved.pop("user_defaults", {})
@@ -9079,6 +9203,13 @@ def load_config(log_restore=False):
                         }
                     )
                 if isinstance(saved_user_defs, dict):
+                    if (
+                        "share_anonymous_version_count" in saved_user_defs
+                        or "version_count_default_off_migrated" in saved_user_defs
+                    ):
+                        _pruned_legacy_vcnt = True
+                    saved_user_defs.pop("share_anonymous_version_count", None)
+                    saved_user_defs.pop("version_count_default_off_migrated", None)
                     if "alarm_volume_pct" in saved_user_defs:
                         saved_user_defs["alarm_volume_pct"] = (
                             _clamp_alarm_volume_pct(
@@ -9155,14 +9286,14 @@ def load_config(log_restore=False):
                     or config.get("user_defaults")
                 )
 
-                if not was_vcnt_migrated:
-                    config["share_anonymous_version_count"] = False
-                    if (
-                        isinstance(config.get("user_defaults"), dict)
-                        and "share_anonymous_version_count" in config["user_defaults"]
-                    ):
-                        config["user_defaults"]["share_anonymous_version_count"] = False
-                    config["version_count_default_off_migrated"] = True
+                _legacy_checkin_stamp = os.path.join(
+                    USER_HOME, ".enforcer_checkin_stamp"
+                )
+                try:
+                    if os.path.isfile(_legacy_checkin_stamp):
+                        os.remove(_legacy_checkin_stamp)
+                except Exception:
+                    pass
 
                 if not was_signed:
                     for sk in SIGNED_DOLLAR_KEYS:
@@ -9178,7 +9309,7 @@ def load_config(log_restore=False):
                             )
                     config["signed_tier_stops"] = True
                     save_config(config)
-                elif not was_vcnt_migrated:
+                elif _pruned_legacy_vcnt:
                     save_config(config)
                 elif recovered_from_bak:
                     save_config(config)
@@ -9189,7 +9320,12 @@ def load_config(log_restore=False):
             except Exception as e:
                 print(f"Could not apply saved config fields: {e}")
 
-        _ensure_valid_anonymous_tester_id(config, persist=(not _config_load_corrupt))
+        if str(config.get("anonymous_tester_id", "") or "").strip() or bool(
+            config.get("auto_share_sanitized_logs", False)
+        ):
+            _ensure_valid_anonymous_tester_id(
+                config, persist=(not _config_load_corrupt)
+            )
 
         today_str = get_today_str()
         c_broker = str(config.get("committed_broker", "") or "").upper()
@@ -9253,6 +9389,11 @@ def save_config(new_cfg=None):
             cfg_copy.pop("committed_session_date", None)
             cfg_copy.pop("committed_broker", None)
             cfg_copy.pop("committed_account_id", None)
+        cfg_copy.pop("share_anonymous_version_count", None)
+        cfg_copy.pop("version_count_default_off_migrated", None)
+        if isinstance(cfg_copy.get("user_defaults"), dict):
+            cfg_copy["user_defaults"].pop("share_anonymous_version_count", None)
+            cfg_copy["user_defaults"].pop("version_count_default_off_migrated", None)
         config = cfg_copy
         _config_load_corrupt = False
         bak_path = CONFIG_PATH + ".bak"
@@ -10602,38 +10743,29 @@ def prompt_schwab_oauth_url_dialog(auth_url=""):
                     fg="#eb7067"
                 )
 
-    clip_after_state = {"id": None}
-
-    def poll_clipboard():
-        clip_after_state["id"] = None
+    def check_clipboard_on_focus(_event=None):
         if not dlg.winfo_exists():
             return
         curr = url_entry.get().strip()
-        if not is_valid_redirect(curr):
-            try:
-                clip = dlg.clipboard_get().strip()
-                if is_valid_redirect(clip):
-                    url_entry.delete(0, "end")
-                    url_entry.insert(0, clip)
-                    status_lbl.config(
-                        text="✓ Redirect URL auto-detected from your clipboard! Click 'Complete Schwab Login >>' below.",
-                        fg="#58d68d"
-                    )
-            except Exception:
-                pass
-        if dlg.winfo_exists():
-            clip_after_state["id"] = dlg.after(450, poll_clipboard)
+        if is_valid_redirect(curr):
+            return
+        try:
+            clip = dlg.clipboard_get().strip()
+            if is_valid_redirect(clip):
+                url_entry.delete(0, "end")
+                url_entry.insert(0, clip)
+                status_lbl.config(
+                    text="✓ Redirect URL auto-detected from your clipboard! Click 'Complete Schwab Login >>' below.",
+                    fg="#58d68d"
+                )
+        except Exception:
+            pass
 
-    clip_after_state["id"] = dlg.after(450, poll_clipboard)
+    dlg.bind("<FocusIn>", check_clipboard_on_focus, add="+")
+    url_entry.bind("<FocusIn>", check_clipboard_on_focus, add="+")
+    dlg.after_idle(check_clipboard_on_focus)
 
     def _close_schwab_dlg(_event=None):
-        aid = clip_after_state.get("id")
-        clip_after_state["id"] = None
-        if aid is not None:
-            try:
-                dlg.after_cancel(aid)
-            except Exception:
-                pass
         try:
             dlg.destroy()
         except Exception:
@@ -10723,6 +10855,102 @@ def prompt_schwab_oauth_url_dialog(auth_url=""):
             "Schwab browser login was cancelled before pasting the redirect URL."
         )
     return result["url"]
+
+
+def _prompt_sdk_pip_install_consent(pkg_summary):
+    """Prompts for explicit user confirmation before installing missing broker
+    SDK packages via pip when running enforcer.py directly without Launch_Enforcer.bat."""
+    if _is_sandboxed_temp_home():
+        return False
+    hide_all_tooltips()
+    parent_w = globals().get("active_preflight_win")
+    if parent_w is not None:
+        try:
+            if not parent_w.winfo_exists():
+                parent_w = None
+        except Exception:
+            parent_w = None
+    temp_root = None
+    try:
+        if parent_w is None:
+            def_r = getattr(tk, "_default_root", None)
+            if def_r is not None and def_r.winfo_exists():
+                parent_w = def_r
+            else:
+                temp_root = tk.Tk()
+                temp_root.withdraw()
+                temp_root.attributes("-topmost", True)
+                parent_w = temp_root
+        return bool(
+            messagebox.askyesno(
+                "Install Required Broker Library?",
+                f"The {pkg_summary} is not installed in your Python environment yet.\n\n"
+                "Would you like PnL Enforcer to install it from PyPI now?",
+                parent=parent_w,
+            )
+        )
+    except Exception:
+        return False
+    finally:
+        if temp_root is not None:
+            try:
+                temp_root.destroy()
+            except Exception:
+                pass
+
+
+def _silence_webull_sdk_loggers():
+    """Strips any FileHandler/StreamHandler attached by webull-openapi-python-sdk,
+    locks webull loggers to CRITICAL with NullHandler + propagate=False, and deletes
+    any stray webull_*_sdk.log files in SCRIPT_DIR so SDK request metadata can never
+    be written to the application/OneDrive folder."""
+    for lg_name in ("webull", "webull.core", "webull.core.client"):
+        try:
+            lg = logging.getLogger(lg_name)
+            lg.setLevel(logging.CRITICAL)
+            lg.propagate = False
+            for h in list(lg.handlers):
+                if not isinstance(h, logging.NullHandler):
+                    try:
+                        lg.removeHandler(h)
+                        h.close()
+                    except Exception:
+                        pass
+            if not any(isinstance(h, logging.NullHandler) for h in lg.handlers):
+                lg.addHandler(logging.NullHandler())
+        except Exception:
+            pass
+    for stray_name in ("webull_trade_sdk.log", "webull_data_sdk.log"):
+        try:
+            stray_p = os.path.join(SCRIPT_DIR, stray_name)
+            if os.path.isfile(stray_p):
+                os.remove(stray_p)
+        except Exception:
+            pass
+
+
+def _format_safe_webull_auth_err(res):
+    """Extracts a short, secret-free error code/message from a failed Webull
+    HTTP response without dumping raw customer fields or oversized payloads."""
+    raw_txt = ""
+    try:
+        raw_txt = str(getattr(res, "text", "") or "").strip()
+    except Exception:
+        raw_txt = ""
+    if raw_txt.startswith("{"):
+        try:
+            obj = json.loads(raw_txt)
+            if isinstance(obj, dict):
+                ec = str(obj.get("error_code") or obj.get("code") or "").strip()
+                em = str(
+                    obj.get("message") or obj.get("msg") or obj.get("error_msg") or ""
+                ).strip()
+                parts = [p for p in (ec, em) if p]
+                if parts:
+                    return _scrub_log_line(" — ".join(parts))[:240]
+        except Exception:
+            pass
+    return _scrub_log_line(raw_txt)[:240]
 
 
 def _compute_orders_cache_inv_sig(ad_obj, acct_k):
@@ -11013,6 +11241,12 @@ class SchwabAdapter:
                 raise DeferredAuthRequired(
                     "Schwab SDK (schwab-py) not installed — open BROKER ▾ → API Keys & Renew when ready."
                 )
+            if not _prompt_sdk_pip_install_consent(
+                "Charles Schwab SDK (schwab-py==1.5.1, authlib==1.8.0, httpx==0.28.1)"
+            ):
+                raise RuntimeError(
+                    "Schwab SDK (schwab-py) installation declined. Run Launch_Enforcer.bat or 'pip install schwab-py==1.5.1 authlib==1.8.0 httpx==0.28.1' when ready."
+                )
             print("[SETUP] Installing required Schwab SDK (schwab-py)...")
             py_cli = sys.executable
             if py_cli.lower().endswith("pythonw.exe"):
@@ -11025,7 +11259,6 @@ class SchwabAdapter:
                     "-m",
                     "pip",
                     "install",
-                    "--upgrade",
                     "schwab-py==1.5.1",
                     "authlib==1.8.0",
                     "httpx==0.28.1",
@@ -14505,8 +14738,7 @@ class WebullAdapter:
         return False
 
     def authenticate(self, fast_cached_accounts=None, allow_interactive_oauth=True):
-        logging.getLogger("webull").setLevel(logging.CRITICAL)
-        logging.getLogger("webull.core").setLevel(logging.CRITICAL)
+        _silence_webull_sdk_loggers()
         try:
             import six  # noqa: F401
             import jmespath  # noqa: F401
@@ -14517,6 +14749,12 @@ class WebullAdapter:
                 raise DeferredAuthRequired(
                     "Webull SDK (webull-openapi-python-sdk) not installed — open BROKER ▾ → Configure Webull API Keys when ready."
                 )
+            if not _prompt_sdk_pip_install_consent(
+                "Webull OpenAPI SDK (webull-openapi-python-sdk==3.0.4 and dependencies)"
+            ):
+                raise RuntimeError(
+                    "Webull SDK installation declined. Run Launch_Enforcer.bat when ready to install required Webull packages."
+                )
             print("[SETUP] Installing required Webull OpenAPI SDK & dependencies...")
             py_cli = sys.executable
             if py_cli.lower().endswith("pythonw.exe"):
@@ -14525,15 +14763,16 @@ class WebullAdapter:
                     py_cli = cand_py
             subprocess.run(
                 [
-                    py_cli, "-m", "pip", "install", "--upgrade",
-                    "six", "jmespath", "protobuf", "paho-mqtt",
-                    "requests", "urllib3", "certifi", "cryptography", "cachetools"
+                    py_cli, "-m", "pip", "install",
+                    "six>=1.16.0", "jmespath>=1.0.1", "protobuf>=4.25.0", "paho-mqtt>=1.6.1",
+                    "requests>=2.31.0", "urllib3>=2.0.0", "certifi>=2024.2.2",
+                    "cryptography>=42.0.0", "cachetools>=5.3.0"
                 ],
                 check=False
             )
             subprocess.run(
                 [
-                    py_cli, "-m", "pip", "install", "--upgrade",
+                    py_cli, "-m", "pip", "install",
                     "--no-deps", "--ignore-requires-python",
                     "webull-openapi-python-sdk==3.0.4"
                 ],
@@ -14564,8 +14803,7 @@ class WebullAdapter:
             self.data_client = DataClient(self.api_client)
         except Exception:
             self.data_client = None
-        logging.getLogger("webull").setLevel(logging.CRITICAL)
-        logging.getLogger("webull.core").setLevel(logging.CRITICAL)
+        _silence_webull_sdk_loggers()
 
         if fast_cached_accounts and isinstance(fast_cached_accounts, list):
             self.accounts = [
@@ -14585,7 +14823,7 @@ class WebullAdapter:
             self._fast_auth_deferred = False
             return True
         raise RuntimeError(
-            f"Webull authentication failed (HTTP {res.status_code}): {res.text}"
+            f"Webull authentication failed (HTTP {res.status_code}): {_format_safe_webull_auth_err(res)}"
         )
 
     def reconnect_session(self):
@@ -14663,6 +14901,7 @@ class WebullAdapter:
                 self.data_client = DataClient(new_api)
             except Exception:
                 self.data_client = None
+            _silence_webull_sdk_loggers()
             self._ensure_orders_cache_infra()
             with self._cache_lock:
                 self._snapshot_gen += 1
@@ -18912,6 +19151,18 @@ def show_liability_waiver():
         is_last=True,
     )
 
+    tk.Label(
+        w,
+        text=(
+            "Privacy & Updates: Every auto-flatten, OS lock, and log-sharing toggle starts OFF by default. "
+            "After accepting, Enforcer checks GitHub for updates on startup (toggle anytime in Preferences & Audio)."
+        ),
+        font=("Arial", 9, "bold"),
+        fg="#94a3b8",
+        bg="#0d1117",
+        anchor="w",
+    ).pack(fill="x", pady=(0, 8))
+
     var_agree = tk.BooleanVar(value=False)
     make_glass_checkbutton(
         w,
@@ -21766,13 +22017,19 @@ def _tts_effective_sapi_volume(vol_pct):
     return max(1, min(100, int(round(100.0 * _alarm_volume_gain(v_i)))))
 
 
-def _build_tts_ps_cmd(safe_text, safe_voice, vol_pct=DEFAULT_ALARM_VOLUME_PCT):
+def _build_tts_ps_cmd(safe_text="", safe_voice="", vol_pct=DEFAULT_ALARM_VOLUME_PCT):
+    """Builds an injection-free PowerShell SAPI / System.Speech command that reads
+    speech text and voice name exclusively from process environment variables
+    (`_ENF_TTS_TEXT`, `_ENF_TTS_VOICE`) with zero string interpolation."""
     vol_i = int(_tts_effective_sapi_volume(vol_pct))
     return (
+        "$tTxt = [string]$env:_ENF_TTS_TEXT; "
+        "$tVoice = [string]$env:_ENF_TTS_VOICE; "
+        "if (-not $tVoice) { $tVoice = 'Zira' }; "
         "$sp = $null; "
         "try { "
         "$sp = New-Object -ComObject SAPI.SpVoice; "
-        f"$vEsc = [regex]::Escape('{safe_voice}'); "
+        "$vEsc = [regex]::Escape([string]$env:_ENF_TTS_VOICE); "
         "$matched = $false; "
         "foreach ($catPath in @('HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech_OneCore\\Voices', 'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices')) { "
         "if ($matched) { break }; "
@@ -21785,14 +22042,14 @@ def _build_tts_ps_cmd(safe_text, safe_voice, vol_pct=DEFAULT_ALARM_VOLUME_PCT):
         f"$sp.Rate = 1; $sp.Volume = {vol_i} "
         "} catch { $sp = $null }; "
         "if ($sp -ne $null) { "
-        f"try {{ [void]$sp.Speak('{safe_text}') }} catch {{}} "
+        "try { [void]$sp.Speak($tTxt) } catch {} "
         "} else { "
         "try { "
         "Add-Type -AssemblyName System.Speech; "
         "$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
         f"$synth.Volume = {vol_i}; "
-        f"try {{ $vMatch = $synth.GetInstalledVoices() | Where-Object {{ $_.VoiceInfo.Name -like '*{safe_voice}*' }} | Select-Object -First 1; if ($vMatch) {{ $synth.SelectVoice($vMatch.VoiceInfo.Name) }} else {{ $synth.SelectVoice('Microsoft {safe_voice} Desktop') }} }} catch {{}}; "
-        f"$synth.Speak('{safe_text}') "
+        "try { $vMatch = $synth.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Name.IndexOf($tVoice, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | Select-Object -First 1; if ($vMatch) { $synth.SelectVoice($vMatch.VoiceInfo.Name) } else { $synth.SelectVoice(('Microsoft ' + $tVoice + ' Desktop')) } } catch {}; "
+        "$synth.Speak($tTxt) "
         "} catch {} "
         "}"
     )
@@ -21819,16 +22076,23 @@ def _tts_worker_loop():
                 if vol_i <= 0:
                     continue
                 ps_cmd = _build_tts_ps_cmd(safe_text, safe_voice, vol_i)
+                child_env = {
+                    **os.environ,
+                    "_ENF_TTS_TEXT": str(safe_text or ""),
+                    "_ENF_TTS_VOICE": str(safe_voice or "Zira"),
+                }
                 try:
                     proc = subprocess.Popen(
                         [
                             "powershell",
                             "-NoProfile",
+                            "-NonInteractive",
                             "-WindowStyle",
                             "Hidden",
                             "-Command",
                             ps_cmd,
                         ],
+                        env=child_env,
                         creationflags=getattr(
                             subprocess, "CREATE_NO_WINDOW", 0x08000000
                         ),
@@ -21877,13 +22141,13 @@ def speak_async(
             stop_active_tts()
         return
     try:
-        safe_text = str(text).replace("'", "")
+        safe_text = re.sub(r"[\x00\r\n]+", " ", str(text)).strip()
         voice_id = (
             voice_override
             or config.get("tts_voice", "Zira")
             or "Zira"
         )
-        safe_voice = str(voice_id).replace("'", "")
+        safe_voice = re.sub(r"[\x00\r\n]+", " ", str(voice_id)).strip()
         with _tts_state_lock:
             if interrupt:
                 _tts_queue.clear()
@@ -35568,8 +35832,6 @@ def show_preflight_window(
     else:
         _init_win_boot = bool(config.get("start_with_windows", False))
         _init_win_boot_dis = False
-    if _read_version_checkin_stamp().get("opt_out") is True:
-        config["share_anonymous_version_count"] = False
     _prefs_trace_state = {
         "suppress_user_toggle": False,
         "debug": bool(
@@ -35577,7 +35839,6 @@ def show_preflight_window(
             or ("--console" in sys.argv)
         ),
         "updates": bool(config.get("check_updates_on_startup", True)),
-        "version_count": _is_version_checkin_enabled(config),
         "mute": bool(config.get("mute_all_audio", False)),
         "start_win": _init_win_boot,
         "win_disabled": _init_win_boot_dis,
@@ -35704,20 +35965,6 @@ def show_preflight_window(
         save_config(config)
 
     var_check_updates_on_startup.trace_add("write", _on_toggle_check_updates)
-    var_share_version_count = tk.BooleanVar(
-        value=_prefs_trace_state["version_count"]
-    )
-
-    def _on_toggle_share_version_count(*_):
-        vc_now = bool(var_share_version_count.get())
-        if vc_now == _prefs_trace_state["version_count"]:
-            return
-        _prefs_trace_state["version_count"] = vc_now
-        _set_version_checkin_sticky_opt_out(not vc_now)
-        config["share_anonymous_version_count"] = vc_now
-        save_config(config)
-
-    var_share_version_count.trace_add("write", _on_toggle_share_version_count)
     var_mute_all_audio = tk.BooleanVar(value=_prefs_trace_state["mute"])
 
     def _on_toggle_mute_all_audio(*_):
@@ -38847,34 +39094,43 @@ def show_preflight_window(
                 parent=pf
             )
 
-    def _prepare_sanitized_log(report_header="", extra_tail=""):
-        """Generates ~/enforcer_log_sanitized.txt (and a convenience copy in
-        ~/Downloads if present) and copies the sanitized text to the clipboard."""
+    def _prepare_sanitized_log(
+        report_header="",
+        extra_tail="",
+        copy_to_clipboard=True,
+        save_downloads_copy=True,
+    ):
+        """Generates ~/enforcer_log_sanitized.txt (and optionally copies to
+        ~/Downloads and the clipboard ONLY on explicit manual export/fallback)."""
         if not os.path.exists(LOG_PATH):
             init_daily_log()
         with open(LOG_PATH, "r", encoding="utf-8", errors="replace") as f:
             raw_txt = f.read()
-        sanitized_txt = sanitize_log_for_export(raw_txt)
+        sanitized_txt = sanitize_log_for_export(
+            raw_txt, redact_tester_id=(not bool(report_header))
+        )
         if report_header:
             sanitized_txt = f"{report_header}{sanitized_txt}"
         if extra_tail:
             sanitized_txt = f"{sanitized_txt}{extra_tail}"
         with open(SANITIZED_LOG_PATH, "w", encoding="utf-8") as sf:
             sf.write(sanitized_txt)
-        try:
-            dl_dir = os.path.join(USER_HOME, "Downloads")
-            if os.path.isdir(dl_dir):
-                dl_copy = os.path.join(dl_dir, "enforcer_log_sanitized.txt")
-                with open(dl_copy, "w", encoding="utf-8") as df:
-                    df.write(sanitized_txt)
-        except Exception:
-            pass
-        try:
-            pf.clipboard_clear()
-            pf.clipboard_append(sanitized_txt)
-            pf.update()
-        except Exception:
-            pass
+        if save_downloads_copy:
+            try:
+                dl_dir = os.path.join(USER_HOME, "Downloads")
+                if os.path.isdir(dl_dir):
+                    dl_copy = os.path.join(dl_dir, "enforcer_log_sanitized.txt")
+                    with open(dl_copy, "w", encoding="utf-8") as df:
+                        df.write(sanitized_txt)
+            except Exception:
+                pass
+        if copy_to_clipboard:
+            try:
+                pf.clipboard_clear()
+                pf.clipboard_append(sanitized_txt)
+                pf.update()
+            except Exception:
+                pass
         return SANITIZED_LOG_PATH
 
     def export_sanitized_log_action():
@@ -39163,7 +39419,11 @@ def show_preflight_window(
         def _preview_attached_log():
             try:
                 p_block, _ = _get_selected_prior_block()
-                out_path = _prepare_sanitized_log(extra_tail=p_block)
+                out_path = _prepare_sanitized_log(
+                    extra_tail=p_block,
+                    copy_to_clipboard=False,
+                    save_downloads_copy=False,
+                )
                 os.startfile(out_path)
             except Exception as e:
                 err_lbl.config(
@@ -39231,7 +39491,10 @@ def show_preflight_window(
                     else ""
                 )
                 out_path = _prepare_sanitized_log(
-                    report_header=hdr, extra_tail=p_block
+                    report_header=hdr,
+                    extra_tail=p_block,
+                    copy_to_clipboard=True,
+                    save_downloads_copy=False,
                 )
                 try:
                     subprocess.Popen(
@@ -39349,9 +39612,6 @@ def show_preflight_window(
                     else f"BUG_REPORT_{get_today_str()}_sanitized.txt"
                 )
                 included_prior_name = prior_fname if prior_block else ""
-                _prepare_sanitized_log(
-                    report_header=report_hdr, extra_tail=prior_block
-                )
             except Exception as e:
                 err_lbl.config(
                     text=f"Could not prepare Safe Log for submission: {e}",
@@ -39413,6 +39673,15 @@ def show_preflight_window(
                         except Exception:
                             pass
                     else:
+                        try:
+                            _prepare_sanitized_log(
+                                report_header=report_hdr,
+                                extra_tail=prior_block,
+                                copy_to_clipboard=True,
+                                save_downloads_copy=False,
+                            )
+                        except Exception:
+                            pass
                         fail_why = (
                             "daily upload limit reached"
                             if err_kind == "rate_limited"
@@ -39510,7 +39779,14 @@ def show_preflight_window(
         try:
             _sync_sanitized_log_archive()
             _, prior_path = _find_most_recent_prior_sanitized_log()
-            target_path = prior_path if prior_path else _prepare_sanitized_log()
+            target_path = (
+                prior_path
+                if prior_path
+                else _prepare_sanitized_log(
+                    copy_to_clipboard=False,
+                    save_downloads_copy=False,
+                )
+            )
             os.startfile(target_path)
         except Exception as e:
             messagebox.showerror(
@@ -39787,7 +40063,7 @@ def show_preflight_window(
                     ("), Windows paths (", ("body",)),
                     (" ~ ", ("body", "pill_blue")),
                     ("), and order IDs were removed.\n", ("body",)),
-                    ("• Tagged with Tester ID: ", ("body",)),
+                    ("• Tagged with pseudonymous Tester ID: ", ("body",)),
                     (f" {tester_id} ", ("body", "pill_amber")),
                     (" — thank you for helping improve PnL Enforcer!", ("body",)),
                 ]
@@ -39813,7 +40089,7 @@ def show_preflight_window(
                 ("), Windows paths (", ("body",)),
                 (" ~ ", ("body", "pill_blue")),
                 ("), and order IDs were removed.\n", ("body",)),
-                ("• Tagged only with your anonymous ID: ", ("body",)),
+                ("• Tagged with pseudonymous Tester ID: ", ("body",)),
                 (f" {tester_id} ", ("body", "pill_amber")),
                 (" — thank you for helping improve PnL Enforcer!", ("body",)),
             ]
@@ -40004,7 +40280,7 @@ def show_preflight_window(
         ).pack(side="left")
         _make_emoji_header_label(
             hdr_row,
-            text="🔒 100% BALANCE-FREE & ANONYMOUS",
+            text="🔒 BALANCE-FREE · PSEUDONYMOUS ID",
             font=("Arial", 8, "bold"),
             fg="#93c5fd",
             bg="#162231",
@@ -40106,7 +40382,7 @@ def show_preflight_window(
             ("      ", ("body",)),
             (" enforcer_log_YYYY-MM-DD_sanitized.txt ", ("body", "pill_blue")),
             (" in the background.\n", ("body",)),
-            ("    • Captures relative Realized / Open PnL, guardrail triggers, and API timing.\n", ("body",)),
+            ("    • Includes traded symbols, share/contract sizes, fill prices, times, and relative PnL.\n", ("body",)),
         ]
         for s_txt, s_tags in s1_spans:
             txt_box.insert("end", s_txt, s_tags)
@@ -40115,18 +40391,18 @@ def show_preflight_window(
 
         txt_box.insert(
             "end",
-            "2.  YOUR PRIVACY IS 100% PROTECTED  (Zero Account Balances)\n",
+            "2.  WHAT IS SCRUBBED & HOW IT IS TAGGED  (Zero Account Balances)\n",
             "hdr_blue",
         )
         s2_spans = [
             ("    • Every total account balance & equity figure is scrubbed to ", ("body",)),
             (" $[REDACTED] ", ("body", "pill_green")),
             (",\n", ("body",)),
-            ("      file paths to ~, and order IDs to ...1234 before upload.\n", ("body",)),
-            ("    • Tagged only with an anonymous 6-character ID (", ("body",)),
+            ("      file paths to ~, account digits to [Acct-1], and order IDs to ...1234.\n", ("body",)),
+            ("    • Tagged with a pseudonymous 6-char Tester ID (", ("body",)),
             (f" {tester_id} ", ("body", "pill_blue")),
-            (") — toggle off\n", ("body",)),
-            ("      anytime in ", ("body",)),
+            (") over HTTPS (no IP logged) —\n", ("body",)),
+            ("      toggle off anytime in ", ("body",)),
             (" 📜 Logs ▾ ", ("body", "pill_blue")),
             (" or preview your Safe Log below.", ("body",)),
         ]
@@ -41925,17 +42201,6 @@ def show_preflight_window(
             )
             if bool(var_check_updates_on_startup.get()) != target_upd:
                 var_check_updates_on_startup.set(target_upd)
-            target_vcnt = bool(
-                src.get(
-                    "share_anonymous_version_count",
-                    DEFAULT_CONFIG["share_anonymous_version_count"],
-                )
-                and _is_version_checkin_enabled(config)
-            )
-            _prefs_trace_state["version_count"] = target_vcnt
-            if bool(var_share_version_count.get()) != target_vcnt:
-                var_share_version_count.set(target_vcnt)
-            config["share_anonymous_version_count"] = target_vcnt
             target_mute = bool(
                 src.get(
                     "mute_all_audio",
@@ -42112,9 +42377,6 @@ def show_preflight_window(
                     else bool(var_confirm_quit_lockout.get())
                 ),
                 "auto_share_sanitized_logs": bool(var_auto_share_logs.get()),
-                "share_anonymous_version_count": bool(
-                    var_share_version_count.get()
-                ),
                 "show_debug_console": bool(var_debug_console.get()),
                 "check_updates_on_startup": bool(
                     var_check_updates_on_startup.get()
@@ -42232,9 +42494,6 @@ def show_preflight_window(
                 new_cfg["enable_upside_chime"] = bool(var_upside_chime.get())
                 new_cfg["auto_share_sanitized_logs"] = bool(
                     var_auto_share_logs.get()
-                )
-                new_cfg["share_anonymous_version_count"] = bool(
-                    var_share_version_count.get()
                 )
                 new_cfg["show_debug_console"] = bool(var_debug_console.get())
                 new_cfg["check_updates_on_startup"] = bool(
@@ -42495,9 +42754,6 @@ def show_preflight_window(
             )
             new_cfg["auto_share_sanitized_logs"] = bool(
                 var_auto_share_logs.get()
-            )
-            new_cfg["share_anonymous_version_count"] = bool(
-                var_share_version_count.get()
             )
             new_cfg["show_debug_console"] = bool(var_debug_console.get())
             new_cfg["check_updates_on_startup"] = bool(
@@ -48430,6 +48686,7 @@ def show_preflight_window(
             var_m_warn = tk.BooleanVar(value=bool(config.get("mobile_push_warnings", True)))
             var_m_conn = tk.BooleanVar(value=bool(config.get("mobile_push_connection", True)))
             var_m_arm = tk.BooleanVar(value=bool(config.get("mobile_push_armed_checkin", False)))
+            var_m_priv = tk.BooleanVar(value=bool(config.get("mobile_push_hide_details", False)))
 
             m_card = tk.Frame(
                 mdlg,
@@ -48710,6 +48967,7 @@ def show_preflight_window(
                 (var_m_warn, "Warning Sirens (Warn 1 / Warn 2) & Upside Profit Ratchets"),
                 (var_m_conn, "Broker Connection Lost / Reconnected Alerts"),
                 (var_m_arm, "Session Armed Check-In Once at HUD Launch (Proof of Life)"),
+                (var_m_priv, "Privacy Push Text (Hide Tickers & $ Amounts on Lock Screen)"),
             ):
                 make_glass_checkbutton(
                     m_body,
@@ -48769,6 +49027,7 @@ def show_preflight_window(
                 d_cfg["mobile_push_warnings"] = bool(var_m_warn.get())
                 d_cfg["mobile_push_connection"] = bool(var_m_conn.get())
                 d_cfg["mobile_push_armed_checkin"] = bool(var_m_arm.get())
+                d_cfg["mobile_push_hide_details"] = bool(var_m_priv.get())
                 return d_cfg
 
             def _on_test_mobile_push():
@@ -48805,11 +49064,21 @@ def show_preflight_window(
                 global _mobile_push_rate_limited_until, _mobile_push_rate_limited_key
                 draft = _build_draft_mobile_cfg()
                 if draft["enable_mobile_push"] and not is_mobile_push_configured(draft):
+                    is_bad_http = (
+                        draft["mobile_push_provider"] != "pushover"
+                        and _is_remote_insecure_http_ntfy_url(
+                            draft.get("mobile_ntfy_server", "")
+                        )
+                    )
                     lbl_m_status.config(
                         text=(
                             "⚠️ Enter a valid Pushover User Key & App Token (or uncheck Enable)."
                             if draft["mobile_push_provider"] == "pushover"
-                            else f"⚠️ Enter/Generate an ntfy Secret Topic (>= {MOBILE_NTFY_MIN_TOPIC_LEN} chars) & valid http(s) URL."
+                            else (
+                                "⚠️ Custom ntfy server must use https:// (http:// is only allowed on localhost)."
+                                if is_bad_http
+                                else f"⚠️ Enter/Generate an ntfy Secret Topic (>= {MOBILE_NTFY_MIN_TOPIC_LEN} chars) & valid https:// URL."
+                            )
                         ),
                         fg="#fbbf24",
                     )
@@ -48826,6 +49095,7 @@ def show_preflight_window(
                     "mobile_push_flat_recap",
                     "mobile_push_connection",
                     "mobile_push_armed_checkin",
+                    "mobile_push_hide_details",
                 ):
                     config[mk] = draft[mk]
                 _saved_snap_k = (
@@ -48996,28 +49266,6 @@ def show_preflight_window(
             "  without your confirmation).\n"
             "• Uncheck if you prefer to disable automatic update checks on startup and review/download\n"
             "  updates manually via 'Inspect Source ↗'."
-        )
-
-        r_ver_cnt = tk.Frame(sec3, bg="#131922")
-        r_ver_cnt.pack(fill="x", pady=(6, 0))
-        cb_ver_cnt = make_glass_checkbutton(
-            r_ver_cnt,
-            text="Count My Install in Daily Version Totals (Zero-ID)",
-            variable=var_share_version_count,
-            font=("Arial", 10, "bold"),
-            fg="#94a3b8",
-            bg="#131922",
-            anchor="w",
-        )
-        cb_ver_cnt.pack(side="left")
-        _ver_cnt_ch = "beta" if _is_beta_channel_build() else "main"
-        attach_tooltip(
-            cb_ver_cnt,
-            "Daily Active Version Totals (Zero-ID · Off by Default / Opt-In):\n"
-            f"• Off by default. If checked, sends ONLY {{\"version\":\"{APP_VERSION}\",\"channel\":\"{_ver_cnt_ch}\"}} once per ET day\n"
-            "  starting the day after your first launch (1-day initial grace period).\n"
-            "• No ID sent, no account data, nothing per-request stored — increments a single aggregate counter.\n"
-            "• Leave unchecked to stay opted out, or check anytime if you'd like your install counted."
         )
 
         _wb_dlg_st = read_windows_startup_status()
@@ -49291,8 +49539,6 @@ def show_preflight_window(
                         fg="#7dd3fc" if _is_beta_ch_static else "#cbd5e1",
                         bg="#1a2636",
                     )
-            if "cb_zero_id_checkin" in active_p_keys and cb_ver_cnt.winfo_exists():
-                cb_ver_cnt.config(fg="#94a3b8")
             if "cb_win_boot" in active_p_keys and cb_win_boot.winfo_exists():
                 cb_win_boot.config(fg="#cbd5e1")
             if (
@@ -49406,11 +49652,6 @@ def show_preflight_window(
                                     fg="#ffffff",
                                     bg="#0284c7",
                                 )
-                        if (
-                            "cb_zero_id_checkin" in p_keys
-                            and cb_ver_cnt.winfo_exists()
-                        ):
-                            cb_ver_cnt.config(fg="#67e8f9")
                         if "cb_win_boot" in p_keys and cb_win_boot.winfo_exists():
                             cb_win_boot.config(fg="#67e8f9")
                         if (
@@ -54993,7 +55234,6 @@ def show_preflight_window(
         _clear_boot_pending_marker()
         if _IS_MAIN_PROCESS:
             start_background_update_check(pf, cancel_pf_fn=_cancel_pf_timers)
-            schedule_daily_version_checkin(pf)
 
         if _pf_initial_shown.get("needs_bg_sync") or getattr(
             active_adapter, "_fast_auth_deferred", False
@@ -55465,6 +55705,18 @@ def show_preflight_window(
                     threading.Thread(
                         target=_bg_startup_reconnect_worker, daemon=True
                     ).start()
+
+    if parent is None and is_running_in_downloads_folder(SCRIPT_DIR):
+        try:
+            if default_status_lbl is not None and not str(
+                default_status_lbl.cget("text") or ""
+            ).strip().startswith(("🔑", "⚠️")):
+                default_status_lbl.config(
+                    text="💡 Running inside Downloads — move Enforcer into its own folder (e.g. ~\\PnL_Enforcer) for cleanest safety.",
+                    fg="#fbbf24",
+                )
+        except Exception:
+            pass
 
     if post_daily_breach_prompt:
         pf.after(150, show_daily_breach_return_notice)
@@ -61110,11 +61362,25 @@ def _build_changelog_nav_bar(parent_card, txt_box, nav_ctrl):
 
 
 def show_update_available_dialog(
-    curr_ver, new_ver, changelog_md="", parent=None
+    curr_ver, new_ver, changelog_md="", parent=None, source_url=None
 ):
     """Displays a dark-themed GUI popup when a new version is available,
     showing release notes and a clickable link to the full Changelog."""
     decision = {"install": False}
+    src_origin = str(_last_update_payload_source.get("origin") or "github")
+    eff_src_url = (
+        str(source_url).strip()
+        if source_url
+        else (
+            str(_last_update_payload_source.get("source_url") or "").strip()
+            or get_source_diff_web_url()
+        )
+    )
+    eff_src_lbl = (
+        "Inspect Gist Source ↗"
+        if (not source_url and src_origin == "gist")
+        else "Inspect Source ↗"
+    )
     try:
         is_standalone = parent is None
         if not is_standalone:
@@ -61173,7 +61439,7 @@ def show_update_available_dialog(
 
         make_stadium_button(
             hdr_row,
-            text="Inspect Source ↗",
+            text=eff_src_lbl,
             font=("Arial", 9, "bold"),
             fill_color="#161f2c",
             border_color="#475569",
@@ -61184,7 +61450,7 @@ def show_update_available_dialog(
             canvas_bg="#0d1117",
             height=30,
             pad_x=20,
-            command=lambda: webbrowser.open(get_source_diff_web_url()),
+            command=lambda u=eff_src_url: webbrowser.open(u),
         ).pack(side="right", padx=(0, 8))
 
         tk.Label(
@@ -62025,6 +62291,49 @@ def is_running_directly_on_desktop(
     if not desk_set:
         return False
     return bool(_collect_norm_dir_variants(chk_dir) & desk_set)
+
+
+def is_running_in_downloads_folder(script_dir=None, user_home=None, env_map=None):
+    """Returns True ONLY when script_dir itself is a root Downloads directory
+    (never True for dedicated subfolders like Downloads\\PnL_Enforcer)."""
+    chk_dir = script_dir if script_dir else SCRIPT_DIR
+    if not chk_dir:
+        return False
+    eff_home = os.path.normpath(
+        os.path.abspath(user_home if user_home else USER_HOME)
+    )
+    dl_cands = [os.path.join(eff_home, "Downloads")]
+    eff_env = (
+        env_map
+        if env_map is not None
+        else (os.environ if user_home is None else {})
+    )
+    for od_key in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+        od_root = str(eff_env.get(od_key, "") or "").strip()
+        if od_root:
+            dl_cands.append(os.path.join(od_root, "Downloads"))
+    if user_home is None and env_map is None and _IS_MAIN_PROCESS and sys.platform == "win32":
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+                0,
+                winreg.KEY_QUERY_VALUE,
+            ) as hk:
+                val_dl, _ = winreg.QueryValueEx(
+                    hk, "{374DE290-123F-4565-9164-39C4925E467B}"
+                )
+                exp_dl = _expand_win_env_vars_percent_only(val_dl)
+                if exp_dl:
+                    dl_cands.append(exp_dl)
+        except Exception:
+            pass
+    dl_norm_set = set()
+    for d in dl_cands:
+        dl_norm_set.update(_collect_norm_dir_variants(d))
+    return bool(_collect_norm_dir_variants(chk_dir) & dl_norm_set)
 
 
 def _get_primary_desktop_dir(
@@ -63462,175 +63771,9 @@ def show_release_notes_dialog(
 
 
 UPDATE_CHECK_STAMP_PATH = os.path.join(USER_HOME, ".enforcer_update_check_ts")
-VERSION_CHECKIN_ENDPOINT = "https://pnl-enforcer-logs.dbcodez-logs.workers.dev/checkin"
-VERSION_CHECKIN_STAMP_PATH = os.path.join(USER_HOME, ".enforcer_checkin_stamp")
-VERSION_CHECKIN_FAIL_COOLDOWN_SEC = 3600.0
-_version_checkin_lock = threading.RLock()
-_version_checkin_attempted_this_proc = False
-_version_checkin_transport_override = None
-_version_checkin_allow_sandbox = False
+_last_update_payload_source = {"origin": "github", "source_url": ""}
 _SINGLE_INSTANCE_MUTEX_HANDLE = None
 SINGLE_INSTANCE_MUTEX_NAME = "Local\\PnLEnforcerBeta_SingleInstance_Mutex"
-
-
-def _read_version_checkin_stamp():
-    with _version_checkin_lock:
-        try:
-            if os.path.isfile(VERSION_CHECKIN_STAMP_PATH):
-                with open(VERSION_CHECKIN_STAMP_PATH, "r", encoding="utf-8") as sf:
-                    data = json.load(sf)
-                if isinstance(data, dict):
-                    return data
-        except Exception:
-            pass
-    return {}
-
-
-def _write_version_checkin_stamp(stamp_dict):
-    with _version_checkin_lock:
-        if not isinstance(stamp_dict, dict):
-            return False
-        return _write_json_dict_atomic(VERSION_CHECKIN_STAMP_PATH, dict(stamp_dict))
-
-
-def _set_version_checkin_sticky_opt_out(opt_out_bool):
-    with _version_checkin_lock:
-        st = _read_version_checkin_stamp()
-        st["opt_out"] = bool(opt_out_bool)
-        return _write_version_checkin_stamp(st)
-
-
-def _is_version_checkin_enabled(cfg=None):
-    st = _read_version_checkin_stamp()
-    if st.get("opt_out") is True:
-        return False
-    c_src = cfg if isinstance(cfg, dict) else (config if isinstance(config, dict) else {})
-    return bool(c_src.get("share_anonymous_version_count", False))
-
-
-def _build_version_checkin_payload(channel_override=None):
-    ch = (
-        channel_override
-        if channel_override in ("main", "beta")
-        else ("beta" if _is_beta_channel_build() else "main")
-    )
-    return {"version": str(APP_VERSION), "channel": ch}
-
-
-def _run_daily_version_checkin_once(now_ts=None, today_et=None):
-    """Performs at most one daily Zero-ID check-in per ET calendar day after a
-    1-day initial grace period. Never sends an ID, never reads or writes
-    enforcer_config.json (`save_config`), and never blocks or raises on failure."""
-    global _version_checkin_attempted_this_proc
-    import urllib.error
-    import urllib.request
-
-    with _version_checkin_lock:
-        if ("--check-update" in sys.argv) or ("--preview-update-dialog" in sys.argv):
-            return "DISABLED_ENV"
-        if not _version_checkin_allow_sandbox and (
-            _is_git_repo_checkout() or _is_sandboxed_temp_home()
-        ):
-            return "DISABLED_ENV"
-        if not _is_version_checkin_enabled():
-            return "OPT_OUT"
-        if _version_checkin_attempted_this_proc:
-            return "PROC_ONCE"
-
-        eff_today = str(today_et or get_today_str())
-        eff_now = float(time.time() if now_ts is None else now_ts)
-        st = _read_version_checkin_stamp()
-        first_seen = str(st.get("first_seen_date") or "").strip()
-        if not first_seen:
-            st["first_seen_date"] = eff_today
-            _write_version_checkin_stamp(st)
-            _version_checkin_attempted_this_proc = True
-            return "GRACE_DAY"
-        if first_seen == eff_today:
-            _version_checkin_attempted_this_proc = True
-            return "GRACE_DAY"
-        if str(st.get("last_sent_date") or "").strip() == eff_today:
-            _version_checkin_attempted_this_proc = True
-            return "ALREADY_SENT"
-
-        last_att = 0.0
-        try:
-            last_att = float(st.get("last_attempt_ts", 0.0) or 0.0)
-        except Exception:
-            last_att = 0.0
-        if last_att > 0.0 and (eff_now - last_att) < VERSION_CHECKIN_FAIL_COOLDOWN_SEC:
-            _version_checkin_attempted_this_proc = True
-            return "THROTTLED"
-
-        _version_checkin_attempted_this_proc = True
-        st["last_attempt_ts"] = eff_now
-        _write_version_checkin_stamp(st)
-        payload = _build_version_checkin_payload()
-
-    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    if len(body) > 128:
-        return "PAYLOAD_TOO_LARGE"
-
-    req = urllib.request.Request(
-        VERSION_CHECKIN_ENDPOINT,
-        data=body,
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent": f"PnL-Enforcer-Checkin/{APP_VERSION}",
-            "Cache-Control": "no-store",
-        },
-        method="POST",
-    )
-    try:
-        if callable(_version_checkin_transport_override):
-            resp_ctx = _version_checkin_transport_override(req, 4.0)
-        else:
-            resp_ctx = _urlopen_https(req, timeout=4.0)
-        with resp_ctx as resp:
-            status = int(getattr(resp, "status", None) or resp.getcode() or 204)
-        if 200 <= status < 300:
-            with _version_checkin_lock:
-                st2 = _read_version_checkin_stamp()
-                st2["last_sent_date"] = eff_today
-                _write_version_checkin_stamp(st2)
-            return "SENT"
-        return "RETRY_LATER"
-    except urllib.error.HTTPError as he:
-        if 400 <= he.code < 500 and he.code != 429:
-            with _version_checkin_lock:
-                st2 = _read_version_checkin_stamp()
-                st2["last_sent_date"] = eff_today
-                _write_version_checkin_stamp(st2)
-            return f"REJECTED_{he.code}"
-        return "RETRY_LATER"
-    except Exception:
-        return "RETRY_LATER"
-
-
-def schedule_daily_version_checkin(parent_pf):
-    """Schedules the non-blocking Zero-ID daily check-in ~5 seconds after
-    Pre-Flight opens so startup latency and network calls are never impacted."""
-    if parent_pf is None:
-        return
-    if ("--check-update" in sys.argv) or ("--preview-update-dialog" in sys.argv):
-        return
-    if not _version_checkin_allow_sandbox and (
-        _is_git_repo_checkout() or _is_sandboxed_temp_home()
-    ):
-        return
-
-    def _kick():
-        try:
-            threading.Thread(
-                target=_run_daily_version_checkin_once, daemon=True
-            ).start()
-        except Exception:
-            pass
-
-    try:
-        parent_pf.after(5000, _kick)
-    except Exception:
-        pass
 
 
 def _is_another_instance_running():
@@ -63744,12 +63887,21 @@ def _fetch_available_update_payload(
         active_raw_base = (
             BETA_GITHUB_RAW_BASE if is_beta else GITHUB_RAW_BASE
         )
+        active_gist_web_url = (
+            f"https://gist.github.com/DBCodez/{BETA_GIST_BUNDLE_ID}"
+            if is_beta
+            else f"https://gist.github.com/DBCodez/{MAIN_GIST_BUNDLE_ID}"
+        )
         candidate_urls = [
             f"{active_raw_base}enforcer.py?t={ts}",
             f"{active_enforcer_raw}?t={ts}",
         ]
         best_ver = None
         best_bytes = None
+        _last_update_payload_source["origin"] = "github"
+        _last_update_payload_source["source_url"] = get_source_diff_web_url(
+            channel=target_ch
+        )
 
         for url in candidate_urls:
             try:
@@ -63783,31 +63935,17 @@ def _fetch_available_update_payload(
                     continue
                 best_ver = parsed_v or v_cand
                 best_bytes = rem_bytes
+                if "gist.githubusercontent.com" in url:
+                    _last_update_payload_source["origin"] = "gist"
+                    _last_update_payload_source["source_url"] = active_gist_web_url
+                else:
+                    _last_update_payload_source["origin"] = "github"
+                    _last_update_payload_source["source_url"] = (
+                        get_source_diff_web_url(channel=target_ch)
+                    )
                 break
             except Exception:
                 continue
-
-        if (not _desktop_tidy_in_progress) and (not os.path.exists(ICON_PATH)):
-            ico_bytes = (
-                _fetch_remote_doc_bytes("enforcer.ico", ts=ts, channel=target_ch)
-                if channel in ("main", "beta")
-                else _fetch_remote_doc_bytes("enforcer.ico", ts=ts)
-            )
-            if ico_bytes and not _desktop_tidy_in_progress:
-                tmp_ico = f"{ICON_PATH}.{os.getpid()}.tmp"
-                try:
-                    with open(tmp_ico, "wb") as icf:
-                        icf.write(ico_bytes)
-                    if not _desktop_tidy_in_progress:
-                        os.replace(tmp_ico, ICON_PATH)
-                    elif os.path.exists(tmp_ico):
-                        os.remove(tmp_ico)
-                except Exception:
-                    try:
-                        if os.path.exists(tmp_ico):
-                            os.remove(tmp_ico)
-                    except OSError:
-                        pass
 
         if best_ver is None:
             print(f"Version check: v{APP_VERSION} (Offline / skipped)")
@@ -64594,17 +64732,30 @@ def _is_update_version_skipped(cand_ver):
 
 
 def _peek_saved_check_updates_pref():
-    """Reads check_updates_on_startup from CONFIG_PATH (defaults to True)."""
+    """Reads check_updates_on_startup ONLY after the Liability Waiver has been
+    accepted. Returns False when CONFIG_PATH is missing, unreadable, or before
+    waiver consent so brand-new installs and code grabbers never make unprompted
+    pre-waiver update calls."""
     try:
-        if isinstance(config, dict) and "check_updates_on_startup" in config:
+        if (
+            _config_loaded_once
+            and (not _config_load_corrupt)
+            and isinstance(config, dict)
+        ):
+            if not bool(config.get("waiver_accepted", False)):
+                return False
             return bool(config.get("check_updates_on_startup", True))
-        if os.path.exists(CONFIG_PATH):
+        if os.path.isfile(CONFIG_PATH):
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            if not isinstance(data, dict) or not bool(
+                data.get("waiver_accepted", False)
+            ):
+                return False
             return bool(data.get("check_updates_on_startup", True))
     except Exception:
-        pass
-    return True
+        return False
+    return False
 
 
 def check_for_updates_cli(restart_on_update=False, skip_if_recent=False):

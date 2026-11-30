@@ -48,10 +48,14 @@ if not defined PY_CMD (
     )
 )
 
-:: 3. If still not found, auto-install Python 3.12 + PATH via Windows winget
+:: 3. If still not found, prompt before installing Python 3.12 + PATH via Windows winget
 if not defined PY_CMD (
     echo [NOTICE] Python was not found on your system.
-    echo Automatically installing Python 3.12 and adding it to PATH...
+    set "INSTALL_PY_ANS=Y"
+    set /p "INSTALL_PY_ANS=Install Python 3.12 automatically via Windows winget? [Y/n]: "
+    if /i "!INSTALL_PY_ANS!"=="N" exit /b 1
+    if /i "!INSTALL_PY_ANS!"=="NO" exit /b 1
+    echo Installing Python 3.12 and adding it to PATH...
     echo ^(If a Windows permission prompt appears, click Yes^)
     echo.
     winget install -e --id Python.Python.3.12 --accept-package-agreements --accept-source-agreements --override "/passive PrependPath=1 Include_test=0"
@@ -74,26 +78,32 @@ if not defined PY_CMD (
 echo Using Python: "!PY_CMD!"
 echo Checking required broker libraries (Schwab ^& Webull)...
 
+"!PY_CMD!" -c "import PIL" >nul 2>&1
+if !errorlevel! neq 0 (
+    echo Installing Pillow UI renderer...
+    "!PY_CMD!" -m pip install "pillow>=10.2.0"
+)
+
 "!PY_CMD!" -c "import schwab" >nul 2>&1
 if !errorlevel! neq 0 (
     echo Installing schwab-py...
-    "!PY_CMD!" -m pip install --upgrade "schwab-py==1.5.1" "authlib==1.8.0" "httpx==0.28.1"
+    "!PY_CMD!" -m pip install "schwab-py==1.5.1" "authlib==1.8.0" "httpx==0.28.1"
 )
 
 "!PY_CMD!" -c "import six, jmespath, requests, urllib3, certifi, cryptography, cachetools; from webull.core.client import ApiClient; from webull.trade.trade_client import TradeClient" >nul 2>&1
 if !errorlevel! neq 0 (
     echo Installing Webull OpenAPI SDK and dependencies...
-    "!PY_CMD!" -m pip install --upgrade six jmespath protobuf paho-mqtt requests urllib3 certifi cryptography cachetools
-    "!PY_CMD!" -m pip install --upgrade --no-deps --ignore-requires-python "webull-openapi-python-sdk==3.0.4"
+    "!PY_CMD!" -m pip install "six>=1.16.0" "jmespath>=1.0.1" "protobuf>=4.25.0" "paho-mqtt>=1.6.1" "requests>=2.31.0" "urllib3>=2.0.0" "certifi>=2024.2.2" "cryptography>=42.0.0" "cachetools>=5.3.0"
+    "!PY_CMD!" -m pip install --no-deps --ignore-requires-python "webull-openapi-python-sdk==3.0.4"
 )
 
-:: 4. Bootstrap missing files if user only downloaded Launch_Enforcer.bat, then check for updates
+:: 4. Bootstrap missing files if user only downloaded Launch_Enforcer.bat, validating enforcer.py syntax before writing
 if not exist "enforcer.py" (
     echo Downloading PnL Enforcer Beta files...
-    "!PY_CMD!" -c "import time, urllib.request; gh='https://raw.githubusercontent.com/DBCodez/pnl-enforcer-beta/main/'; gs='https://gist.githubusercontent.com/DBCodez/6442a3ab2767aeb5ba0b13940d012634/raw/'; t='?t='+str(int(time.time())); hdr={'User-Agent':'PnL-Enforcer-Updater'}; fns=('enforcer.py','README.md','CHANGELOG.md','LICENSE.txt','enforcer.ico'); wb='wb'; exec('def dl(fn):\n for b in (gh, gs):\n  try:\n   return urllib.request.urlopen(urllib.request.Request(b+fn+t, headers=hdr), timeout=10).read()\n  except Exception:\n   pass\nfor fn in fns:\n d=dl(fn)\n if d:\n  open(fn,wb).write(d)')"
+    "!PY_CMD!" -c "import os, time, urllib.request; gh='https://raw.githubusercontent.com/DBCodez/pnl-enforcer-beta/main/'; gs='https://gist.githubusercontent.com/DBCodez/6442a3ab2767aeb5ba0b13940d012634/raw/'; t='?t='+str(int(time.time())); hdr={'User-Agent':'PnL-Enforcer-Updater'}; fns=('enforcer.py','README.md','CHANGELOG.md','LICENSE.txt','enforcer.ico'); wb='wb'; exec('def ok_py(b):\n try:\n  s=b.decode(\x27utf-8\x27)\n  return (\x27def data_loop\x27 in s) and bool(compile(s,\x27enforcer.py\x27,\x27exec\x27))\n except Exception:\n  return False\ndef dl(fn):\n for b in (gh, gs):\n  try:\n   d=urllib.request.urlopen(urllib.request.Request(b+fn+t, headers=hdr), timeout=10).read()\n   if d and (not fn==\x27enforcer.py\x27 or ok_py(d)) and (not fn==\x27CHANGELOG.md\x27 or b\x27<html\x27 not in d[:512].lower()):\n    return d\n  except Exception:\n   pass\ne_b=dl(\x27enforcer.py\x27)\nif e_b:\n open(\x27enforcer.py.tmp\x27,wb).write(e_b); os.replace(\x27enforcer.py.tmp\x27,\x27enforcer.py\x27)\n for fn in fns[1:]:\n  d=dl(fn)\n  if d:\n   open(fn,wb).write(d)')"
 )
 if not exist "enforcer.py" (
-    echo [ERROR] Could not download PnL Enforcer files. Check internet connection and try again.
+    echo [ERROR] Could not download or verify PnL Enforcer files ^(check internet / captive Wi-Fi portal and try again^).
     pause
     exit /b 1
 )
@@ -104,7 +114,7 @@ findstr /c:"--check-update" enforcer.py >nul 2>&1
 if !errorlevel! equ 0 (
     "!PY_CMD!" enforcer.py --check-update
 ) else (
-    "!PY_CMD!" -c "import os, re, time, urllib.request; gh='https://raw.githubusercontent.com/DBCodez/pnl-enforcer-beta/main/'; gs='https://gist.githubusercontent.com/DBCodez/6442a3ab2767aeb5ba0b13940d012634/raw/'; t='?t='+str(int(time.time())); hdr={'User-Agent':'PnL-Enforcer-Updater'}; ef='enforcer.py'; et='enforcer.py.tmp'; yn=('y','yes'); dl_b=b'def data_loop'; rem=b''; exec('for b in (gh, gs):\n try:\n  cand=urllib.request.urlopen(urllib.request.Request(b+ef+t, headers=hdr), timeout=4).read()\n  if dl_b in cand:\n   rem=cand\n   break\n except Exception:\n  pass'); txt=rem.decode('utf-8','replace') if rem else ''; m=re.search(r'(?m)^APP_VERSION\s*=\s*.([0-9.]+).', txt) if txt else None; v=m.group(1) if m else 'latest'; ans=(input(f'\nNew version v{v} available. Download and install now? (Y/N): ').strip().lower() if rem else ''); (open(et,'wb').write(rem), os.replace(et,ef), print(f'[SUCCESS] Updated to v{v}.')) if ans in yn and 'def data_loop' in txt else None" 2>nul
+    "!PY_CMD!" -c "import os, re, time, urllib.request; gh='https://raw.githubusercontent.com/DBCodez/pnl-enforcer-beta/main/'; gs='https://gist.githubusercontent.com/DBCodez/6442a3ab2767aeb5ba0b13940d012634/raw/'; t='?t='+str(int(time.time())); hdr={'User-Agent':'PnL-Enforcer-Updater'}; ef='enforcer.py'; et='enforcer.py.tmp'; yn=('y','yes'); dl_b=b'def data_loop'; rem=b''; pv=lambda s: tuple(int(x) for x in re.findall(r'\d+', s or '0')); ltxt=open(ef,'r',encoding='utf-8',errors='replace').read() if os.path.isfile(ef) else ''; lm=re.search(r'(?m)^APP_VERSION\s*=\s*.([0-9.]+).', ltxt); lv=lm.group(1) if lm else '0'; exec('for b in (gh, gs):\n try:\n  cand=urllib.request.urlopen(urllib.request.Request(b+ef+t, headers=hdr), timeout=4).read()\n  cs=cand.decode(\x27utf-8\x27) if dl_b in cand else \x27\x27\n  if cs and compile(cs,ef,\x27exec\x27):\n   rem=cand\n   break\n except Exception:\n  pass'); txt=rem.decode('utf-8','replace') if rem else ''; m=re.search(r'(?m)^APP_VERSION\s*=\s*.([0-9.]+).', txt) if txt else None; v=m.group(1) if m else ''; is_new=bool(v and pv(v)>pv(lv)); ans=(input(f'\nNew version v{v} available. Download and install now? (Y/N): ').strip().lower() if is_new else ''); (open(et,'wb').write(rem), os.replace(et,ef), print(f'[SUCCESS] Updated to v{v}.')) if ans in yn and is_new else None" 2>nul
 )
 
 echo Launching PnL Enforcer...
