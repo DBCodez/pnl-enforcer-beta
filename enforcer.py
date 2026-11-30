@@ -5,14 +5,18 @@ Not financial advice; no guarantee of loss prevention; not affiliated with Schwa
 See LICENSE.txt for full terms, limitation of liability, and indemnification.
 """
 
-APP_VERSION = "0.9.92"
+APP_VERSION = "0.9.93"
 
 import os
+import io
 import sys
 import re
 import math
+import wave
 import zlib
 import struct
+from array import array
+from collections import OrderedDict
 import uuid
 import json
 import hashlib
@@ -787,6 +791,101 @@ def _get_glass_checkbox_photo(
     return photo
 
 
+def _get_glass_toggle_switch_photo(
+    widget, bg_hex, is_on, on_hex="#10b981", dimmed=False
+):
+    """Renders and caches an anti-aliased `28x14` RGBA pill-switch icon (`[o-]`
+    when OFF, `[-o]` lit in `on_hex` when ON) for toggle-mode stadium pills."""
+    w, h = 28, 14
+    bytes_key = (
+        "TOGGLE_SW",
+        str(bg_hex).lower(),
+        bool(is_on),
+        str(on_hex).lower(),
+        bool(dimmed),
+    )
+    try:
+        interp_id = int(widget.tk.interpaddr())
+    except Exception:
+        interp_id = id(widget)
+    photo_key = (interp_id,) + bytes_key
+    cached_p = _GLASS_PHOTO_CACHE.get(photo_key)
+    if cached_p is not None:
+        return cached_p
+
+    png_bytes = _GLASS_PNG_BYTES_CACHE.get(bytes_key)
+    if png_bytes is None:
+        bg_r, bg_g, bg_b = _hex_to_rgb_tuple(bg_hex, (20, 24, 32))
+        if dimmed:
+            tr_r, tr_g, tr_b = (24, 31, 42)
+            bd_r, bd_g, bd_b = (51, 65, 85)
+            th_r, th_g, th_b = (100, 116, 139)
+        elif is_on:
+            tr_r, tr_g, tr_b = _hex_to_rgb_tuple(on_hex, (16, 185, 129))
+            bd_r, bd_g, bd_b = _hex_to_rgb_tuple(
+                _blend_hex(on_hex, "#ffffff", 0.35), (110, 231, 183)
+            )
+            th_r, th_g, th_b = (248, 250, 252)
+        else:
+            tr_r, tr_g, tr_b = (13, 18, 26)
+            bd_r, bd_g, bd_b = (71, 85, 105)
+            th_r, th_g, th_b = (203, 213, 225)
+
+        cx_mid, cy_mid = 13.5, 6.5
+        half_len = 7.0
+        track_r = 5.5
+        thumb_cx = 19.5 if is_on else 7.5
+        thumb_r = 3.9
+        rows = []
+
+        for y in range(h):
+            row = bytearray(b"\x00")
+            dy = y - cy_mid
+            for x in range(w):
+                dx_seg = max(0.0, abs(x - cx_mid) - half_len)
+                d_tr = math.hypot(dx_seg, dy) - track_r
+                outer_cov = max(0.0, min(1.0, 0.5 - d_tr))
+                if outer_cov <= 0.0:
+                    row += bytes((bg_r, bg_g, bg_b, 255))
+                    continue
+
+                inner_cov = max(0.0, min(1.0, -0.55 - d_tr))
+                sheen = max(0.0, (cy_mid - y) / track_r) * (0.12 if dimmed else 0.22)
+                ir = tr_r + (255 - tr_r) * sheen
+                ig = tr_g + (255 - tr_g) * sheen
+                ib = tr_b + (255 - tr_b) * sheen
+
+                d_th = math.hypot(x - thumb_cx, dy) - thumb_r
+                th_cov = max(0.0, min(1.0, 0.55 - d_th))
+                if th_cov > 0.0:
+                    ir = ir * (1.0 - th_cov) + th_r * th_cov
+                    ig = ig * (1.0 - th_cov) + th_g * th_cov
+                    ib = ib * (1.0 - th_cov) + th_b * th_cov
+
+                pr = bd_r * (1.0 - inner_cov) + ir * inner_cov
+                pg = bd_g * (1.0 - inner_cov) + ig * inner_cov
+                pb = bd_b * (1.0 - inner_cov) + ib * inner_cov
+                fr = int(bg_r * (1.0 - outer_cov) + pr * outer_cov)
+                fg = int(bg_g * (1.0 - outer_cov) + pg * outer_cov)
+                fb = int(bg_b * (1.0 - outer_cov) + pb * outer_cov)
+                row += bytes(
+                    (
+                        max(0, min(255, fr)),
+                        max(0, min(255, fg)),
+                        max(0, min(255, fb)),
+                        255,
+                    )
+                )
+            rows.append(bytes(row))
+
+        png_bytes = _pack_rgba_png(w, h, b"".join(rows))
+        _GLASS_PNG_BYTES_CACHE[bytes_key] = png_bytes
+
+    photo = tk.PhotoImage(master=widget, data=png_bytes)
+    _GLASS_PHOTO_CACHE[photo_key] = photo
+    return photo
+
+
 class GlassCheckbutton(tk.Label):
     """Dark-glass custom checkbox widget backed by tk.Label so it never suffers
     from Windows tk.Checkbutton white selectcolor boxes, sunken relief borders,
@@ -992,6 +1091,382 @@ class NeonBarCanvas(tk.Canvas):
             self.create_rectangle(0, 0, 3, h, fill=self._core_color, outline="")
 
 
+_ASTRAL_EMOJI_RUN_RE = re.compile(r"((?:[\U0001F000-\U0001FAFF]\uFE0F?)+)")
+_FONT_MEASURE_INT_CACHE = {}
+
+
+def _has_astral_emoji(text):
+    if not text:
+        return False
+    for ch in str(text):
+        o = ord(ch)
+        if 0x1F000 <= o <= 0x1FAFF:
+            return True
+    return False
+
+
+def _get_tk_font_metrics_px(widget, font_spec):
+    """Queries (-ascent, -linespace) directly via Tcl 'font metrics' without
+    allocating Python tkfont.Font objects (avoiding Font.__del__ GC leaks)."""
+    try:
+        asc = int(
+            widget.tk.call(
+                "font", "metrics", font_spec, "-displayof", widget._w, "-ascent"
+            )
+        )
+        lsp = int(
+            widget.tk.call(
+                "font", "metrics", font_spec, "-displayof", widget._w, "-linespace"
+            )
+        )
+        return max(1, asc), max(1, lsp)
+    except Exception:
+        return 12, 16
+
+
+def _measure_tk_text_px(widget, font_spec, seg_text, asc_px=None):
+    """Measures pixel advance width via Tcl 'font measure' with a bounded
+    integer cache keyed by (font_spec, ascent_px, seg_text)."""
+    if not seg_text:
+        return 0
+    if asc_px is None:
+        asc_px, _ = _get_tk_font_metrics_px(widget, font_spec)
+    cache_k = (str(font_spec), int(asc_px), seg_text)
+    cached = _FONT_MEASURE_INT_CACHE.get(cache_k)
+    if cached is not None:
+        return cached
+    try:
+        px = int(
+            widget.tk.call(
+                "font",
+                "measure",
+                font_spec,
+                "-displayof",
+                widget._w,
+                seg_text,
+            )
+        )
+    except Exception:
+        px = len(seg_text) * 7
+    if len(_FONT_MEASURE_INT_CACHE) >= 512:
+        _FONT_MEASURE_INT_CACHE.clear()
+    _FONT_MEASURE_INT_CACHE[cache_k] = px
+    return px
+
+
+def _compute_emoji_lift_px(asc_px, y_center=None, linespace_px=None):
+    """Computes the upward baseline lift in pixels for Win32 Segoe UI Emoji
+    fallback glyphs (2px at 100% DPI 8-12pt; scales cleanly at 125%/150% DPI),
+    clamped so top ink never clips above y=0 on compact capsules."""
+    lift = max(2, int(round(float(asc_px) * 0.16)))
+    if y_center is not None and linespace_px is not None:
+        headroom = int(float(y_center) - (float(linespace_px) / 2.0))
+        if headroom >= 1:
+            lift = min(lift, headroom)
+    return max(1, lift)
+
+
+def _draw_baseline_aligned_canvas_text(
+    canvas, x, y, text, font, fill, anchor="center", tags=("_lbl",)
+):
+    """Draws Canvas text with Supplementary-Plane emojis (U+1F000..U+1FAFF)
+    lifted onto the alphabetic baseline, using a zero-overhead single-item fast
+    path whenever no Astral emoji is present."""
+    s = str(text or "")
+    if not s or not _has_astral_emoji(s):
+        return canvas.create_text(
+            x, y, text=s, font=font, fill=fill, anchor=anchor, tags=tags
+        )
+
+    parts = [p for p in _ASTRAL_EMOJI_RUN_RE.split(s) if p]
+    asc_px, lsp_px = _get_tk_font_metrics_px(canvas, font)
+    seg_ws = [_measure_tk_text_px(canvas, font, p, asc_px) for p in parts]
+    total_w = sum(seg_ws)
+    lift_px = _compute_emoji_lift_px(
+        asc_px,
+        y_center=y if anchor in ("center", "w", "e") else None,
+        linespace_px=lsp_px,
+    )
+
+    anc_s = str(anchor or "center").lower()
+    if anc_s in ("w", "nw", "sw"):
+        x0 = float(x)
+    elif anc_s in ("e", "ne", "se"):
+        x0 = float(x) - float(total_w)
+    else:
+        x0 = float(x) - (float(total_w) / 2.0)
+
+    if anc_s.startswith("n"):
+        v_anc = "nw"
+    elif anc_s.startswith("s"):
+        v_anc = "sw"
+    else:
+        v_anc = "w"
+
+    cum_w = 0
+    first_id = None
+    for seg, seg_w in zip(parts, seg_ws):
+        rx = int(round(x0 + cum_w))
+        ry = int(round(y - lift_px)) if _has_astral_emoji(seg) else int(round(y))
+        cid = canvas.create_text(
+            rx, ry, text=seg, font=font, fill=fill, anchor=v_anc, tags=tags
+        )
+        if first_id is None:
+            first_id = cid
+        cum_w += seg_w
+    return first_id
+
+
+def _lift_text_widget_emojis(txt_box, start_index="1.0", stop_index="end"):
+    """Applies a positive vertical baseline offset tag ('_emoji_lift') to all
+    U+1F000..U+1FAFF emojis in a tk.Text range using literal Tcl search (safe
+    across both UTF-16 surrogate Tcl 8.6 and UCS-4 / Tcl 9 builds). Returns
+    lift_px applied (or 0 if no Astral emoji is present)."""
+    try:
+        sub_txt = txt_box.get(start_index, stop_index)
+    except Exception:
+        return 0
+    distinct_em = sorted({ch for ch in sub_txt if 0x1F000 <= ord(ch) <= 0x1FAFF})
+    if not distinct_em:
+        return 0
+    asc_px, _ = _get_tk_font_metrics_px(txt_box, txt_box.cget("font"))
+    lift_px = _compute_emoji_lift_px(asc_px)
+    try:
+        txt_box.tag_configure("_emoji_lift", offset=lift_px)
+    except Exception:
+        return 0
+    cnt_var_name = "::_enf_emoji_search_cnt"
+    for ch in distinct_em:
+        pos = start_index
+        guard = 0
+        while guard < 2000:
+            guard += 1
+            try:
+                idx = str(
+                    txt_box.tk.call(
+                        txt_box._w,
+                        "search",
+                        "-count",
+                        cnt_var_name,
+                        "--",
+                        ch,
+                        pos,
+                        stop_index,
+                    )
+                )
+            except Exception:
+                break
+            if not idx:
+                break
+            try:
+                n_units = int(txt_box.tk.globalgetvar(cnt_var_name) or 1)
+            except Exception:
+                n_units = 1
+            if n_units <= 0:
+                n_units = 1
+            end_pos = f"{idx}+{n_units}c"
+            try:
+                txt_box.tag_add("_emoji_lift", idx, end_pos)
+                if bool(txt_box.compare(end_pos, ">=", stop_index)):
+                    break
+            except Exception:
+                break
+            pos = end_pos
+    return lift_px
+
+
+class AlignedEmojiLabel(tk.Canvas):
+    """Single-line tk.Label drop-in backed by tk.Canvas so U+1F000..U+1FAFF
+    emojis align cleanly on the alphabetic baseline while preserving .config(),
+    .configure(), .cget(), and ['key'] compatibility."""
+
+    _CUSTOM_KEYS = frozenset(
+        {
+            "text",
+            "fg",
+            "foreground",
+            "bg",
+            "background",
+            "font",
+            "padx",
+            "pady",
+            "anchor",
+            "justify",
+            "bd",
+            "borderwidth",
+            "fixed_height",
+        }
+    )
+
+    def __init__(self, parent, **kwargs):
+        self._text = ""
+        self._font = ("Arial", 9, "bold")
+        self._fg = "#e2e8f0"
+        self._bg = "#131922"
+        self._padx = 1
+        self._pady = 1
+        self._anchor = "center"
+        self._justify = "left"
+        self._fixed_height = None
+        init_kw = dict(kwargs)
+        self._extract_custom_opts(init_kw)
+        init_kw.setdefault("bd", 0)
+        init_kw.setdefault("highlightthickness", 0)
+        init_kw["bg"] = self._bg
+        init_kw.setdefault("width", 1)
+        init_kw.setdefault("height", 1)
+        super().__init__(parent, **init_kw)
+        self.bind("<Configure>", self._redraw)
+        self._sync_size_and_redraw()
+
+    def _extract_custom_opts(self, kw):
+        changed = False
+        if "text" in kw:
+            self._text = str(kw.pop("text") or "")
+            changed = True
+        if "font" in kw:
+            self._font = kw.pop("font")
+            changed = True
+        if "fg" in kw or "foreground" in kw:
+            val = kw.pop("fg", kw.pop("foreground", self._fg))
+            if "foreground" in kw:
+                kw.pop("foreground")
+            self._fg = str(val)
+            changed = True
+        if "bg" in kw or "background" in kw:
+            val = kw.pop("bg", kw.pop("background", self._bg))
+            if "background" in kw:
+                kw.pop("background")
+            self._bg = str(val)
+            changed = True
+        if "padx" in kw:
+            px_v = kw.pop("padx")
+            self._padx = int(px_v[0] if isinstance(px_v, (tuple, list)) else px_v)
+            changed = True
+        if "pady" in kw:
+            py_v = kw.pop("pady")
+            self._pady = int(py_v[0] if isinstance(py_v, (tuple, list)) else py_v)
+            changed = True
+        if "anchor" in kw:
+            self._anchor = str(kw.pop("anchor") or "center")
+            changed = True
+        if "justify" in kw:
+            self._justify = str(kw.pop("justify") or "left")
+            changed = True
+        if "fixed_height" in kw:
+            fh = kw.pop("fixed_height")
+            self._fixed_height = int(fh) if fh is not None else None
+            changed = True
+        kw.pop("bd", None)
+        kw.pop("borderwidth", None)
+        return changed
+
+    def _compute_req_dims(self):
+        if not self._text:
+            return 1, 1
+        asc_px, lsp_px = _get_tk_font_metrics_px(self, self._font)
+        txt_w = _measure_tk_text_px(self, self._font, self._text, asc_px)
+        req_w = max(2, int(txt_w + (2 * self._padx) + 2))
+        req_h = (
+            int(self._fixed_height)
+            if self._fixed_height is not None
+            else max(2, int(lsp_px + (2 * self._pady) + 2))
+        )
+        return req_w, req_h
+
+    def _sync_size_and_redraw(self):
+        req_w, req_h = self._compute_req_dims()
+        super().configure(width=req_w, height=req_h, bg=self._bg)
+        self._redraw()
+
+    def _redraw(self, event=None):
+        self.delete("all")
+        if not self._text:
+            return
+        req_w, req_h = self._compute_req_dims()
+        w = max(req_w, int(self.winfo_width()))
+        h = max(req_h, int(self.winfo_height()))
+        anc_s = str(self._anchor or "center").lower()
+        if anc_s in ("w", "nw", "sw"):
+            tx = self._padx + 1
+            anc_use = "w"
+        elif anc_s in ("e", "ne", "se"):
+            tx = w - self._padx - 1
+            anc_use = "e"
+        else:
+            tx = w // 2
+            anc_use = "center"
+        _draw_baseline_aligned_canvas_text(
+            self,
+            tx,
+            int(h // 2),
+            self._text,
+            self._font,
+            self._fg,
+            anchor=anc_use,
+        )
+
+    def configure(self, cnf=None, **kw):
+        if isinstance(cnf, dict):
+            merged = dict(cnf)
+            merged.update(kw)
+        elif cnf is not None:
+            return super().configure(cnf)
+        else:
+            merged = dict(kw)
+        if not merged:
+            return super().configure()
+        changed = self._extract_custom_opts(merged)
+        if merged:
+            super().configure(**merged)
+        if changed:
+            self._sync_size_and_redraw()
+        return None
+
+    config = configure
+
+    def cget(self, key):
+        k = str(key)
+        if k == "text":
+            return self._text
+        if k in ("fg", "foreground"):
+            return self._fg
+        if k in ("bg", "background"):
+            return self._bg
+        if k == "font":
+            return self._font
+        if k == "padx":
+            return self._padx
+        if k == "pady":
+            return self._pady
+        if k == "anchor":
+            return self._anchor
+        if k == "justify":
+            return self._justify
+        return super().cget(k)
+
+    __getitem__ = cget
+
+    def __setitem__(self, key, value):
+        self.configure(**{str(key): value})
+
+    def keys(self):
+        base_k = list(super().keys())
+        for extra_k in ("text", "fg", "foreground", "font", "padx", "pady", "anchor"):
+            if extra_k not in base_k:
+                base_k.append(extra_k)
+        return base_k
+
+
+def _make_emoji_header_label(parent, **kwargs):
+    """Factory for single-line modal/banner headers: returns AlignedEmojiLabel
+    only when text contains U+1F000..U+1FAFF and has no wraplength, otherwise
+    returns a standard tk.Label."""
+    if "wraplength" not in kwargs and _has_astral_emoji(kwargs.get("text", "")):
+        return AlignedEmojiLabel(parent, **kwargs)
+    return tk.Label(parent, **kwargs)
+
+
 class RulebookPillBadge(tk.Canvas):
     """Flat-glass rounded stadium badge ('● ACTIVE NOW' vs 'STANDBY') for Rulebook cards."""
 
@@ -1017,7 +1492,18 @@ class RulebookPillBadge(tk.Canvas):
 
     def _redraw(self, event=None):
         self.delete("all")
-        w = max(148, self.winfo_width())
+        min_w = max(
+            148,
+            int(
+                _measure_tk_text_px(
+                    self, ("Arial", 8, "bold"), "🔒 STANDBY (LOCKED)"
+                )
+                + 20
+            ),
+        )
+        if int(self["width"]) < min_w:
+            super().configure(width=min_w)
+        w = max(min_w, self.winfo_width())
         h = max(26, self.winfo_height())
         if self._active and self._locked:
             self._bg_photo = _get_glass_pill_photo(
@@ -1032,12 +1518,13 @@ class RulebookPillBadge(tk.Canvas):
                 corner_radius=None,
             )
             self.create_image(0, 0, image=self._bg_photo, anchor="nw")
-            self.create_text(
+            _draw_baseline_aligned_canvas_text(
+                self,
                 int(w // 2),
                 int(h // 2),
-                text="🔒 ACTIVE (LOCKED)",
-                font=("Arial", 8, "bold"),
-                fill="#fde68a"
+                "🔒 ACTIVE (LOCKED)",
+                ("Arial", 8, "bold"),
+                "#fde68a",
             )
         elif self._active:
             self._bg_photo = _get_glass_pill_photo(
@@ -1052,12 +1539,13 @@ class RulebookPillBadge(tk.Canvas):
                 corner_radius=None,
             )
             self.create_image(0, 0, image=self._bg_photo, anchor="nw")
-            self.create_text(
+            _draw_baseline_aligned_canvas_text(
+                self,
                 int(w // 2),
                 int(h // 2),
-                text="● ACTIVE NOW",
-                font=("Arial", 8, "bold"),
-                fill="#69f0ae"
+                "● ACTIVE NOW",
+                ("Arial", 8, "bold"),
+                "#69f0ae",
             )
         elif self._locked:
             self._bg_photo = _get_glass_pill_photo(
@@ -1072,12 +1560,13 @@ class RulebookPillBadge(tk.Canvas):
                 corner_radius=None,
             )
             self.create_image(0, 0, image=self._bg_photo, anchor="nw")
-            self.create_text(
+            _draw_baseline_aligned_canvas_text(
+                self,
                 int(w // 2),
                 int(h // 2),
-                text="🔒 STANDBY (LOCKED)",
-                font=("Arial", 8, "bold"),
-                fill="#94a3b8"
+                "🔒 STANDBY (LOCKED)",
+                ("Arial", 8, "bold"),
+                "#94a3b8",
             )
         else:
             self._bg_photo = _get_glass_pill_photo(
@@ -1092,12 +1581,13 @@ class RulebookPillBadge(tk.Canvas):
                 corner_radius=None,
             )
             self.create_image(0, 0, image=self._bg_photo, anchor="nw")
-            self.create_text(
+            _draw_baseline_aligned_canvas_text(
+                self,
                 int(w // 2),
                 int(h // 2),
-                text="STANDBY",
-                font=("Arial", 8, "bold"),
-                fill="#7f8fa3"
+                "STANDBY",
+                ("Arial", 8, "bold"),
+                "#7f8fa3",
             )
 
 
@@ -1384,20 +1874,22 @@ class HudCapsulePill(tk.Canvas):
                 left_x + 6, int(h // 2), image=self._led_photo, anchor="center"
             )
             if render_text:
-                self.create_text(
+                _draw_baseline_aligned_canvas_text(
+                    self,
                     left_x + 12 + gap_px + int(final_txt_w // 2),
                     int(h // 2),
-                    text=render_text,
-                    font=render_font,
-                    fill=txt_col,
+                    render_text,
+                    render_font,
+                    txt_col,
                 )
         else:
-            self.create_text(
+            _draw_baseline_aligned_canvas_text(
+                self,
                 int(w // 2),
                 int(h // 2),
-                text=render_text,
-                font=render_font,
-                fill=txt_col
+                render_text,
+                render_font,
+                txt_col,
             )
 
 
@@ -2041,6 +2533,8 @@ class GlassStadiumButton(tk.Canvas):
         menu=None,
         chevron=None,
         chevron_color=None,
+        toggle_state=None,
+        toggle_on_hex="#10b981",
         inner_highlight=True,
         cursor="hand2",
         reserve_texts=None,
@@ -2085,9 +2579,14 @@ class GlassStadiumButton(tk.Canvas):
         self._menu = menu
         self._chevron = chevron
         self._chevron_color = chevron_color
+        self._toggle_state = (
+            None if toggle_state is None else bool(toggle_state)
+        )
+        self._toggle_on_hex = str(toggle_on_hex or "#10b981")
         self._inner_highlight = bool(inner_highlight)
         self._hovered = False
         self._bg_photo = None
+        self._toggle_photo = None
         self._progress_pct = 0.0
         self._progress_color = "#dc2626"
         self._reserve_texts = tuple(reserve_texts) if reserve_texts else ()
@@ -2250,6 +2749,17 @@ class GlassStadiumButton(tk.Canvas):
         if "chevron_color" in kwargs:
             self._chevron_color = kwargs.pop("chevron_color")
             redraw_needed = True
+        if "toggle_state" in kwargs:
+            ts_raw = kwargs.pop("toggle_state")
+            new_ts = None if ts_raw is None else bool(ts_raw)
+            if new_ts != self._toggle_state:
+                self._toggle_state = new_ts
+                redraw_needed = True
+        if "toggle_on_hex" in kwargs:
+            new_thx = str(kwargs.pop("toggle_on_hex") or "#10b981")
+            if new_thx != self._toggle_on_hex:
+                self._toggle_on_hex = new_thx
+                redraw_needed = True
         if "progress_pct" in kwargs:
             self._progress_pct = max(0.0, min(1.0, float(kwargs.pop("progress_pct") or 0.0)))
             redraw_needed = True
@@ -2308,9 +2818,11 @@ class GlassStadiumButton(tk.Canvas):
         eff_text_w = max(text_w, int(self._reserved_text_w or 0))
 
         chev_extra = 16 if self._chevron else 0
+        toggle_extra = 34 if self._toggle_state is not None else 0
         if self._auto_width:
             target_w = max(
-                self._min_width, int(eff_text_w + chev_extra + self._pad_x)
+                self._min_width,
+                int(eff_text_w + chev_extra + toggle_extra + self._pad_x),
             )
             if abs(int(self["width"]) - target_w) > 1:
                 super().configure(width=target_w)
@@ -2369,13 +2881,35 @@ class GlassStadiumButton(tk.Canvas):
                 )
 
         cy_i = int(h // 2)
-        if self._chevron:
-            self.create_text(
+        if self._toggle_state is not None:
+            sw_x = max(4, int(w - 35))
+            txt_cx = max(12, int((sw_x + 4) // 2))
+            _draw_baseline_aligned_canvas_text(
+                self,
+                txt_cx,
+                cy_i,
+                self._text,
+                self._font,
+                cur_fg,
+            )
+            self._toggle_photo = _get_glass_toggle_switch_photo(
+                self,
+                bg_hex=cur_fill,
+                is_on=bool(self._toggle_state),
+                on_hex=self._toggle_on_hex,
+                dimmed=(self._state != "normal"),
+            )
+            self.create_image(
+                sw_x, int(cy_i - 7), image=self._toggle_photo, anchor="nw"
+            )
+        elif self._chevron:
+            _draw_baseline_aligned_canvas_text(
+                self,
                 int((w - 13) // 2),
                 cy_i,
-                text=self._text,
-                font=self._font,
-                fill=cur_fg,
+                self._text,
+                self._font,
+                cur_fg,
             )
             c_col = (
                 _blend_hex(self._chevron_color or cur_border, "#ffffff", 0.35)
@@ -2390,12 +2924,13 @@ class GlassStadiumButton(tk.Canvas):
                 fill=c_col,
             )
         else:
-            self.create_text(
+            _draw_baseline_aligned_canvas_text(
+                self,
                 int(w // 2),
                 cy_i,
-                text=self._text,
-                font=self._font,
-                fill=cur_fg,
+                self._text,
+                self._font,
+                cur_fg,
             )
 
 
@@ -2479,16 +3014,369 @@ def is_options_flatten_armed(cfg=None):
 
 LAYOUT_TOUR_VERSION = "0.9.72"
 TOUR_TABS = ("whats_new", "overview", "controls", "checklist")
-WHATS_NEW_CONTROL_PILLS = (
-    "🔒 Done Today",
-    "🔒 Commit Today",
-    "🧪 DEMO (SIMULATOR)",
-    "BROKER:",
-    "Trade API:",
-    "🐞 Report Bug",
-    "📜 Logs ▾",
+SPOTLIGHT_MAX_CARDS = 6
+# Migration-only baseline used once for pre-watermark existing installs that
+# have no usable enforcer.py.prev (or are running from a git checkout).
+SPOTLIGHT_PRE_WATERMARK_BASELINE = "0.9.90"
+
+SPOTLIGHT_PF_TARGET_KEYS = frozenset(
+    {
+        "btn_session_pacing",
+        "btn_preset_menu",
+        "btn_prefs_card3",
+        "btn_review_ignored",
+        "ratchet_pills",
+        "fp_full_plan",
+        "btn_undo_edits",
+        "btn_done_today_pill",
+        "btn_commit_today_pill",
+        "btn_logs_menu",
+        "btn_report_bug",
+        "btn_privacy_mode",
+        "btn_tilt_filter",
+        "btn_alarms_only",
+        "capsule_broker",
+        "c3:edit_api_keys",
+        "c3:recheck_trade_perm",
+        "c3:open_demo_pad",
+    }
+)
+
+SPOTLIGHT_PREFS_TARGET_KEYS = frozenset(
+    {
+        "cb_confirm_quit_lockout",
+        "master_volume",
+        "voice_menu",
+        "btn_mobile_push",
+        "btn_switch_channel",
+        "cb_zero_id_checkin",
+        "cb_win_boot",
+    }
+)
+
+SPOTLIGHT_FEATURE_CATALOG = (
+    {
+        "id": "session_pacing",
+        "introduced_in": "0.9.93",
+        "title": "Session Pacing",
+        "badge": "Pacing: OFF · Card 1",
+        "desc": "Optional Allowed Trading Window (ET) and Max Trades Per Day cap — flattens out-of-bounds daytrades with zero OS lock.",
+        "tone": "sky",
+        "pf_targets": ("btn_session_pacing",),
+        "prefs_targets": (),
+        "ui_literals": ("Session Pacing (Window / Trade Cap):", "Pacing: OFF ▸"),
+    },
+    {
+        "id": "named_rule_profiles",
+        "introduced_in": "0.9.93",
+        "title": "Named Rule Profiles",
+        "badge": "Preset · Top Right",
+        "desc": "Save and load up to 16 custom rulebooks ('Fed Day', 'Small Size') alongside Standard Full and 50% Low Energy.",
+        "tone": "sky",
+        "pf_targets": ("btn_preset_menu",),
+        "prefs_targets": (),
+        "ui_literals": ("Preset: Standard Full ✓", "Preset: 50% Low Energy ✓"),
+    },
+    {
+        "id": "master_alarm_volume",
+        "introduced_in": "0.9.93",
+        "title": "Volume Slider & Voices",
+        "badge": "Preferences & Audio",
+        "desc": "0%–100% Master Alarm & Voice Volume slider (75% default), rich harmonic WAV sirens, and Windows OneCore voices.",
+        "tone": "green",
+        "pf_targets": ("btn_prefs_card3",),
+        "prefs_targets": ("master_volume", "voice_menu"),
+        "ui_literals": ("⚙ Preferences & Audio...", "Master Alarm Volume:", "Voice / Cue:"),
+    },
+    {
+        "id": "segmented_positions_switch",
+        "introduced_in": "0.9.93",
+        "title": "2-Way Position Switch",
+        "badge": "Positions · Card 3",
+        "desc": "Inside Positions, choose [ Ignore (Swing) | Track (Daytrade) ] per holding with one click and zero ambiguity.",
+        "tone": "green",
+        "pf_targets": ("btn_review_ignored",),
+        "prefs_targets": (),
+        "ui_literals": ("Positions (0)", "Track (Daytrade)"),
+    },
+    {
+        "id": "post_lockout_quit_check",
+        "introduced_in": "0.9.93",
+        "title": "Post-Lockout Quit Check",
+        "badge": "Preferences & Audio",
+        "desc": "Calm 3-second confirmation before closing Enforcer while a stop, tilt streak, pacing gate, or Commit lock is active.",
+        "tone": "amber",
+        "pf_targets": ("btn_prefs_card3",),
+        "prefs_targets": ("cb_confirm_quit_lockout",),
+        "ui_literals": ("Confirm Before Closing App After a Lockout",),
+    },
+    {
+        "id": "release_channel_switcher",
+        "introduced_in": "0.9.92",
+        "title": "Release Channel Switcher",
+        "badge": "Preferences & Audio",
+        "desc": "Preview GitHub diffs and switch cleanly between Stable (main) and Experimental (beta), plus Zero-ID daily check-ins.",
+        "tone": "amber",
+        "pf_targets": ("btn_prefs_card3",),
+        "prefs_targets": ("btn_switch_channel", "cb_zero_id_checkin"),
+        "ui_literals": ("Release Channel:", "Count My Install in Daily Version Totals (Zero-ID)"),
+    },
+    {
+        "id": "mobile_push_alerts",
+        "introduced_in": "0.9.91",
+        "title": "1-Way Mobile Push Alerts",
+        "badge": "Preferences & Audio",
+        "desc": "Optional phone notifications via free ntfy (zero signup) or Pushover for stops, trade-closed recaps, and disconnects.",
+        "tone": "sky",
+        "pf_targets": ("btn_prefs_card3",),
+        "prefs_targets": ("btn_mobile_push",),
+        "ui_literals": ("🔔 Mobile Push Alerts: OFF", "Enable 1-Way Mobile Push Alerts"),
+    },
+    {
+        "id": "ratchet_curve_preview",
+        "introduced_in": "0.9.83",
+        "title": "Interactive Ratchet Curve",
+        "badge": "RATCHET · Card 5",
+        "desc": "Live RTH and Extended-Hours stop ratchet chart in Card 5 plus shaded intraday PnL CURVE sparkline on the HUD.",
+        "tone": "green",
+        "pf_targets": ("ratchet_pills",),
+        "prefs_targets": (),
+        "ui_literals": ("PROFIT RATCHET LADDER",),
+    },
+    {
+        "id": "flight_plan_and_win_boot",
+        "introduced_in": "0.9.79",
+        "title": "Live Flight Plan & Boot",
+        "badge": "FLIGHT PLAN · Footer",
+        "desc": "Real-time plain-English FLIGHT PLAN summary strip above Launch plus optional 'Start Automatically with Windows'.",
+        "tone": "amber",
+        "pf_targets": ("fp_full_plan", "btn_prefs_card3"),
+        "prefs_targets": ("cb_win_boot",),
+        "ui_literals": (
+            "ⓘ Full plan",
+            "Start Automatically with Windows (opens Pre-Flight · applies instantly)",
+        ),
+    },
+)
+
+
+def _normalize_ui_version_tuple(v_str):
+    """Parses a version string into a normalized integer tuple with trailing
+    zeros stripped (`'0.9.93.0' == '0.9.93'`), returning `()` when unset or invalid."""
+    raw = str(v_str or "").strip()
+    if not raw:
+        return ()
+    nums = [int(x) for x in re.findall(r"\d+", raw)]
+    if not nums:
+        return ()
+    while len(nums) > 1 and nums[-1] == 0:
+        nums.pop()
+    if nums == [0]:
+        return ()
+    return tuple(nums)
+
+
+LATEST_CATALOG_UI_VERSION = max(
+    (item["introduced_in"] for item in SPOTLIGHT_FEATURE_CATALOG),
+    key=_normalize_ui_version_tuple,
+)
+
+WHATS_NEW_CONTROL_PILLS = tuple(
+    dict.fromkeys(
+        lit
+        for item in SPOTLIGHT_FEATURE_CATALOG
+        for lit in item.get("ui_literals", ())
+    )
 )
 _is_existing_user_install = False
+
+
+def compute_updated_spotlight_watermarks(
+    cfg,
+    *,
+    rollback_prev_ver="",
+    is_existing_user=False,
+    is_git_checkout=False,
+    latest_ui_ver=None,
+):
+    """Pure watermark calculator tracking `last_seen_ui_version` and
+    `spotlight_since_version` across updates, multi-version jumps, unacknowledged
+    tours, backend-only releases, fresh installs, and rollbacks."""
+    latest_str = str(latest_ui_ver or LATEST_CATALOG_UI_VERSION).strip()
+    latest_t = _normalize_ui_version_tuple(latest_str)
+    d = cfg if isinstance(cfg, dict) else {}
+    raw_last = str(d.get("last_seen_ui_version", "") or "").strip()
+    raw_since = str(d.get("spotlight_since_version", "") or "").strip()
+    raw_ack = str(d.get("whats_new_ack_version", "") or "").strip()
+    last_t = _normalize_ui_version_tuple(raw_last)
+    since_t = _normalize_ui_version_tuple(raw_since)
+    ack_t = _normalize_ui_version_tuple(raw_ack)
+
+    if not last_t:
+        if since_t and since_t < latest_t:
+            new_since = raw_since
+            src = f"explicit_since:{raw_since}"
+        elif is_existing_user:
+            rb_str = "" if is_git_checkout else str(rollback_prev_ver or "").strip()
+            rb_t = _normalize_ui_version_tuple(rb_str)
+            if rb_t and rb_t < latest_t:
+                new_since = rb_str
+                src = f"rollback_prev:{rb_str}"
+            else:
+                new_since = SPOTLIGHT_PRE_WATERMARK_BASELINE
+                src = f"migration_baseline:{SPOTLIGHT_PRE_WATERMARK_BASELINE}"
+        else:
+            new_since = ""
+            src = "fresh_install"
+        new_last = latest_str
+        changed = (new_last != raw_last) or (new_since != raw_since)
+        log_msg = (
+            f"UI watermark initialized -> {new_last} (since={new_since or 'latest'}, source={src})"
+            if changed
+            else ""
+        )
+        return {
+            "last_seen_ui_version": new_last,
+            "spotlight_since_version": new_since,
+            "changed": changed,
+            "log_msg": log_msg,
+        }
+
+    if last_t == latest_t:
+        if (raw_since and not since_t) or (since_t and since_t >= latest_t):
+            new_since = ""
+        else:
+            new_since = raw_since
+        new_last = latest_str
+        changed = (new_last != raw_last) or (new_since != raw_since)
+        return {
+            "last_seen_ui_version": new_last,
+            "spotlight_since_version": new_since,
+            "changed": changed,
+            "log_msg": "",
+        }
+
+    if last_t < latest_t:
+        if since_t and since_t < last_t and ack_t < last_t:
+            new_since = raw_since
+            src = f"accumulated_from:{raw_since}"
+        else:
+            new_since = raw_last
+            src = f"upgraded_from:{raw_last}"
+        new_last = latest_str
+        return {
+            "last_seen_ui_version": new_last,
+            "spotlight_since_version": new_since,
+            "changed": True,
+            "log_msg": f"UI watermark {raw_last} -> {new_last} (since={new_since}, source={src})",
+        }
+
+    # last_t > latest_t (rollback to an older UI build)
+    new_last = latest_str
+    new_since = raw_since if (since_t and since_t < latest_t) else ""
+    changed = (new_last != raw_last) or (new_since != raw_since)
+    return {
+        "last_seen_ui_version": new_last,
+        "spotlight_since_version": new_since,
+        "changed": changed,
+        "log_msg": (
+            f"UI watermark clamped {raw_last} -> {new_last} after rollback (since={new_since or 'latest'})"
+            if changed
+            else ""
+        ),
+    }
+
+
+def resolve_spotlight_selection(
+    cfg, *, catalog=None, max_cards=SPOTLIGHT_MAX_CARDS
+):
+    """Resolves the active `What's New` cards and matching Pre-Flight / Preferences
+    spotlight targets for `cfg`, guaranteeing 1:1 parity between displayed cards
+    and pulsing controls and falling back to the latest UI tier when caught up."""
+    cat = tuple(catalog if catalog is not None else SPOTLIGHT_FEATURE_CATALOG)
+    latest_str = max(
+        (it["introduced_in"] for it in cat), key=_normalize_ui_version_tuple
+    )
+    latest_t = _normalize_ui_version_tuple(latest_str)
+    d = cfg if isinstance(cfg, dict) else {}
+    raw_since = str(d.get("spotlight_since_version", "") or "").strip()
+    since_t = _normalize_ui_version_tuple(raw_since)
+
+    matched = []
+    if since_t and since_t < latest_t:
+        matched = [
+            it
+            for it in cat
+            if _normalize_ui_version_tuple(it["introduced_in"]) > since_t
+        ]
+    if matched:
+        sel_mode = "since_update"
+        clean_since = raw_since.lstrip("vV")
+        badge_txt = f"NEW SINCE v{clean_since}"
+    else:
+        sel_mode = "latest"
+        clean_since = ""
+        matched = [
+            it
+            for it in cat
+            if _normalize_ui_version_tuple(it["introduced_in"]) == latest_t
+        ]
+        badge_txt = f"NEW IN v{latest_str.lstrip('vV')}"
+
+    cap = max(1, int(max_cards))
+    disp = tuple(matched[:cap])
+    overflow = max(0, len(matched) - len(disp))
+
+    pf_list = []
+    prefs_list = []
+    for it in disp:
+        for k_pf in it.get("pf_targets", ()):
+            if k_pf not in pf_list:
+                pf_list.append(k_pf)
+        for k_pr in it.get("prefs_targets", ()):
+            if k_pr not in prefs_list:
+                prefs_list.append(k_pr)
+    if prefs_list and "btn_prefs_card3" not in pf_list:
+        pf_list.append("btn_prefs_card3")
+
+    return {
+        "displayed": disp,
+        "overflow_count": overflow,
+        "mode": sel_mode,
+        "since_version": clean_since,
+        "latest_version": latest_str.lstrip("vV"),
+        "badge_text": badge_txt,
+        "pf_targets": tuple(pf_list),
+        "prefs_targets": tuple(prefs_list),
+    }
+
+
+def should_auto_open_layout_tour(
+    cfg,
+    *,
+    parent_present=False,
+    eff_startup_boot=False,
+    in_trade_or_committed=False,
+    lockout_active=False,
+    is_main_process=True,
+    latest_ui_ver=None,
+):
+    """Returns True when initial Pre-Flight launch should auto-present the
+    Quick Tour / What's New dialog, suppressing popups during Windows boot,
+    active trades/commit locks, lockouts, and non-main-process test runs."""
+    if parent_present or eff_startup_boot or in_trade_or_committed or lockout_active:
+        return False
+    d = cfg if isinstance(cfg, dict) else {}
+    seen_leg = str(d.get("seen_layout_tour_version", "") or "").strip()
+    if seen_leg != LAYOUT_TOUR_VERSION:
+        return True
+    if not is_main_process:
+        return False
+    target_t = _normalize_ui_version_tuple(
+        latest_ui_ver or LATEST_CATALOG_UI_VERSION
+    )
+    ack_t = _normalize_ui_version_tuple(d.get("whats_new_ack_version", ""))
+    return ack_t < target_t
 
 
 def build_tour_pulse_schedule():
@@ -2513,8 +3401,12 @@ DEFAULT_CONFIG = {
     "options_waiver_accepted_at": "",
     "options_waiver_sha256": "",
     "seen_layout_tour_version": "",
+    "last_seen_ui_version": "",
+    "spotlight_since_version": "",
+    "whats_new_ack_version": "",
     "auto_share_sanitized_logs": False,
-    "share_anonymous_version_count": True,
+    "share_anonymous_version_count": False,
+    "version_count_default_off_migrated": True,
     "show_debug_console": False,
     "check_updates_on_startup": True,
     "start_with_windows": False,
@@ -2548,6 +3440,7 @@ DEFAULT_CONFIG = {
     },
     "account_sessions": {},
     "user_defaults": {},
+    "rule_profiles": {},
     "privacy_mode": False,
     "alarms_only_mode": False,
     "enable_auto_flatten": False,
@@ -2565,7 +3458,14 @@ DEFAULT_CONFIG = {
     "consec_loss_window_mins": 15.0,
     "enable_open_cooldown": False,
     "open_cooldown_mins": 1.0,
+    "enable_trading_window": False,
+    "trading_window_start": "09:30",
+    "trading_window_end": "11:30",
+    "trading_window_flatten_at_end": False,
+    "enable_max_trades_per_day": False,
+    "max_trades_per_day": 5,
     "mute_all_audio": False,
+    "alarm_volume_pct": 75,
     "enable_voice_cues": True,
     "tts_voice": "Zira",
     "enable_upside_chime": True,
@@ -2583,6 +3483,7 @@ DEFAULT_CONFIG = {
     "show_ratchet_preview": True,
     "reset_at_925": True,
     "ignore_preexisting_positions": True,
+    "confirm_quit_during_lockout": True,
     "poll_interval": 2,
     "enable_pm_warn_1": True,
     "enable_pm_warn_2": True,
@@ -2623,6 +3524,245 @@ DEFAULT_CONFIG = {
 }
 
 SIGNED_DOLLAR_KEYS = ("t2_max_loss", "t3_max_loss")
+DEFAULT_ALARM_VOLUME_PCT = 75
+MAX_RULE_PROFILES = 16
+RESERVED_PRESET_NAMES_LOWER = frozenset(
+    {
+        "standard full risk",
+        "standard full",
+        "50% low energy",
+        "half risk",
+        "custom",
+    }
+)
+PROFILE_RULE_KEYS = (
+    "alarms_only_mode",
+    "enable_open_flatten",
+    "open_max_loss",
+    "enable_consec_loss_cooldown",
+    "consec_loss_count",
+    "consec_loss_min_dollars",
+    "consec_win_reset_dollars",
+    "consec_loss_window_mins",
+    "enable_open_cooldown",
+    "open_cooldown_mins",
+    "enable_trading_window",
+    "trading_window_start",
+    "trading_window_end",
+    "trading_window_flatten_at_end",
+    "enable_max_trades_per_day",
+    "max_trades_per_day",
+    "enable_auto_flatten",
+    "enable_kill_tos",
+    "enable_kill_webull",
+    "enable_lock_os",
+    "daily_lock_mins",
+    "reset_at_925",
+    "ignore_preexisting_positions",
+    "enable_pm_warn_1",
+    "enable_pm_warn_2",
+    "enable_pm_lock",
+    "pm_warn_1",
+    "pm_warn_2",
+    "pm_max_loss",
+    "pm_lock_trigger",
+    "pm_trail_cushion",
+    "enable_t1_warn_1",
+    "enable_t1_warn_2",
+    "enable_t2",
+    "enable_t3",
+    "enable_t4",
+    "t1_warn_1",
+    "t1_warn_2",
+    "t1_max_loss",
+    "t2_trigger",
+    "t2_max_loss",
+    "t3_trigger",
+    "t3_max_loss",
+    "t4_trigger",
+    "t4_trail",
+)
+
+
+def _clamp_max_trades_per_day(val, default=5):
+    """Clamps `max_trades_per_day` safely to an integer in `1..999`."""
+    if val is None or isinstance(val, bool):
+        return int(default)
+    try:
+        raw = str(val).strip() if isinstance(val, str) else val
+        f_val = float(raw)
+        if not math.isfinite(f_val):
+            return int(default)
+        return max(1, min(999, int(round(abs(f_val)))))
+    except Exception:
+        return int(default)
+
+
+def parse_et_time_to_minutes(raw_val, default_mins=None):
+    """Parses an Eastern Time string (`'09:30'`, `'9:30'`, `'9:30 AM'`,
+    `'15:55'`, `'3:55 PM'`, `'1130'`) into minutes since midnight (`0..1439`).
+    Never raises; returns `default_mins` on invalid input."""
+    if raw_val is None or isinstance(raw_val, bool):
+        return default_mins
+    s = str(raw_val).strip().upper()
+    if not s:
+        return default_mins
+    s = re.sub(r"\s*ET$", "", s).strip()
+    ampm = ""
+    m_ap = re.search(r"(AM|PM|A|P)$", s)
+    if m_ap:
+        tok = m_ap.group(1)
+        ampm = "AM" if tok.startswith("A") else "PM"
+        s = s[: m_ap.start()].strip()
+    if ":" in s:
+        parts = s.split(":")
+        if len(parts) != 2:
+            return default_mins
+        h_s, m_s = parts[0].strip(), parts[1].strip()
+    elif s.isdigit() and len(s) in (3, 4):
+        h_s, m_s = s[:-2], s[-2:]
+    else:
+        return default_mins
+    if not (h_s.isdigit() and m_s.isdigit()):
+        return default_mins
+    hh, mm = int(h_s), int(m_s)
+    if mm < 0 or mm > 59:
+        return default_mins
+    if ampm:
+        if hh < 1 or hh > 12:
+            return default_mins
+        if ampm == "AM":
+            hh = 0 if hh == 12 else hh
+        else:
+            hh = 12 if hh == 12 else (hh + 12)
+    else:
+        if hh < 0 or hh > 23:
+            return default_mins
+    return (hh * 60) + mm
+
+
+def format_minutes_as_hhmm(mins):
+    m_i = max(0, min(1439, int(mins)))
+    return f"{m_i // 60:02d}:{m_i % 60:02d}"
+
+
+def format_minutes_as_short_et(mins):
+    """Formats minutes since midnight concisely (`'9:30'`, `'11:30'`, `'15:55'`)."""
+    m_i = max(0, min(1439, int(mins)))
+    return f"{m_i // 60}:{m_i % 60:02d}"
+
+
+def format_trading_window_compact(start_m, end_m):
+    return f"{format_minutes_as_short_et(start_m)}–{format_minutes_as_short_et(end_m)}"
+
+
+def normalize_trading_window_pair(start_raw, end_raw, log_warn=False):
+    """Returns `(start_m, end_m, start_hhmm, end_hhmm)` guaranteed valid with
+    `0 <= start_m < end_m <= 1439` and `(end_m - start_m) >= 5`, falling back to
+    `09:30–11:30` if corrupt."""
+    s_m = parse_et_time_to_minutes(start_raw, None)
+    e_m = parse_et_time_to_minutes(end_raw, None)
+    if s_m is None or e_m is None or s_m >= e_m or (e_m - s_m) < 5:
+        if log_warn and (start_raw not in (None, "") or end_raw not in (None, "")):
+            try:
+                log_event(
+                    "WARN",
+                    "Invalid trading_window_start/end in config; falling back to 09:30–11:30 ET.",
+                )
+            except Exception:
+                pass
+        return 570, 690, "09:30", "11:30"
+    return s_m, e_m, format_minutes_as_hhmm(s_m), format_minutes_as_hhmm(e_m)
+
+
+def sanitize_rule_profile_dict(raw_prof, migrate_unsigned_tiers=False):
+    """Sanitizes a saved Named Rule Profile dict so only `PROFILE_RULE_KEYS`
+    are retained (never `enable_flatten_options`, credentials, or baselines)."""
+    if not isinstance(raw_prof, dict):
+        return None
+    out = {}
+    for k in PROFILE_RULE_KEYS:
+        val = raw_prof.get(k, DEFAULT_CONFIG[k])
+        if isinstance(DEFAULT_CONFIG[k], bool):
+            out[k] = bool(val)
+        elif k == "consec_loss_count":
+            try:
+                out[k] = max(2, int(round(abs(float(val)))))
+            except Exception:
+                out[k] = int(DEFAULT_CONFIG[k])
+        elif k == "max_trades_per_day":
+            out[k] = _clamp_max_trades_per_day(val, DEFAULT_CONFIG[k])
+        elif k in ("trading_window_start", "trading_window_end"):
+            out[k] = str(val or DEFAULT_CONFIG[k]).strip()
+        else:
+            try:
+                fv = float(val)
+                if not math.isfinite(fv):
+                    fv = float(DEFAULT_CONFIG[k])
+            except Exception:
+                fv = float(DEFAULT_CONFIG[k])
+            if k in SIGNED_DOLLAR_KEYS:
+                if migrate_unsigned_tiers and fv > 0:
+                    fv = -abs(fv)
+                out[k] = fv
+            elif k == "daily_lock_mins":
+                out[k] = max(0.0, abs(fv))
+            elif k == "open_cooldown_mins":
+                out[k] = max(0.1, abs(fv))
+            elif k == "consec_loss_window_mins":
+                out[k] = max(0.5, abs(fv))
+            else:
+                out[k] = abs(fv)
+    _, _, s_hhmm, e_hhmm = normalize_trading_window_pair(
+        out.get("trading_window_start"), out.get("trading_window_end")
+    )
+    out["trading_window_start"] = s_hhmm
+    out["trading_window_end"] = e_hhmm
+    return out
+
+
+def _clamp_alarm_volume_pct(val, default=DEFAULT_ALARM_VOLUME_PCT):
+    """Clamps `alarm_volume_pct` safely to an integer in `0..100`."""
+    if val is None or isinstance(val, bool):
+        return int(default)
+    try:
+        raw = str(val).strip() if isinstance(val, str) else val
+        f_val = float(raw)
+        if not math.isfinite(f_val):
+            return int(default)
+        return max(0, min(100, int(round(f_val))))
+    except Exception:
+        return int(default)
+
+
+def is_audio_effectively_silent(cfg=None):
+    """Returns True when automated audio is silenced either via Silent Mode
+    (`mute_all_audio`) or by setting `alarm_volume_pct` to `0%`."""
+    c = cfg if isinstance(cfg, dict) else config
+    if bool(c.get("mute_all_audio", False)):
+        return True
+    return (
+        _clamp_alarm_volume_pct(
+            c.get("alarm_volume_pct", DEFAULT_ALARM_VOLUME_PCT)
+        )
+        <= 0
+    )
+
+
+def _audio_silence_tag(cfg=None):
+    """Returns `'Muted'` when `mute_all_audio` is True, `'Vol 0%'` when volume
+    is `0%`, or `''` when audio is active."""
+    c = cfg if isinstance(cfg, dict) else config
+    if bool(c.get("mute_all_audio", False)):
+        return "Muted"
+    if (
+        _clamp_alarm_volume_pct(
+            c.get("alarm_volume_pct", DEFAULT_ALARM_VOLUME_PCT)
+        )
+        <= 0
+    ):
+        return "Vol 0%"
+    return ""
 
 def _discover_windows_tts_voices():
     """Dynamically enumerates installed Windows OneCore and SAPI5 TTS voices
@@ -2777,6 +3917,12 @@ _launch_grace_pending = False
 _launch_grace_syms = {}
 _launch_grace_ref_opnl = {}
 _launch_grace_ref_net = None
+_pacing_launch_seed_pending = False
+_pacing_exempt_qty = {}
+_pacing_tainted_syms = set()
+_pacing_prev_gates_clear = None
+_pacing_window_end_swept_key = ""
+_pacing_alarm_dedup = set()
 _launch_fee_drift_checked = False
 _launch_live_sync_deferred = False
 _restored_session_saved_epoch = 0.0
@@ -2810,6 +3956,7 @@ _manual_flatten_in_flight = False
 _manual_flatten_started_mono = 0.0
 _manual_flatten_target_adapter = None
 _manual_flatten_pause_warned = False
+_manual_flatten_owner_tok = None
 _manual_flatten_state_lock = threading.Lock()
 PANIC_FLATTEN_HOLD_SEC = 2.0
 _last_real_broker = "SCHWAB"
@@ -2894,6 +4041,12 @@ _calendar_table_warned = False
 active_preflight_close_fn = None
 active_preflight_win = None
 last_preflight_pos = None
+_programmatic_exit_in_progress = False
+_lockout_quit_dialog_open = False
+_active_lockout_quit_dlg = None
+_sync_pf_confirm_quit_var_fn = None
+LOCKOUT_QUIT_COUNTDOWN_SEC = 3.0
+COMMIT_QUIT_COUNTDOWN_SEC = 10.0
 log_lock = threading.Lock()
 prev_pos_snapshot = {}
 ignored_positions = {}
@@ -2990,6 +4143,20 @@ def _touch_data_loop_heartbeat():
     _last_data_loop_hb_mono = time.monotonic()
 
 
+def _reset_session_pacing_runtime_state(arm_launch_seed=False):
+    """Clears per-session runtime pacing exemptions, tainted symbols, end-sweep
+    latches, and pacing alarm dedup keys across account switches, rollovers,
+    and re-anchors."""
+    global _pacing_launch_seed_pending, _pacing_prev_gates_clear
+    global _pacing_window_end_swept_key
+    _pacing_launch_seed_pending = bool(arm_launch_seed)
+    _pacing_exempt_qty.clear()
+    _pacing_tainted_syms.clear()
+    _pacing_alarm_dedup.clear()
+    _pacing_prev_gates_clear = None
+    _pacing_window_end_swept_key = ""
+
+
 def _bump_adapter_epoch():
     """Atomically increments _adapter_epoch whenever the active broker, account,
     or Demo Sandbox state is swapped/reset so any in-flight data_loop() poll
@@ -3005,6 +4172,7 @@ def _bump_adapter_epoch():
     _manual_reanchor_pending = False
     _pending_flat_recap = None
     _presync_rearm_token = None
+    _reset_session_pacing_runtime_state(arm_launch_seed=False)
     with _adapter_epoch_lock:
         _adapter_epoch += 1
         _last_fresh_poll_info = None
@@ -3167,11 +4335,11 @@ def _is_breach_epoch_superseded(adapter, breach_epoch):
     return (active_adapter is not adapter) or (get_adapter_epoch() != breach_epoch)
 
 
-def is_real_broker_committed_for_today(cfg=None):
+def is_real_broker_committed_for_today(cfg=None, today_override=None):
     """Returns True ONLY when a real brokerage session (SCHWAB or WEBULL) has
     committed its rulebook for today's Eastern calendar date."""
     c = cfg if isinstance(cfg, dict) else config
-    today_str = get_today_str()
+    today_str = str(today_override or get_today_str())
     c_broker = str(c.get("committed_broker", "") or "").upper()
     if str(c.get("committed_session_date", "")) == today_str and c_broker in (
         "SCHWAB",
@@ -3184,7 +4352,7 @@ def is_real_broker_committed_for_today(cfg=None):
             return True
     acct_sessions = c.get("account_sessions", {})
     if isinstance(acct_sessions, dict):
-        for k, s_data in acct_sessions.items():
+        for k, s_data in list(acct_sessions.items()):
             if str(k).startswith("DEMO_"):
                 continue
             if (
@@ -3196,11 +4364,13 @@ def is_real_broker_committed_for_today(cfg=None):
     return False
 
 
-def is_committed_for_today(cfg=None, broker_name=None, account_id=None):
+def is_committed_for_today(
+    cfg=None, broker_name=None, account_id=None, today_override=None
+):
     """Returns True when the trader has activated 'Commit Rulebook for Today'
     for the current Eastern calendar day on the target broker/session."""
     c = cfg if isinstance(cfg, dict) else config
-    today_str = get_today_str()
+    today_str = str(today_override or get_today_str())
     b_name = str(
         broker_name
         or (active_adapter.name if active_adapter is not None else None)
@@ -4095,25 +5265,99 @@ def _mask_last4(val):
     return s
 
 
+_SCRIPT_DIR_MASK_CACHE = {"key": None, "patterns": ()}
+_EXT_PY_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[A-Za-z]:(?:\\+|/)[^'\"\r\n<>|?*]*?(?:\\+|/)([A-Za-z0-9_.-]+\.pyw?)\b"
+)
+
+
+def _get_external_script_dir_patterns():
+    """Compiles boundary-safe regexes to mask SCRIPT_DIR as '<APP_DIR>' whenever
+    Enforcer is installed outside USER_HOME (e.g., on a secondary drive like F:\\...)."""
+    raw_sd = str(SCRIPT_DIR or "").strip()
+    raw_home = str(USER_HOME or "").strip()
+    cache_key = (raw_sd, raw_home)
+    if _SCRIPT_DIR_MASK_CACHE.get("key") == cache_key:
+        return _SCRIPT_DIR_MASK_CACHE["patterns"]
+
+    pats = []
+    if raw_sd:
+        home_nc = (
+            os.path.normcase(os.path.normpath(raw_home)).rstrip("\\/")
+            if raw_home
+            else ""
+        )
+        seen_norms = set()
+        cand_dirs = [raw_sd]
+        try:
+            rp = os.path.realpath(raw_sd)
+            if rp and rp not in cand_dirs:
+                cand_dirs.append(rp)
+        except Exception:
+            pass
+        for cand in cand_dirs:
+            norm_sd = os.path.normpath(cand).rstrip("\\/")
+            if not norm_sd or len(norm_sd) <= 3:
+                continue
+            if os.path.dirname(norm_sd) == norm_sd:
+                continue
+            if home_nc:
+                try:
+                    sd_nc = os.path.normcase(norm_sd)
+                    if os.path.commonpath([home_nc, sd_nc]) == home_nc:
+                        continue
+                except ValueError:
+                    pass
+            sd_bs = norm_sd.replace("/", "\\")
+            key_nc = os.path.normcase(sd_bs)
+            if key_nc in seen_norms:
+                continue
+            seen_norms.add(key_nc)
+            for variant in (
+                sd_bs.replace("\\", "\\\\\\\\"),
+                sd_bs.replace("\\", "\\\\"),
+                cand.rstrip("\\/"),
+                sd_bs.replace("\\", "/"),
+                sd_bs,
+            ):
+                if variant:
+                    pats.append(
+                        re.compile(
+                            re.escape(variant) + r'(?=[\\/"\'\s|),:]|$)',
+                            flags=re.IGNORECASE,
+                        )
+                    )
+    compiled = tuple(pats)
+    _SCRIPT_DIR_MASK_CACHE["key"] = cache_key
+    _SCRIPT_DIR_MASK_CACHE["patterns"] = compiled
+    return compiled
+
+
 def _mask_user_path(text):
-    """Replaces the user's home directory path with '~' so Windows usernames
-    are never exposed in log files (including JSON-escaped double/quadruple
-    backslash paths emitted by third-party SDKs)."""
+    """Replaces the user's home directory path with '~' (and any non-home external
+    SCRIPT_DIR or drive-qualified .py path with '<APP_DIR>' / '<PATH>') so Windows
+    usernames and custom drive folder structures are never exposed in log files."""
     out = str(text or "")
     if USER_HOME:
-        norm_home = USER_HOME.replace("/", "\\")
+        norm_home = USER_HOME.replace("/", "\\").rstrip("\\/")
         for variant in (
             norm_home.replace("\\", "\\\\\\\\"),
             norm_home.replace("\\", "\\\\"),
-            USER_HOME,
-            USER_HOME.replace("\\", "/"),
+            USER_HOME.rstrip("\\/"),
+            USER_HOME.replace("\\", "/").rstrip("/"),
             norm_home,
         ):
             if variant:
                 out = re.sub(
-                    re.escape(variant), "~", out, flags=re.IGNORECASE
+                    re.escape(variant) + r'(?=[\\/"\'\s|),:]|$)',
+                    "~",
+                    out,
+                    flags=re.IGNORECASE,
                 )
     out = re.sub(r"[A-Za-z]:(?:\\+Users\\+|/Users/)[^\\/\s'\"]+", "~", out)
+    for sd_pat in _get_external_script_dir_patterns():
+        out = sd_pat.sub("<APP_DIR>", out)
+    out = _EXT_PY_PATH_RE.sub(r"<PATH>\\\1", out)
     return out
 
 
@@ -4644,7 +5888,7 @@ def _upload_sanitized_log_to_drive(
 
 
 # ==========================================
-# OPTIONAL 1-WAY MOBILE PUSH ALERTS (BETA)
+# OPTIONAL 1-WAY MOBILE PUSH ALERTS
 # ==========================================
 MOBILE_PUSH_MAX_QUEUE = 48
 MOBILE_PUSH_STALE_SEC = 120.0
@@ -4738,7 +5982,7 @@ def _has_legacy_short_ntfy_topic(cfg=None):
 
 
 def is_mobile_push_configured(cfg=None):
-    """Returns True when experimental Mobile Push Alerts are enabled and valid
+    """Returns True when Mobile Push Alerts are enabled and valid
     credentials for the selected provider are configured."""
     c = cfg if isinstance(cfg, dict) else config
     if not bool(c.get("enable_mobile_push", False)):
@@ -6455,7 +7699,8 @@ def build_flight_plan_summary(fp_state):
     st_done = bool(st_d.get("done_for_today", False))
     st_comm = bool(st_d.get("committed_today", False))
     st_ao = bool(st_d.get("alarms_only_mode", False))
-    muted = bool(st_d.get("mute_all_audio", False))
+    mute_tag = _audio_silence_tag(st_d)
+    muted = bool(mute_tag)
     mkt_closed = bool(st_d.get("market_closed_day", False))
     early_close = bool(st_d.get("early_close_day", False)) and not mkt_closed
     rth_end_m = 780 if early_close else 960
@@ -6490,6 +7735,15 @@ def build_flight_plan_summary(fp_state):
     tilt_cd_on = (not st_ao) and bool(st_d.get("enable_consec_loss_cooldown", False))
     tilt_cnt = max(2, int(round(abs(_fp_safe_num(st_d.get("consec_loss_count", 3), 3.0)))))
     tilt_win = max(0.5, _fp_safe_num(st_d.get("consec_loss_window_mins", 15.0), 15.0))
+    tw_on_fp = bool(st_d.get("enable_trading_window", False))
+    tw_s_m_fp, tw_e_m_fp, _, _ = normalize_trading_window_pair(
+        st_d.get("trading_window_start", "09:30"),
+        st_d.get("trading_window_end", "11:30"),
+    )
+    tw_flat_end_fp = bool(st_d.get("trading_window_flatten_at_end", False))
+    mt_on_fp = bool(st_d.get("enable_max_trades_per_day", False))
+    mt_cap_fp = _clamp_max_trades_per_day(st_d.get("max_trades_per_day", 5))
+    pacing_en_fp = bool((not st_ao) and (tw_on_fp or mt_on_fp))
 
     if rth_live:
         w1_on = bool(st_d.get("enable_t1_warn_1", True))
@@ -6516,7 +7770,7 @@ def build_flight_plan_summary(fp_state):
             sess_full = "After-Hours / Extended Hours"
 
     alert_word = "Visual alert" if muted else "Warning"
-    alert_plural = "Visual alerts (Muted)" if muted else "Warnings"
+    alert_plural = f"Visual alerts ({mute_tag})" if muted else "Warnings"
     warn_vals = []
     if w1_on:
         warn_vals.append(_fp_fmt_loss(w1_mag))
@@ -6552,7 +7806,7 @@ def build_flight_plan_summary(fp_state):
         )
 
     passive_daily_txt = (
-        "visual alert only (Muted — stocks NOT auto-closed)"
+        f"visual alert only ({mute_tag} — stocks NOT auto-closed)"
         if muted
         else "siren only (stocks NOT auto-closed)"
     )
@@ -6568,10 +7822,10 @@ def build_flight_plan_summary(fp_state):
             )
         else:
             opt_clause = (
-                "Options: visual only (Muted)" if muted else "Options: siren only"
+                f"Options: visual only ({mute_tag})" if muted else "Options: siren only"
             )
     elif st_ao:
-        opt_clause = "Options: visual only (Muted)" if muted else "Options: siren only"
+        opt_clause = f"Options: visual only ({mute_tag})" if muted else "Options: siren only"
     elif opt_armed and rth_live:
         opt_clause = "Options: auto-close RTH (Beta)"
     elif opt_armed:
@@ -6587,7 +7841,7 @@ def build_flight_plan_summary(fp_state):
             else "Options: siren only (waiver needed to arm)"
         )
     else:
-        opt_clause = "Options: visual only (Muted)" if muted else "Options: siren only"
+        opt_clause = f"Options: visual only ({mute_tag})" if muted else "Options: siren only"
 
     if st_done:
         style_mode = "done_today"
@@ -6595,7 +7849,7 @@ def build_flight_plan_summary(fp_state):
         style_mode = "demo"
     elif st_ao:
         style_mode = "alarms_only"
-    elif (not actions) and (not open_flat_on) and (not tilt_cd_on):
+    elif (not actions) and (not open_flat_on) and (not tilt_cd_on) and (not pacing_en_fp):
         style_mode = "passive_warn"
     elif st_comm:
         style_mode = "committed"
@@ -6609,7 +7863,7 @@ def build_flight_plan_summary(fp_state):
         )
     elif st_ao:
         stop_clause = (
-            f"At {stop_str}: {'visual alert only (Muted)' if muted else 'alert only'} · "
+            f"At {stop_str}: {f'visual alert only ({mute_tag})' if muted else 'alert only'} · "
             "NO orders sent, NO apps closed, NO PC lock"
         )
     elif actions:
@@ -6658,6 +7912,16 @@ def build_flight_plan_summary(fp_state):
         hl_segments.append(open_stop_short)
     if tilt_short:
         hl_segments.append(tilt_short)
+    if (tw_on_fp or mt_on_fp) and not st_done:
+        p_hl_parts = []
+        if tw_on_fp:
+            end_sfx = " (hard close)" if (tw_flat_end_fp and not st_ao) else ""
+            p_hl_parts.append(
+                f"Window {format_trading_window_compact(tw_s_m_fp, tw_e_m_fp)} ET{end_sfx}"
+            )
+        if mt_on_fp:
+            p_hl_parts.append(f"Max {mt_cap_fp} trade{'s' if mt_cap_fp != 1 else ''}")
+        hl_segments.append(" · ".join(p_hl_parts))
     headline = " · ".join(hl_segments)
 
     # Full Rich Hover Tooltip (clean grouped 2-column Key | Value layout)
@@ -6691,7 +7955,7 @@ def build_flight_plan_summary(fp_state):
 
     if not st_done:
         if warn_vals:
-            warn_pfx = "Visual alerts (Muted) at " if muted else "Sirens at "
+            warn_pfx = f"Visual alerts ({mute_tag}) at " if muted else "Sirens at "
             warn_val_str = warn_pfx + " and ".join(warn_vals)
         else:
             warn_val_str = "Off"
@@ -6730,6 +7994,22 @@ def build_flight_plan_summary(fp_state):
         tt_lines.append(
             "• Trade & Tilt | " + (" · ".join(c1_parts) if c1_parts else "Off")
         )
+        if tw_on_fp or mt_on_fp:
+            p_tt_parts = []
+            if tw_on_fp:
+                w_lbl_tt = f"{format_trading_window_compact(tw_s_m_fp, tw_e_m_fp)} ET"
+                if st_ao:
+                    p_tt_parts.append(f"Window {w_lbl_tt} (alert only)")
+                elif tw_flat_end_fp:
+                    p_tt_parts.append(f"Window {w_lbl_tt} (auto-closes open trades at cutoff)")
+                else:
+                    p_tt_parts.append(f"Window {w_lbl_tt} (runners stay open; new/added trades flatten all daytrades)")
+            if mt_on_fp:
+                if st_ao:
+                    p_tt_parts.append(f"Max {mt_cap_fp} trades/day (alert only)")
+                else:
+                    p_tt_parts.append(f"Max {mt_cap_fp} trades/day (flattens daytrades on new entry past cap, no PC lock)")
+            tt_lines.append("• Session Pacing | " + " · ".join(p_tt_parts))
 
         if rth_live:
             r_parts = []
@@ -6828,10 +8108,24 @@ def format_config_summary(cfg):
     )
 
     push_str = (
-        f"ON({str(cfg.get('mobile_push_provider', 'ntfy')).lower()},BETA)"
+        f"ON({str(cfg.get('mobile_push_provider', 'ntfy')).lower()})"
         if is_mobile_push_configured(cfg)
         else "OFF"
     )
+    pacing_parts_cfg = []
+    if cfg.get("enable_trading_window", False):
+        _tw_s, _tw_e, _tw_s_hh, _tw_e_hh = normalize_trading_window_pair(
+            cfg.get("trading_window_start", "09:30"),
+            cfg.get("trading_window_end", "11:30"),
+        )
+        pacing_parts_cfg.append(
+            f"Win({_tw_s_hh}-{_tw_e_hh}{',FlatEnd' if cfg.get('trading_window_flatten_at_end') else ''})"
+        )
+    if cfg.get("enable_max_trades_per_day", False):
+        pacing_parts_cfg.append(
+            f"MaxTrades={_clamp_max_trades_per_day(cfg.get('max_trades_per_day', 5))}"
+        )
+    pacing_str = "+".join(pacing_parts_cfg) if pacing_parts_cfg else "OFF"
     return (
         f"Broker={broker} | Cols={len(get_active_hud_columns(cfg))} | "
         f"Poll={cfg.get('poll_interval')}s | "
@@ -6839,12 +8133,14 @@ def format_config_summary(cfg):
         f"OpenStop={'ON' if cfg.get('enable_open_flatten') else 'OFF'}"
         f"(-${cfg.get('open_max_loss', 0):,.0f}, CoolDown={cd_str}) | "
         f"TiltStop={tilt_str} | "
+        f"Pacing={pacing_str} | "
         f"DayFlat={'ON' if cfg.get('enable_auto_flatten') else 'OFF'} | "
         f"OptFlat={'ON(BETA)' if is_options_flatten_armed(cfg) else 'OFF'} | "
         f"KillTOS={'ON' if cfg.get('enable_kill_tos') else 'OFF'} | "
         f"KillWB={'ON' if cfg.get('enable_kill_webull') else 'OFF'} | "
         f"LockOS={dl_str} | "
         f"SilentMode={'ON' if cfg.get('mute_all_audio', False) else 'OFF'} | "
+        f"Vol={_clamp_alarm_volume_pct(cfg.get('alarm_volume_pct', DEFAULT_ALARM_VOLUME_PCT))}% | "
         f"Voice={'ON' if cfg.get('enable_voice_cues', True) else 'OFF'} | "
         f"UpChime={'ON' if cfg.get('enable_upside_chime', True) else 'OFF'} | "
         f"Push={push_str} | "
@@ -7386,6 +8682,7 @@ def restore_account_session(broker_name, account_id, log_restore=False):
     _launch_grace_syms.clear()
     _launch_grace_ref_opnl.clear()
     _launch_grace_ref_net = None
+    _reset_session_pacing_runtime_state(arm_launch_seed=True)
     _restored_session_saved_epoch = 0.0
     _restored_session_was_flat = True
     _restored_open_positions_at_save.clear()
@@ -7756,9 +9053,13 @@ def load_config(log_restore=False):
         if isinstance(saved, dict):
             try:
                 was_signed = bool(saved.get("signed_tier_stops", False))
+                was_vcnt_migrated = bool(
+                    saved.get("version_count_default_off_migrated", False)
+                )
                 saved_brokers = saved.pop("brokers", {})
                 saved_sessions = saved.pop("account_sessions", {})
                 saved_user_defs = saved.pop("user_defaults", {})
+                saved_profiles = saved.pop("rule_profiles", {})
                 config.update(saved)
                 if str(config.get("active_broker", "")).upper() not in (
                     "SCHWAB",
@@ -7778,13 +9079,73 @@ def load_config(log_restore=False):
                         }
                     )
                 if isinstance(saved_user_defs, dict):
+                    if "alarm_volume_pct" in saved_user_defs:
+                        saved_user_defs["alarm_volume_pct"] = (
+                            _clamp_alarm_volume_pct(
+                                saved_user_defs.get("alarm_volume_pct")
+                            )
+                        )
+                    if "max_trades_per_day" in saved_user_defs:
+                        saved_user_defs["max_trades_per_day"] = (
+                            _clamp_max_trades_per_day(
+                                saved_user_defs.get("max_trades_per_day")
+                            )
+                        )
+                    if "confirm_quit_during_lockout" in saved_user_defs:
+                        saved_user_defs["confirm_quit_during_lockout"] = bool(
+                            saved_user_defs.get("confirm_quit_during_lockout", True)
+                        )
+                    if (
+                        "trading_window_start" in saved_user_defs
+                        or "trading_window_end" in saved_user_defs
+                    ):
+                        _, _, _uds, _ude = normalize_trading_window_pair(
+                            saved_user_defs.get("trading_window_start", "09:30"),
+                            saved_user_defs.get("trading_window_end", "11:30"),
+                            log_warn=True,
+                        )
+                        saved_user_defs["trading_window_start"] = _uds
+                        saved_user_defs["trading_window_end"] = _ude
                     config["user_defaults"] = saved_user_defs
+                clean_profiles = {}
+                if isinstance(saved_profiles, dict):
+                    for raw_pname, raw_pdict in list(saved_profiles.items())[
+                        :MAX_RULE_PROFILES
+                    ]:
+                        p_nm = " ".join(str(raw_pname or "").split())[:28]
+                        if (
+                            not p_nm
+                            or p_nm.lower() in RESERVED_PRESET_NAMES_LOWER
+                        ):
+                            continue
+                        san_p = sanitize_rule_profile_dict(
+                            raw_pdict, migrate_unsigned_tiers=(not was_signed)
+                        )
+                        if san_p is not None:
+                            clean_profiles[p_nm] = san_p
+                config["rule_profiles"] = clean_profiles
                 try:
                     config["poll_interval"] = min(
                         10, max(1, int(float(config.get("poll_interval", 2))))
                     )
                 except Exception:
                     config["poll_interval"] = 2
+                config["alarm_volume_pct"] = _clamp_alarm_volume_pct(
+                    config.get("alarm_volume_pct", DEFAULT_ALARM_VOLUME_PCT)
+                )
+                config["max_trades_per_day"] = _clamp_max_trades_per_day(
+                    config.get("max_trades_per_day", 5)
+                )
+                _, _, _tw_s_cfg, _tw_e_cfg = normalize_trading_window_pair(
+                    config.get("trading_window_start", "09:30"),
+                    config.get("trading_window_end", "11:30"),
+                    log_warn=True,
+                )
+                config["trading_window_start"] = _tw_s_cfg
+                config["trading_window_end"] = _tw_e_cfg
+                config["confirm_quit_during_lockout"] = bool(
+                    config.get("confirm_quit_during_lockout", True)
+                )
                 _is_existing_user_install = bool(
                     any(
                         str(config["brokers"].get(b, {}).get("app_key", "")).strip()
@@ -7793,6 +9154,15 @@ def load_config(log_restore=False):
                     or config.get("account_sessions")
                     or config.get("user_defaults")
                 )
+
+                if not was_vcnt_migrated:
+                    config["share_anonymous_version_count"] = False
+                    if (
+                        isinstance(config.get("user_defaults"), dict)
+                        and "share_anonymous_version_count" in config["user_defaults"]
+                    ):
+                        config["user_defaults"]["share_anonymous_version_count"] = False
+                    config["version_count_default_off_migrated"] = True
 
                 if not was_signed:
                     for sk in SIGNED_DOLLAR_KEYS:
@@ -7807,6 +9177,8 @@ def load_config(log_restore=False):
                                 float(config["user_defaults"][sk])
                             )
                     config["signed_tier_stops"] = True
+                    save_config(config)
+                elif not was_vcnt_migrated:
                     save_config(config)
                 elif recovered_from_bak:
                     save_config(config)
@@ -7849,10 +9221,14 @@ def load_config(log_restore=False):
                 f"{MOBILE_NTFY_MIN_TOPIC_LEN} characters — open Preferences & Audio -> "
                 f"Mobile Push Alerts to Generate a private topic.",
             )
+    prebake_alarm_tones_for_volume(
+        config.get("alarm_volume_pct", DEFAULT_ALARM_VOLUME_PCT)
+    )
 
 
 def save_config(new_cfg=None):
     global config, _config_load_corrupt, _config_loaded_once, _last_real_broker
+    vol_to_bake = DEFAULT_ALARM_VOLUME_PCT
     with _config_io_lock:
         if new_cfg is None:
             new_cfg = config
@@ -7863,6 +9239,13 @@ def save_config(new_cfg=None):
             )
         except Exception:
             cfg_copy["poll_interval"] = 2
+        cfg_copy["alarm_volume_pct"] = _clamp_alarm_volume_pct(
+            cfg_copy.get("alarm_volume_pct", DEFAULT_ALARM_VOLUME_PCT)
+        )
+        cfg_copy["confirm_quit_during_lockout"] = bool(
+            cfg_copy.get("confirm_quit_during_lockout", True)
+        )
+        vol_to_bake = cfg_copy["alarm_volume_pct"]
         cur_b = str(cfg_copy.get("active_broker", "")).upper()
         if cur_b in ("SCHWAB", "WEBULL"):
             _last_real_broker = cur_b
@@ -7880,6 +9263,7 @@ def save_config(new_cfg=None):
                     "GUARDRAIL: Blocked save_config() disk write before load_config() "
                     "because an existing config file is already on disk (updated in-memory only).",
                 )
+                prebake_alarm_tones_for_volume(vol_to_bake)
                 return
             _config_loaded_once = True
         try:
@@ -7918,6 +9302,7 @@ def save_config(new_cfg=None):
                 pass
         except Exception as e:
             print(f"Error saving config file: {e}")
+    prebake_alarm_tones_for_volume(vol_to_bake)
 
 
 def save_session_state(
@@ -8231,6 +9616,7 @@ def _clear_launch_grace_state():
     _launch_grace_syms.clear()
     _launch_grace_ref_opnl.clear()
     _launch_grace_ref_net = None
+    _reset_session_pacing_runtime_state(arm_launch_seed=False)
 
 
 def is_launch_grace_position(sym_or_tag, is_opt=None):
@@ -8720,6 +10106,117 @@ def format_preflight_session_greeting(now_et=None, broker_name=None):
     return "🌙 Market Closed for Evening"
 
 
+def format_broker_connected_status(
+    broker_name,
+    *,
+    outgoing_broker=None,
+    from_api_keys=False,
+    token_rem_hours=None,
+    tamper_locked=False,
+):
+    """Returns a (text, fg_hex) confirmation banner for the Pre-Flight footer
+    after connecting or switching a broker, never raising on malformed inputs."""
+    b_up = str(broker_name or "").strip().upper() or "BROKER"
+    out_up = str(outgoing_broker or "").strip().upper()
+    has_tok = (
+        isinstance(token_rem_hours, (int, float))
+        and not isinstance(token_rem_hours, bool)
+        and math.isfinite(token_rem_hours)
+        and token_rem_hours > 0
+    )
+    tok_span = ""
+    if has_tok:
+        tok_span = (
+            f"{token_rem_hours:.1f}h"
+            if token_rem_hours < 24.0
+            else f"{token_rem_hours / 24.0:.1f}d"
+        )
+
+    if tamper_locked:
+        if b_up == "SCHWAB" and has_tok:
+            return (
+                f"✓ SCHWAB reconnected (token valid {tok_span}) — session lock remains active.",
+                "#34d399",
+            )
+        return (
+            f"✓ {b_up} reconnected — live monitoring resumed (session lock remains active).",
+            "#34d399",
+        )
+
+    if out_up == "DEMO" and b_up != "DEMO":
+        return (
+            f"✓ Switched back to live {b_up} account — Demo sandbox state cleared.",
+            "#34d399",
+        )
+
+    if from_api_keys:
+        if b_up == "SCHWAB":
+            if has_tok:
+                return (
+                    f"✓ SCHWAB connected — 7-day token active ({tok_span} left).",
+                    "#34d399",
+                )
+            return ("✓ SCHWAB connected — account synced.", "#34d399")
+        if b_up == "WEBULL":
+            return (
+                "✓ WEBULL connected — API keys verified & account synced.",
+                "#34d399",
+            )
+        return (f"✓ {b_up} connected — account synced.", "#34d399")
+
+    if out_up in ("SCHWAB", "WEBULL") and out_up != b_up:
+        if b_up == "SCHWAB" and has_tok:
+            return (
+                f"✓ Switched to SCHWAB — 7-day token active ({tok_span} left).",
+                "#34d399",
+            )
+        return (f"✓ Switched to {b_up} — account synced.", "#34d399")
+
+    if b_up == "SCHWAB" and has_tok:
+        return (
+            f"✓ SCHWAB connected — 7-day token active ({tok_span} left).",
+            "#34d399",
+        )
+    return (f"✓ {b_up} connected — account synced.", "#34d399")
+
+
+def should_revert_pf_status_notice(
+    notice,
+    current_text,
+    *,
+    adapter_connected,
+    now_mono,
+    ok_ttl_sec=12.0,
+    spotlight_active=False,
+):
+    """Pure decision helper returning (should_revert, clear_notice) for the
+    Pre-Flight footer status notice on the 5-second rulebook timer tick."""
+    if not isinstance(notice, tuple) or len(notice) < 3:
+        return (False, bool(notice is not None))
+    if spotlight_active:
+        return (False, False)
+    n_txt, n_kind, n_ts = notice[0], notice[1], notice[2]
+    if str(current_text or "") != str(n_txt or ""):
+        return (False, True)
+    if n_kind == "conn_pending" and bool(adapter_connected):
+        return (True, True)
+    if n_kind == "conn_ok":
+        valid_ts = (
+            isinstance(n_ts, (int, float))
+            and not isinstance(n_ts, bool)
+            and math.isfinite(n_ts)
+            and isinstance(now_mono, (int, float))
+            and not isinstance(now_mono, bool)
+            and math.isfinite(now_mono)
+            and isinstance(ok_ttl_sec, (int, float))
+            and not isinstance(ok_ttl_sec, bool)
+            and math.isfinite(ok_ttl_sec)
+        )
+        if valid_ts and (float(now_mono) - float(n_ts)) >= float(ok_ttl_sec):
+            return (True, True)
+    return (False, False)
+
+
 def build_preflight_card4_subtitle(now_et=None):
     dt_et = now_et if now_et is not None else get_eastern_now()
     if (
@@ -8769,6 +10266,22 @@ def is_any_equity_session_open(broker_name=None):
         dt_time(17, 0) if d_str in NYSE_EARLY_CLOSE_DATES else dt_time(20, 0)
     )
     return open_t <= now_et.time() < close_t
+
+
+def is_quit_check_window_open(now_et=None):
+    """Returns True during the full US equity trading day (4:00 AM–8:00 PM ET
+    on weekdays not in NYSE_FULL_HOLIDAY_DATES, closing at 5:00 PM ET on
+    NYSE_EARLY_CLOSE_DATES)."""
+    dt_et = now_et if now_et is not None else get_eastern_now()
+    if dt_et.weekday() >= 5:
+        return False
+    d_str = dt_et.strftime("%Y-%m-%d")
+    if d_str in NYSE_FULL_HOLIDAY_DATES:
+        return False
+    close_t = (
+        dt_time(17, 0) if d_str in NYSE_EARLY_CLOSE_DATES else dt_time(20, 0)
+    )
+    return dt_time(4, 0) <= dt_et.time() < close_t
 
 
 def calc_ext_limit_price(ref_price, is_sell=True):
@@ -9498,7 +11011,7 @@ class SchwabAdapter:
         except ImportError:
             if not allow_interactive_oauth:
                 raise DeferredAuthRequired(
-                    "Schwab SDK (schwab-py) not installed — deferred during startup boot."
+                    "Schwab SDK (schwab-py) not installed — open BROKER ▾ → API Keys & Renew when ready."
                 )
             print("[SETUP] Installing required Schwab SDK (schwab-py)...")
             py_cli = sys.executable
@@ -9526,7 +11039,7 @@ class SchwabAdapter:
                 if rem_hrs is not None and rem_hrs < 14.0:
                     if not allow_interactive_oauth:
                         raise DeferredAuthRequired(
-                            f"Schwab sign-in needs a refresh ({max(0.0, rem_hrs):.1f}h left) — click API Keys / Reconnect when ready."
+                            f"Schwab sign-in needs a refresh ({max(0.0, rem_hrs):.1f}h left) — open BROKER ▾ → API Keys & Renew when ready."
                         )
                     raise RuntimeError(
                         f"Schwab 7-day token has {max(0.0, rem_hrs):.1f}h remaining "
@@ -9596,7 +11109,7 @@ class SchwabAdapter:
                     f"Saved Schwab token needs refresh ({e}); deferring interactive OAuth during startup boot.",
                 )
                 raise DeferredAuthRequired(
-                    "Schwab sign-in needs a refresh — click API Keys / Reconnect when ready."
+                    "Schwab sign-in needs a refresh — open BROKER ▾ → API Keys & Renew when ready."
                 ) from e
             log_event(
                 "SESSION",
@@ -9611,7 +11124,7 @@ class SchwabAdapter:
 
         if not allow_interactive_oauth:
             raise DeferredAuthRequired(
-                "Schwab sign-in required — click API Keys / Reconnect when ready."
+                "Schwab sign-in required — open BROKER ▾ → API Keys & Renew when ready."
             )
 
         print("\n=======================================================")
@@ -10431,19 +11944,65 @@ class SchwabAdapter:
         except Exception:
             return s[:10]
 
+    @staticmethod
+    def _flatten_schwab_orders(orders):
+        """Recursively flattens Schwab orders and nested `childOrderStrategies`,
+        deduplicating by `orderId` while keeping the record with the larger
+        `filledQuantity` (preferring `FILLED` on ties)."""
+        flat = []
+        idx_by_oid = {}
+        seen_ptrs = set()
+
+        def _score(ord_d):
+            try:
+                fq_v = float(ord_d.get("filledQuantity") or 0.0)
+            except Exception:
+                fq_v = 0.0
+            st_v = str(ord_d.get("status") or "").upper()
+            return (fq_v, 1 if st_v == "FILLED" else 0)
+
+        def _walk(ord_list):
+            for item_o in ord_list or []:
+                if not isinstance(item_o, dict):
+                    continue
+                ptr = id(item_o)
+                if ptr in seen_ptrs:
+                    continue
+                seen_ptrs.add(ptr)
+                oid_val = str(item_o.get("orderId") or "").strip()
+                if oid_val:
+                    if oid_val in idx_by_oid:
+                        prev_i = idx_by_oid[oid_val]
+                        if _score(item_o) > _score(flat[prev_i]):
+                            flat[prev_i] = item_o
+                    else:
+                        idx_by_oid[oid_val] = len(flat)
+                        flat.append(item_o)
+                else:
+                    flat.append(item_o)
+                children = item_o.get("childOrderStrategies")
+                if isinstance(children, list) and children:
+                    _walk(children)
+
+        _walk(orders)
+        return flat
+
     def _get_orders_window_cached(
         self,
         window_tag="58d",
         ttl_sec=8.0,
         lock_wait_sec=None,
         respect_fail_cooldown=False,
+        caller_tag=None,
     ):
         """Coalesces concurrent Schwab order-history queries behind a timeout-
         bounded single-flight lock and caches the raw JSON list for `ttl_sec`
         seconds keyed by `(account_id, _snapshot_gen, window_tag)` so
         Pre-Flight sync, fee-drift checks, and data_loop Poll #1 share one
         fetch while `reconnect_session()` / `invalidate_cached_snapshots()`
-        always isolate stale responses."""
+        always isolate stale responses. For live 58d queries, splits the window
+        into 4 concurrent unfiltered slices (with single-level hot-slice
+        bisection) so partial fills and brackets remain exact above 3k rows."""
         self._ensure_orders_cache_infra()
         if not self.client or not self.account_id:
             return None
@@ -10465,7 +12024,12 @@ class SchwabAdapter:
         ):
             cand = self._raw_orders_window_cache.get((acct_k, gen_k, win_tag))
             if cand is None and win_tag == "36h":
-                cand = self._raw_orders_window_cache.get((acct_k, gen_k, "58d"))
+                sup = self._raw_orders_window_cache.get((acct_k, gen_k, "58d"))
+                if (
+                    isinstance(sup, tuple)
+                    and not (len(sup) >= 8 and bool(sup[7]))
+                ):
+                    cand = sup
             if (
                 isinstance(cand, tuple)
                 and len(cand) >= 7
@@ -10575,36 +12139,147 @@ class SchwabAdapter:
             )
             to_dt = now_utc + timedelta(hours=1)
             t0 = time.monotonic()
-            resp = None
+            orders = None
+            resp_kb = 0.0
+            n_slices = 1
+            is_truncated = False
             if (
                 win_tag == "58d"
                 and hasattr(cl_before, "_make_order_query")
                 and hasattr(cl_before, "session")
                 and hasattr(getattr(cl_before, "session", None), "get")
             ):
+                from concurrent.futures import ThreadPoolExecutor
                 import httpx
 
-                q_params = cl_before._make_order_query(
-                    max_results=3000,
-                    from_entered_datetime=from_dt,
-                    to_entered_datetime=to_dt,
-                    status=None,
-                )
                 req_timeout = httpx.Timeout(
                     4.5, read=float(SCHWAB_ORDERS_58D_READ_TIMEOUT_SEC)
                 )
-                resp = cl_before.session.get(
-                    f"https://api.schwabapi.com/trader/v1/accounts/{acct_before}/orders",
-                    params=q_params,
-                    timeout=req_timeout,
-                )
+
+                def _fetch_sc_httpx_slice(s_from, s_to):
+                    q_params = cl_before._make_order_query(
+                        max_results=SCHWAB_ORDERS_DEFAULT_MAX_RESULTS,
+                        from_entered_datetime=s_from,
+                        to_entered_datetime=s_to,
+                        status=None,
+                    )
+                    r_slice = cl_before.session.get(
+                        f"https://api.schwabapi.com/trader/v1/accounts/{acct_before}/orders",
+                        params=q_params,
+                        timeout=req_timeout,
+                    )
+                    sc_c = (
+                        getattr(r_slice, "status_code", None)
+                        if r_slice is not None
+                        else None
+                    )
+                    if r_slice is None or sc_c != 200:
+                        return False, f"HTTP {sc_c}", [], 0.0
+                    j_slice = r_slice.json()
+                    if not isinstance(j_slice, list):
+                        return False, "non-list JSON payload", [], 0.0
+                    try:
+                        kb_s = len(getattr(r_slice, "content", b"") or b"") / 1024.0
+                    except Exception:
+                        kb_s = 0.0
+                    return True, None, j_slice, kb_s
+
+                total_span_s = max(60.0, (to_dt - from_dt).total_seconds())
+                num_base_slices = 4
+                step_s = total_span_s / float(num_base_slices)
+                base_ranges = []
+                for s_i in range(num_base_slices):
+                    s_a = (
+                        from_dt
+                        if s_i == 0
+                        else (from_dt + timedelta(seconds=(step_s * s_i) - 60.0))
+                    )
+                    s_b = (
+                        to_dt
+                        if s_i == num_base_slices - 1
+                        else (from_dt + timedelta(seconds=step_s * (s_i + 1)))
+                    )
+                    base_ranges.append((s_a, s_b))
+
+                slice_results = []
+                with ThreadPoolExecutor(max_workers=num_base_slices) as pool:
+                    futs = [
+                        (s_a, s_b, pool.submit(_fetch_sc_httpx_slice, s_a, s_b))
+                        for s_a, s_b in base_ranges
+                    ]
+                    for s_a, s_b, fut in futs:
+                        ok_s, err_s, list_s, kb_s = fut.result()
+                        if not ok_s:
+                            _record_sc_orders_fail(err_s or "slice error")
+                            return None
+                        slice_results.append((s_a, s_b, list_s, kb_s))
+
+                n_slices = num_base_slices
+                leaf_lists = []
+                for s_a, s_b, list_s, kb_s in slice_results:
+                    if len(list_s) >= SCHWAB_ORDERS_DEFAULT_MAX_RESULTS:
+                        mid_dt = s_a + (s_b - s_a) / 2
+                        h_a = (s_a, mid_dt)
+                        h_b = (max(s_a, mid_dt - timedelta(seconds=60.0)), s_b)
+                        with ThreadPoolExecutor(max_workers=2) as b_pool:
+                            fb_1 = b_pool.submit(_fetch_sc_httpx_slice, h_a[0], h_a[1])
+                            fb_2 = b_pool.submit(_fetch_sc_httpx_slice, h_b[0], h_b[1])
+                            ok1, err1, l1, kb1 = fb_1.result()
+                            ok2, err2, l2, kb2 = fb_2.result()
+                        if not ok1:
+                            _record_sc_orders_fail(err1 or "bisect slice 1 error")
+                            return None
+                        if not ok2:
+                            _record_sc_orders_fail(err2 or "bisect slice 2 error")
+                            return None
+                        n_slices += 1
+                        resp_kb += kb1 + kb2
+                        if (
+                            len(l1) >= SCHWAB_ORDERS_DEFAULT_MAX_RESULTS
+                            or len(l2) >= SCHWAB_ORDERS_DEFAULT_MAX_RESULTS
+                        ):
+                            is_truncated = True
+                        leaf_lists.extend([l1, l2])
+                    else:
+                        resp_kb += kb_s
+                        leaf_lists.append(list_s)
+
+                merged_orders = []
+                idx_by_top_oid = {}
+
+                def _top_score(o_d):
+                    try:
+                        fq_t = float(o_d.get("filledQuantity") or 0.0)
+                    except Exception:
+                        fq_t = 0.0
+                    st_t = str(o_d.get("status") or "").upper()
+                    return (fq_t, 1 if st_t == "FILLED" else 0)
+
+                for sl_list in leaf_lists:
+                    for item_o in sl_list or []:
+                        if not isinstance(item_o, dict):
+                            continue
+                        oid_top = str(item_o.get("orderId") or "").strip()
+                        if oid_top:
+                            if oid_top in idx_by_top_oid:
+                                p_idx = idx_by_top_oid[oid_top]
+                                if _top_score(item_o) > _top_score(
+                                    merged_orders[p_idx]
+                                ):
+                                    merged_orders[p_idx] = item_o
+                            else:
+                                idx_by_top_oid[oid_top] = len(merged_orders)
+                                merged_orders.append(item_o)
+                        else:
+                            merged_orders.append(item_o)
+                orders = merged_orders
             else:
                 try:
                     resp = cl_before.get_orders_for_account(
                         acct_before,
                         from_entered_datetime=from_dt,
                         to_entered_datetime=to_dt,
-                        max_results=3000,
+                        max_results=SCHWAB_ORDERS_DEFAULT_MAX_RESULTS,
                     )
                 except TypeError:
                     try:
@@ -10615,34 +12290,57 @@ class SchwabAdapter:
                         )
                     except TypeError:
                         resp = cl_before.get_orders_for_account(acct_before)
-            st_code = getattr(resp, "status_code", None) if resp is not None else None
-            if resp is None or st_code != 200:
-                _record_sc_orders_fail(f"HTTP {st_code}")
-                return None
-            orders = resp.json()
-            if not isinstance(orders, list):
-                _record_sc_orders_fail("non-list JSON payload")
-                return None
+                st_code = (
+                    getattr(resp, "status_code", None) if resp is not None else None
+                )
+                if resp is None or st_code != 200:
+                    _record_sc_orders_fail(f"HTTP {st_code}")
+                    return None
+                orders = resp.json()
+                if not isinstance(orders, list):
+                    _record_sc_orders_fail("non-list JSON payload")
+                    return None
+                try:
+                    resp_kb = len(getattr(resp, "content", b"") or b"") / 1024.0
+                except Exception:
+                    resp_kb = 0.0
+                is_truncated = bool(
+                    len(orders) >= SCHWAB_ORDERS_DEFAULT_MAX_RESULTS
+                )
+
             dt_ms = (time.monotonic() - t0) * 1000.0
-            try:
-                resp_kb = len(getattr(resp, "content", b"") or b"") / 1024.0
-            except Exception:
-                resp_kb = 0.0
             if (
                 dt_ms >= 250.0
                 or first_poll_of_launch
                 or not _initial_positions_verified
             ):
+                c_f = c_c = c_w = c_o = 0
+                for _ho in orders:
+                    if not isinstance(_ho, dict):
+                        continue
+                    _hst = str(_ho.get("status") or "").upper()
+                    if _hst == "FILLED":
+                        c_f += 1
+                    elif _hst == "CANCELED":
+                        c_c += 1
+                    elif _hst == "WORKING":
+                        c_w += 1
+                    else:
+                        c_o += 1
+                caller_sfx = f":{caller_tag}" if caller_tag else ""
+                slice_sfx = f" across {n_slices} slices" if n_slices > 1 else ""
                 log_event(
                     "PERF",
-                    f"Schwab get_orders_for_account({win_tag}) fetched "
-                    f"{len(orders)} order(s) ({resp_kb:.1f} KB) in {dt_ms:.0f}ms.",
+                    f"Schwab get_orders_for_account({win_tag}{caller_sfx}) fetched "
+                    f"{len(orders)} order(s){slice_sfx} ({resp_kb:.1f} KB) in {dt_ms:.0f}ms "
+                    f"[FILLED={c_f}, CANCELED={c_c}, WORKING={c_w}, OTHER={c_o}].",
                 )
-            if len(orders) >= 3000:
+            if is_truncated:
                 log_event(
                     "WARN",
                     f"Schwab {win_tag} order query returned {len(orders)} orders "
-                    f"(reached 3,000-order cap); oldest orders in window may be truncated.",
+                    f"(leaf slice reached {SCHWAB_ORDERS_DEFAULT_MAX_RESULTS}-order cap); "
+                    f"oldest orders in window may be truncated.",
                 )
             with self._cache_lock:
                 if (
@@ -10663,6 +12361,7 @@ class SchwabAdapter:
                         ft_before,
                         inv_sig_before,
                         list(orders),
+                        bool(is_truncated),
                     )
             return orders
         except Exception as e:
@@ -10719,10 +12418,10 @@ class SchwabAdapter:
             ):
                 return False
         try:
-            orders = self._get_orders_window_cached("58d")
+            orders = self._get_orders_window_cached("58d", caller_tag="fee_drift")
             if not isinstance(orders, list):
                 return True
-            for o in orders:
+            for o in self._flatten_schwab_orders(orders):
                 if not isinstance(o, dict):
                     continue
                 st = str(o.get("status") or "").upper()
@@ -10800,11 +12499,11 @@ class SchwabAdapter:
         }
         try:
             orders = self._get_orders_window_cached(
-                "58d", respect_fail_cooldown=True
+                "58d", respect_fail_cooldown=True, caller_tag="closing_chk"
             )
             if not isinstance(orders, list):
                 return None
-            for o in orders:
+            for o in self._flatten_schwab_orders(orders):
                 if not isinstance(o, dict):
                     continue
                 st = str(o.get("status") or "").upper()
@@ -10902,38 +12601,21 @@ class SchwabAdapter:
         sell_instrs = {"SELL", "SELL_SHORT", "SELL_TO_OPEN", "SELL_TO_CLOSE"}
         try:
             eff_ord_ttl = (
-                60.0 if (_off_session_reconciled and fast_recent_only) else 8.0
+                60.0
+                if (_off_session_reconciled and fast_recent_only)
+                else (
+                    25.0
+                    if (first_poll_of_launch and not fast_recent_only)
+                    else 8.0
+                )
             )
             sc_orders = self._get_orders_window_cached(
-                win_tag, ttl_sec=eff_ord_ttl
+                win_tag, ttl_sec=eff_ord_ttl, caller_tag="reconcile"
             )
             if not isinstance(sc_orders, list):
                 return None
 
-            sc_flat = []
-            sc_seen_oids = set()
-            sc_seen_ptrs = set()
-
-            def _collect_sc_orders(ord_list):
-                for item_o in ord_list or []:
-                    if not isinstance(item_o, dict):
-                        continue
-                    oid_val = str(item_o.get("orderId") or "").strip()
-                    if oid_val:
-                        if oid_val in sc_seen_oids:
-                            continue
-                        sc_seen_oids.add(oid_val)
-                    else:
-                        ptr = id(item_o)
-                        if ptr in sc_seen_ptrs:
-                            continue
-                        sc_seen_ptrs.add(ptr)
-                    sc_flat.append(item_o)
-                    children = item_o.get("childOrderStrategies")
-                    if isinstance(children, list) and children:
-                        _collect_sc_orders(children)
-
-            _collect_sc_orders(sc_orders)
+            sc_flat = self._flatten_schwab_orders(sc_orders)
 
             sc_out = []
             sc_seq = 0
@@ -12833,7 +14515,7 @@ class WebullAdapter:
         except ImportError:
             if not allow_interactive_oauth:
                 raise DeferredAuthRequired(
-                    "Webull SDK (webull-openapi-python-sdk) not installed — deferred during startup boot."
+                    "Webull SDK (webull-openapi-python-sdk) not installed — open BROKER ▾ → Configure Webull API Keys when ready."
                 )
             print("[SETUP] Installing required Webull OpenAPI SDK & dependencies...")
             py_cli = sys.executable
@@ -14799,7 +16481,13 @@ class WebullAdapter:
 
         try:
             eff_ord_ttl = (
-                60.0 if (_off_session_reconciled and fast_recent_only) else 8.0
+                60.0
+                if (_off_session_reconciled and fast_recent_only)
+                else (
+                    25.0
+                    if (first_poll_of_launch and not fast_recent_only)
+                    else 8.0
+                )
             )
             wb_raw_orders = self._get_orders_window_cached(
                 ttl_sec=eff_ord_ttl
@@ -18287,7 +19975,7 @@ def _get_halt_breach_lockout_info(hb_dict=None):
     )
     b_type = str(hb_d.get("type") or "OPEN_PNL").upper()
     if (
-        b_type in ("DONE_TODAY", "COOLDOWN_STRAGGLER")
+        b_type in ("DONE_TODAY", "COOLDOWN_STRAGGLER", "SESSION_PACING")
         or config.get("alarms_only_mode", False)
     ):
         return False, 0.0, ""
@@ -18317,6 +20005,8 @@ def _is_halt_breach_auto_flatten_armed(hb_dict=None):
     b_type = str(hb_d.get("type") or "OPEN_PNL").upper()
     if b_type == "COOLDOWN_STRAGGLER":
         return True
+    if b_type == "SESSION_PACING":
+        return not bool(config.get("alarms_only_mode", False))
     if b_type == "DAILY":
         return bool(config.get("enable_auto_flatten", False))
     if b_type == "CONSEC_LOSS":
@@ -18324,10 +20014,60 @@ def _is_halt_breach_auto_flatten_armed(hb_dict=None):
     return bool(config.get("enable_open_flatten", False))
 
 
+def get_session_pacing_status(cfg=None, now_et=None):
+    """Computes current Trading Window & Max Trades Per Day gate state for HUD
+    status pills, style selection, and Pre-Flight readouts."""
+    c = cfg if isinstance(cfg, dict) else config
+    dt_et = now_et if now_et is not None else get_eastern_now()
+    et_m = (dt_et.hour * 60) + dt_et.minute
+    tw_on = bool(c.get("enable_trading_window", False))
+    s_m, e_m, s_hh, e_hh = normalize_trading_window_pair(
+        c.get("trading_window_start", "09:30"),
+        c.get("trading_window_end", "11:30"),
+    )
+    flat_end = bool(c.get("trading_window_flatten_at_end", False))
+    rth_c_m = get_rth_close_minutes(dt_et)
+    eff_e_m = (
+        (rth_c_m - 1)
+        if (flat_end and e_m == rth_c_m and s_m < (rth_c_m - 1))
+        else e_m
+    )
+    before_w = bool(tw_on and et_m < s_m)
+    after_w = bool(tw_on and et_m >= eff_e_m)
+    win_blocked = bool(before_w or after_w)
+    mt_on = bool(c.get("enable_max_trades_per_day", False))
+    mt_cap = _clamp_max_trades_per_day(c.get("max_trades_per_day", 5))
+    tr_done = int(win_trades) + int(loss_trades)
+    mt_blocked = bool(mt_on and tr_done >= mt_cap)
+    return {
+        "enabled": bool(tw_on or mt_on),
+        "window_on": tw_on,
+        "start_m": s_m,
+        "end_m": e_m,
+        "eff_end_m": eff_e_m,
+        "start_hh": s_hh,
+        "end_hh": e_hh,
+        "win_compact": format_trading_window_compact(s_m, e_m),
+        "flatten_at_end": flat_end,
+        "before_window": before_w,
+        "after_window": after_w,
+        "window_blocked": win_blocked,
+        "max_on": mt_on,
+        "trades_done": tr_done,
+        "max_cap": mt_cap,
+        "max_blocked": mt_blocked,
+        "gated": bool(win_blocked or mt_blocked),
+    }
+
+
 def _with_mute_idle_prefix(txt, compact=False):
-    if not config.get("mute_all_audio", False):
+    s_tag = _audio_silence_tag(config)
+    if not s_tag:
         return txt
-    return f"🔇 {txt}" if compact else f"🔇 MUTED · {txt}"
+    if compact:
+        return f"🔇 {txt}"
+    lbl = "MUTED" if s_tag == "Muted" else "VOL 0%"
+    return f"🔇 {lbl} · {txt}"
 
 
 def get_full_idle_button_text():
@@ -18398,6 +20138,23 @@ def get_full_idle_button_text():
             f"🚨 BREACH LOCKOUT ({b_name}): NEW TRADES AUTO-FLATTENED — "
             f"RAISE LIMITS OR RE-ZERO IN SETTINGS"
         )
+    pst_full = get_session_pacing_status(config)
+    if pst_full["gated"]:
+        g_parts = []
+        if pst_full["before_window"]:
+            g_parts.append(f"OPENS {format_minutes_as_short_et(pst_full['start_m'])} ET")
+        elif pst_full["after_window"]:
+            g_parts.append(f"WINDOW ENDED {format_minutes_as_short_et(pst_full['end_m'])} ET")
+        if pst_full["max_blocked"]:
+            g_parts.append(f"MAX TRADES {pst_full['trades_done']}/{pst_full['max_cap']}")
+        g_lbl = " · ".join(g_parts)
+        if config.get("alarms_only_mode", False):
+            return _with_mute_idle_prefix(
+                f"{b_name} : ALARMS ONLY · PACING ({g_lbl} — SIREN ONLY)"
+            )
+        return _with_mute_idle_prefix(
+            f"PACING LOCK ({b_name} · {g_lbl}): NEW TRADES AUTO-FLATTENED"
+        )
     if config.get("alarms_only_mode", False):
         return _with_mute_idle_prefix(
             f"{b_name} : ALARMS ONLY MODE (OBSERVATION / SIREN ONLY)"
@@ -18406,6 +20163,10 @@ def get_full_idle_button_text():
     pills = [b_name]
     if is_committed_for_today():
         pills.append("🔒 COMMITTED")
+    if pst_full["window_on"]:
+        pills.append(f"WIN({pst_full['win_compact']} ET)")
+    if pst_full["max_on"]:
+        pills.append(f"CAP({pst_full['trades_done']}/{pst_full['max_cap']})")
     if config.get("enable_open_flatten", False):
         oml = config.get("open_max_loss", 500.0)
         if config.get("enable_open_cooldown", False):
@@ -18515,6 +20276,21 @@ def get_medium_idle_button_text():
         return _with_mute_idle_prefix(
             "🚨 BREACH LOCKOUT: NEW TRADES AUTO-FLATTENED"
         )
+    pst_med = get_session_pacing_status(config)
+    if pst_med["gated"]:
+        gm_parts = []
+        if pst_med["before_window"]:
+            gm_parts.append(f"OPENS {format_minutes_as_short_et(pst_med['start_m'])}")
+        elif pst_med["after_window"]:
+            gm_parts.append(f"WIN {format_minutes_as_short_et(pst_med['end_m'])}")
+        if pst_med["max_blocked"]:
+            gm_parts.append(f"CAP {pst_med['trades_done']}/{pst_med['max_cap']}")
+        gm_lbl = " · ".join(gm_parts)
+        if config.get("alarms_only_mode", False):
+            return _with_mute_idle_prefix(f"{b_name} : ALARMS ONLY ({gm_lbl})")
+        return _with_mute_idle_prefix(
+            f"PACING ({gm_lbl}): NEW TRADES FLATTENED"
+        )
     if config.get("alarms_only_mode", False):
         return _with_mute_idle_prefix(
             f"{b_name} : ALARMS ONLY MODE (SIREN ONLY)"
@@ -18523,6 +20299,10 @@ def get_medium_idle_button_text():
     pills = [b_name]
     if is_committed_for_today():
         pills.append("🔒 COMMIT")
+    if pst_med["window_on"]:
+        pills.append(f"WIN({pst_med['win_compact']})")
+    if pst_med["max_on"]:
+        pills.append(f"CAP {pst_med['trades_done']}/{pst_med['max_cap']}")
     if config.get("enable_open_flatten", False):
         oml = config.get("open_max_loss", 500.0)
         if config.get("enable_open_cooldown", False):
@@ -18565,9 +20345,10 @@ def get_medium_idle_button_text():
 def get_idle_button_text():
     n_cols = len(get_active_hud_columns(config))
     full_txt = get_full_idle_button_text()
+    mute_pfx = _with_mute_idle_prefix("")
     base_full = (
-        full_txt[len("🔇 MUTED · "):]
-        if full_txt.startswith("🔇 MUTED · ")
+        full_txt[len(mute_pfx):]
+        if (mute_pfx and full_txt.startswith(mute_pfx))
         else full_txt
     )
     if n_cols <= 3:
@@ -18607,6 +20388,11 @@ def get_idle_button_text():
             return _with_mute_idle_prefix("🧪 DEMO SIM", compact=True)
         if "ALARM" in base_full and not base_full.startswith("ARMED:"):
             return _with_mute_idle_prefix("● ALARMS ONLY", compact=True)
+        if base_full.startswith("PACING LOCK"):
+            return _with_mute_idle_prefix(
+                "🔒 PACING LOCK" if is_committed_for_today() else "PACING LOCK",
+                compact=True,
+            )
         if is_locked_down:
             return _with_mute_idle_prefix("⚠️ DAY BREACHED", compact=True)
         return _with_mute_idle_prefix(
@@ -18636,9 +20422,21 @@ def get_idle_button_style():
         return ("#3b2f1e", "#fde68a", "#d97706", "#78350f")
     if is_post_breach_force_flatten_active():
         return ("#7f1d1d", "#ffffff", "#ef4444", "#991b1b")
+    pst_st = get_session_pacing_status(config)
+    if pst_st["gated"] and not config.get("alarms_only_mode", False) and not is_demo_mode_active():
+        if pst_st["before_window"] and not pst_st["max_blocked"]:
+            return ("#162334", "#bae6fd", "#38bdf8", "#0f2942")
+        net_p_v = (
+            round(float(last_flat_equity) - float(start_equity), 2)
+            if (last_flat_equity is not None and start_equity is not None)
+            else 0.0
+        )
+        if net_p_v >= 0.0:
+            return ("#064e3b", "#ecfdf5", "#10b981", "#047857")
+        return ("#3b2f1e", "#fde68a", "#d97706", "#78350f")
     if is_demo_mode_active():
         return ("#2e1065", "#f5f3ff", "#8b5cf6", "#4c1d95")
-    if config.get("mute_all_audio", False):
+    if is_audio_effectively_silent(config):
         return ("#262018", "#fde68a", "#b45309", "#451a03")
     return ("#282c31", "#ffca58", "#6c757d", "#343a40")
 
@@ -19236,33 +21034,360 @@ def _purge_disconnect_alarm_dedup():
             _deferred_alarms.pop(k, None)
 
 
-def play_disconnect_tone_once(force=False):
-    """Plays a calm, non-startling 2-note descending telemetry tone
-    (660 Hz E5 -> 440 Hz A4) so API connection drops never sound like an
-    emergency position/loss siren."""
-    if not force and config.get("mute_all_audio", False):
+# === IN-MEMORY HARMONIC WAV SYNTHESIZER & PINNED VOLUME CACHE ===
+_WAV_SAMPLE_RATE = 22050
+_WAV_LUT_SIZE = 4096
+_WAV_LUT_MASK = _WAV_LUT_SIZE - 1
+
+
+def _make_wav_sin_lut():
+    return [
+        math.sin((2.0 * math.pi * idx_lut) / _WAV_LUT_SIZE)
+        for idx_lut in range(_WAV_LUT_SIZE)
+    ]
+
+
+_WAV_SIN_LUT = _make_wav_sin_lut()
+_wav_cache_lock = threading.Lock()
+_pinned_wav_vol_pct = -1
+_pinned_wav_bank = {}
+_preview_wav_bank = OrderedDict()
+_PREVIEW_WAV_BANK_MAX = 28
+_wav_playsound_warned_once = False
+_straggler_burst_playing = False
+
+_MANUAL_ACTION_ALARM_KEYWORDS = (
+    "UNFILLED:",
+    "HALT/UNFILLED:",
+    "CHECK OPTIONS MANUALLY",
+    "CLOSE OPTIONS MANUALLY",
+    "MANUAL OPTIONS EXIT",
+    "POST-LOCK FLATTEN FAILED",
+    "FORCE-FLATTEN UNFILLED",
+    "OPTIONS MARKET CLOSED",
+)
+
+
+def is_manual_action_alarm_reason(reason):
+    """Returns True when an alarm reason requires immediate manual trader
+    action (open options needing manual exit, unfilled flatten shares, or
+    post-lock straggler failures) so the distinct two-step urgent siren plays."""
+    r_up = str(reason or "").upper()
+    return any(k in r_up for k in _MANUAL_ACTION_ALARM_KEYWORDS)
+
+
+def _alarm_volume_gain(vol_pct):
+    """Strictly monotonic perceptual gain curve across `0..100` (`0%` = `0.0`,
+    `1%..100%` = `0.02 + 0.98 * (v/100)^1.5`, zero dead zone)."""
+    v_i = _clamp_alarm_volume_pct(vol_pct)
+    if v_i <= 0:
+        return 0.0
+    lin = v_i / 100.0
+    return 0.02 + 0.98 * (lin ** 1.5)
+
+
+def _synth_note_floats(
+    freq_hz,
+    dur_ms,
+    harmonics,
+    env_mode="siren",
+    decay_rate=4.5,
+    am_hz=0.0,
+    am_depth=0.0,
+):
+    """Synthesizes a single de-clicked harmonic note segment as normalized float
+    samples (`env_mode='siren'` keeps a sharp, sustained flat-top cockpit alarm
+    presence; `env_mode='bell'` uses a smooth musical attack + exponential decay)."""
+    sr = _WAV_SAMPLE_RATE
+    n_samp = max(1, int(round((dur_ms / 1000.0) * sr)))
+    lut = _WAV_SIN_LUT
+    mask = _WAV_LUT_MASK
+    lut_scale = _WAV_LUT_SIZE / float(sr)
+
+    if env_mode == "siren":
+        atk_n = min(max(1, int(round(0.0035 * sr))), max(1, n_samp // 4))
+        rel_n = min(max(1, int(round(0.0050 * sr))), max(1, n_samp // 4))
+    else:
+        atk_n = min(max(1, int(round(0.010 * sr))), max(1, n_samp // 3))
+        rel_n = min(max(1, int(round(0.012 * sr))), max(1, n_samp // 3))
+
+    harm_steps = [(float(mult) * float(freq_hz) * lut_scale, float(w)) for mult, w in harmonics]
+    am_step = float(am_hz) * lut_scale if (am_hz > 0.0 and am_depth > 0.0) else 0.0
+    inv_sr = 1.0 / float(sr)
+    rel_start = n_samp - rel_n
+    out = [0.0] * n_samp
+
+    for i in range(n_samp):
+        val = 0.0
+        for step_f, weight in harm_steps:
+            val += weight * lut[int(i * step_f) & mask]
+        if am_step > 0.0:
+            val *= 1.0 - am_depth * (0.5 + 0.5 * lut[int(i * am_step) & mask])
+        if i < atk_n:
+            env = 0.5 * (1.0 - math.cos((math.pi * i) / atk_n))
+        elif i >= rel_start:
+            env = 0.5 * (1.0 + math.cos((math.pi * (i - rel_start)) / rel_n))
+        else:
+            env = 1.0
+        if env_mode == "bell":
+            env *= math.exp(-decay_rate * (i * inv_sr))
+        out[i] = val * env
+    return out
+
+
+def _finalize_master_pcm(segments, target_peak_ratio=0.95):
+    """Concatenates `(samples_or_None, gap_ms)` items and peak-normalizes into
+    a reference `100%` signed 16-bit PCM `array('h')` with zero clipping."""
+    combined = []
+    sr = _WAV_SAMPLE_RATE
+    for seg_samples, gap_ms in segments:
+        if seg_samples:
+            combined.extend(seg_samples)
+        if gap_ms > 0:
+            combined.extend([0.0] * max(1, int(round((gap_ms / 1000.0) * sr))))
+    peak = max((abs(x) for x in combined), default=0.0)
+    if peak <= 1e-9:
+        return array("h", [0] * max(1, len(combined)))
+    scale = (32767.0 * float(target_peak_ratio)) / peak
+    return array(
+        "h",
+        (max(-32767, min(32767, int(round(x * scale)))) for x in combined),
+    )
+
+
+def _build_master_tone_catalog():
+    siren_harm = ((1.0, 1.0), (2.0, 0.36), (0.5, 0.22))
+    urgent_harm = ((1.0, 1.0), (2.0, 0.42), (3.0, 0.24))
+    bell_harm = ((1.0, 1.0), (2.0, 0.26), (3.0, 0.08))
+
+    # 1. Sharp, high-presence 2.58 kHz sustained cockpit/desk warning siren pulse
+    warn_seg = _synth_note_floats(
+        2580.0, 220.0, siren_harm, env_mode="siren", am_hz=34.0, am_depth=0.16
+    )
+    # 2. Distinct 2-step urgent master-warning siren for manual options / unfilled shares
+    man_hi = _synth_note_floats(2780.0, 112.0, urgent_harm, env_mode="siren")
+    man_lo = _synth_note_floats(1960.0, 118.0, urgent_harm, env_mode="siren")
+    # 3. Post-lock straggler emergency burst (3x alternating high-low urgent klaxon)
+    strag_hi = _synth_note_floats(2520.0, 175.0, urgent_harm, env_mode="siren")
+    strag_lo = _synth_note_floats(1800.0, 175.0, urgent_harm, env_mode="siren")
+    strag_segs = []
+    for idx_s in range(3):
+        strag_segs.append((strag_hi, 12.0))
+        strag_segs.append((strag_lo, 20.0 if idx_s < 2 else 0.0))
+
+    # 4-7. Smooth musical bell envelopes for telemetry & positive discipline cues
+    disc_e5 = _synth_note_floats(659.25, 150.0, bell_harm, env_mode="bell", decay_rate=5.0)
+    disc_a4 = _synth_note_floats(440.00, 220.0, bell_harm, env_mode="bell", decay_rate=4.2)
+
+    up_d5 = _synth_note_floats(587.33, 110.0, bell_harm, env_mode="bell", decay_rate=5.5)
+    up_fs5 = _synth_note_floats(739.99, 110.0, bell_harm, env_mode="bell", decay_rate=5.5)
+    up_a5 = _synth_note_floats(880.00, 110.0, bell_harm, env_mode="bell", decay_rate=5.5)
+    up_d6 = _synth_note_floats(1174.66, 240.0, bell_harm, env_mode="bell", decay_rate=3.6)
+
+    un_c5 = _synth_note_floats(523.25, 180.0, bell_harm, env_mode="bell", decay_rate=4.8)
+    un_e5 = _synth_note_floats(659.25, 180.0, bell_harm, env_mode="bell", decay_rate=4.8)
+    un_g5 = _synth_note_floats(783.99, 320.0, bell_harm, env_mode="bell", decay_rate=3.2)
+
+    grace_e5 = _synth_note_floats(659.25, 145.0, bell_harm, env_mode="bell", decay_rate=5.2)
+
+    return {
+        "warning_pulse": _finalize_master_pcm([(warn_seg, 0.0)], target_peak_ratio=0.95),
+        "manual_action_pulse": _finalize_master_pcm(
+            [(man_hi, 5.0), (man_lo, 0.0)], target_peak_ratio=0.96
+        ),
+        "straggler_burst": _finalize_master_pcm(strag_segs, target_peak_ratio=0.96),
+        "disconnect_2tone": _finalize_master_pcm(
+            [(disc_e5, 40.0), (disc_a4, 0.0)], target_peak_ratio=0.72
+        ),
+        "upside_chime": _finalize_master_pcm(
+            [(up_d5, 28.0), (up_fs5, 28.0), (up_a5, 28.0), (up_d6, 0.0)],
+            target_peak_ratio=0.74,
+        ),
+        "unlock_chime": _finalize_master_pcm(
+            [(un_c5, 55.0), (un_e5, 55.0), (un_g5, 0.0)], target_peak_ratio=0.74
+        ),
+        "startup_grace": _finalize_master_pcm([(grace_e5, 0.0)], target_peak_ratio=0.68),
+    }
+
+
+_MASTER_TONE_PCM = _build_master_tone_catalog()
+
+
+def _encode_scaled_wav_bytes(tone_id, vol_pct):
+    master = _MASTER_TONE_PCM.get(str(tone_id))
+    if master is None:
+        master = _MASTER_TONE_PCM["warning_pulse"]
+    gain = _alarm_volume_gain(vol_pct)
+    if gain <= 0.0:
+        return b""
+    if abs(gain - 1.0) <= 1e-9:
+        pcm = array("h", master)
+    else:
+        pcm = array(
+            "h",
+            (max(-32767, min(32767, int(round(s * gain)))) for s in master),
+        )
+    if sys.byteorder != "little":
+        pcm.byteswap()
+    with io.BytesIO() as bio:
+        with wave.open(bio, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(_WAV_SAMPLE_RATE)
+            wf.writeframes(pcm.tobytes())
+        return bio.getvalue()
+
+
+def prebake_alarm_tones_for_volume(vol_pct, pin=True):
+    """Pre-bakes and caches RIFF/WAV byte buffers for all tones at `vol_pct` so
+    zero waveform math runs on hot poll or siren paths. When `pin=True`, pins
+    the bank for the active configured volume so slider previews never evict it."""
+    global _pinned_wav_vol_pct, _pinned_wav_bank
+    v_i = _clamp_alarm_volume_pct(vol_pct)
+    if v_i <= 0:
+        if pin:
+            with _wav_cache_lock:
+                _pinned_wav_vol_pct = 0
+                _pinned_wav_bank = {}
+        return
+    if pin and v_i == _pinned_wav_vol_pct and len(_pinned_wav_bank) == len(_MASTER_TONE_PCM):
+        return
+
+    built = {}
+    with _wav_cache_lock:
+        if pin and v_i == _pinned_wav_vol_pct and len(_pinned_wav_bank) == len(_MASTER_TONE_PCM):
+            return
+        for t_id in _MASTER_TONE_PCM:
+            existing = (
+                _pinned_wav_bank.get(t_id)
+                if v_i == _pinned_wav_vol_pct
+                else _preview_wav_bank.get((t_id, v_i))
+            )
+            if existing:
+                built[t_id] = existing
+
+    for t_id in _MASTER_TONE_PCM:
+        if t_id not in built:
+            built[t_id] = _encode_scaled_wav_bytes(t_id, v_i)
+
+    with _wav_cache_lock:
+        if pin:
+            _pinned_wav_vol_pct = v_i
+            _pinned_wav_bank = built
+        else:
+            for t_id, wav_b in built.items():
+                key = (t_id, v_i)
+                _preview_wav_bank[key] = wav_b
+                _preview_wav_bank.move_to_end(key)
+            while len(_preview_wav_bank) > _PREVIEW_WAV_BANK_MAX:
+                _preview_wav_bank.popitem(last=False)
+
+
+def get_cached_wav_tone(tone_id, vol_pct):
+    """Returns the cached RIFF/WAV `bytes` for `(tone_id, vol_pct)`, computing
+    and caching on demand only on an unprebaked volume level."""
+    t_key = str(tone_id) if str(tone_id) in _MASTER_TONE_PCM else "warning_pulse"
+    v_i = _clamp_alarm_volume_pct(vol_pct)
+    if v_i <= 0:
+        return b""
+    with _wav_cache_lock:
+        if v_i == _pinned_wav_vol_pct and t_key in _pinned_wav_bank:
+            return _pinned_wav_bank[t_key]
+        hit = _preview_wav_bank.get((t_key, v_i))
+        if hit is not None:
+            _preview_wav_bank.move_to_end((t_key, v_i))
+            return hit
+    wav_b = _encode_scaled_wav_bytes(t_key, v_i)
+    with _wav_cache_lock:
+        _preview_wav_bank[(t_key, v_i)] = wav_b
+        _preview_wav_bank.move_to_end((t_key, v_i))
+        while len(_preview_wav_bank) > _PREVIEW_WAV_BANK_MAX:
+            _preview_wav_bank.popitem(last=False)
+    return wav_b
+
+
+prebake_alarm_tones_for_volume(DEFAULT_ALARM_VOLUME_PCT, pin=True)
+
+
+def _fallback_emergency_beep(tone_id):
+    """Last-resort hardware/console beep fallback ONLY when `winsound.PlaySound`
+    raises on an emergency risk siren so a broken audio endpoint never fails
+    silently on a live breach."""
+    if tone_id not in ("warning_pulse", "manual_action_pulse", "straggler_burst"):
         return
     try:
-        winsound.Beep(660, 150)
-        time.sleep(0.04)
-        winsound.Beep(440, 220)
+        winsound.Beep(2580, 200)
     except Exception:
         pass
 
 
+def play_wav_tone_sync(
+    tone_id,
+    force=False,
+    volume_override=None,
+    cfg_override=None,
+    respect_settings_suppress=False,
+):
+    """Plays a pre-baked in-memory WAV buffer synchronously via
+    `winsound.PlaySound(buf, winsound.SND_MEMORY | winsound.SND_NODEFAULT)` on
+    the current daemon audio thread (NEVER combining `SND_MEMORY | SND_ASYNC`,
+    which raises `RuntimeError` on Windows)."""
+    global _wav_playsound_warned_once
+    eff_c = cfg_override if isinstance(cfg_override, dict) else config
+    if not force and bool(eff_c.get("mute_all_audio", False)):
+        return False
+    if respect_settings_suppress and not force and _settings_suppresses_alarms():
+        return False
+    raw_vol = (
+        volume_override
+        if volume_override is not None
+        else eff_c.get("alarm_volume_pct", DEFAULT_ALARM_VOLUME_PCT)
+    )
+    vol_i = _clamp_alarm_volume_pct(raw_vol)
+    if vol_i <= 0:
+        return False
+    wav_bytes = get_cached_wav_tone(tone_id, vol_i)
+    if not wav_bytes:
+        return False
+    flags = int(getattr(winsound, "SND_MEMORY", 0x0004)) | int(
+        getattr(winsound, "SND_NODEFAULT", 0x0002)
+    )
+    try:
+        winsound.PlaySound(wav_bytes, flags)
+        return True
+    except Exception as exc:
+        if not _wav_playsound_warned_once:
+            _wav_playsound_warned_once = True
+            try:
+                log_event(
+                    "WARN",
+                    f"In-memory WAV PlaySound failed ({exc}); emergency sirens will use fallback beep.",
+                )
+            except Exception:
+                pass
+        _fallback_emergency_beep(tone_id)
+        return False
+
+
+def play_disconnect_tone_once(force=False, volume_override=None):
+    """Plays a calm, non-startling 2-note descending telemetry tone
+    (659 Hz E5 -> 440 Hz A4) so API connection drops never sound like an
+    emergency position/loss siren."""
+    play_wav_tone_sync(
+        "disconnect_2tone", force=force, volume_override=volume_override
+    )
+
+
 def play_startup_grace_chime(force=False, cfg_override=None):
-    """Plays a single calm heads-up tone (660 Hz) asynchronously when startup
+    """Plays a single calm heads-up tone (659 Hz E5) asynchronously when startup
     breach grace engages on a pre-existing open trade (distinct from the
     2-note API disconnect tone and emergency sirens)."""
     eff_c = cfg_override if isinstance(cfg_override, dict) else config
-    if not force and eff_c.get("mute_all_audio", False):
+    if not force and is_audio_effectively_silent(eff_c):
         return
 
     def _grace_worker():
-        try:
-            winsound.Beep(660, 140)
-        except Exception:
-            pass
+        play_wav_tone_sync("startup_grace", force=force, cfg_override=eff_c)
 
     threading.Thread(target=_grace_worker, daemon=True).start()
 
@@ -19312,7 +21437,7 @@ def sound_disconnect_alert_loop(my_gen=None):
         if _settings_suppresses_alarms():
             time.sleep(0.20)
             continue
-        if not config.get("mute_all_audio", False) and not _is_disconnect_audio_suppressed():
+        if not is_audio_effectively_silent(config) and not _is_disconnect_audio_suppressed():
             play_disconnect_tone_once()
         # Wait 4.5s between gentle reminders in 0.15s slices for instant mute/recovery
         for _ in range(30):
@@ -19330,14 +21455,18 @@ def sound_disconnect_alert_loop(my_gen=None):
 def sound_alarm_loop(my_gen=None):
     """Plays the high-priority emergency siren burst repeatedly while an alarm
     is active, pausing cleanly without exiting when Settings temporarily holds
-    foreground focus."""
+    foreground focus, when muted/0% volume, or while a post-lock straggler burst plays."""
     global alarm_active
     while alarm_active and not cooldown_active:
         if my_gen is not None and my_gen != _alarm_loop_gen:
             break
         if is_disconnect_alarm_reason(last_alarm_reason):
             break
-        if _settings_suppresses_alarms() or config.get("mute_all_audio", False):
+        if (
+            _settings_suppresses_alarms()
+            or is_audio_effectively_silent(config)
+            or _straggler_burst_playing
+        ):
             time.sleep(0.20)
             continue
         for _ in range(10):
@@ -19345,12 +21474,18 @@ def sound_alarm_loop(my_gen=None):
                 not alarm_active
                 or cooldown_active
                 or _settings_suppresses_alarms()
-                or config.get("mute_all_audio", False)
+                or is_audio_effectively_silent(config)
+                or _straggler_burst_playing
                 or is_disconnect_alarm_reason(last_alarm_reason)
                 or (my_gen is not None and my_gen != _alarm_loop_gen)
             ):
                 break
-            winsound.Beep(2600, 220)
+            pulse_id = (
+                "manual_action_pulse"
+                if is_manual_action_alarm_reason(last_alarm_reason)
+                else "warning_pulse"
+            )
+            play_wav_tone_sync(pulse_id)
             time.sleep(0.04)
         time.sleep(0.25)
 
@@ -19409,16 +21544,22 @@ def trigger_alarm(reason, ui_button, context_str="", force_repeat=False):
                 "ALARM",
                 f"Suppressed background siren loop while Settings modal is open (bounded one-shot + deferred HUD queue): {reason}{extra}",
             )
-            if "INTERNAL POLL ERROR" not in r_up and not config.get("mute_all_audio", False):
+            if "INTERNAL POLL ERROR" not in r_up and not is_audio_effectively_silent(config):
                 if not (is_disc and _is_disconnect_audio_suppressed()):
+                    one_shot_tone = (
+                        "manual_action_pulse"
+                        if is_manual_action_alarm_reason(reason)
+                        else "warning_pulse"
+                    )
+
                     def _one_shot_modal_alert():
                         try:
                             if is_disc:
                                 play_disconnect_tone_once()
                             else:
-                                winsound.Beep(2600, 180)
+                                play_wav_tone_sync(one_shot_tone)
                                 time.sleep(0.05)
-                                winsound.Beep(2600, 180)
+                                play_wav_tone_sync(one_shot_tone)
                         except Exception:
                             pass
                     threading.Thread(target=_one_shot_modal_alert, daemon=True).start()
@@ -19451,19 +21592,7 @@ def trigger_alarm(reason, ui_button, context_str="", force_repeat=False):
     if (
         not is_disc
         and "INTERNAL POLL ERROR" not in r_up
-        and not any(
-            k in r_up
-            for k in (
-                "UNFILLED:",
-                "HALT/UNFILLED:",
-                "CHECK OPTIONS MANUALLY",
-                "CLOSE OPTIONS MANUALLY",
-                "MANUAL OPTIONS EXIT",
-                "POST-LOCK FLATTEN FAILED",
-                "FORCE-FLATTEN UNFILLED",
-                "OPTIONS MARKET CLOSED",
-            )
-        )
+        and not is_manual_action_alarm_reason(reason)
     ):
         enqueue_mobile_push(
             "mobile_push_warnings",
@@ -19613,17 +21742,12 @@ def mute_alarm(ui_button):
                 )
 
 
-def play_unlock_chimes(force=False):
+def play_unlock_chimes(force=False, volume_override=None):
     """Plays 3 pleasant ascending musical chimes (C5 -> E5 -> G5)
     when the OS Cool-Down Lock timer expires."""
-    if not force and config.get("mute_all_audio", False):
-        return
-    try:
-        for freq, dur in ((523, 180), (659, 180), (784, 320)):
-            winsound.Beep(freq, dur)
-            time.sleep(0.06)
-    except Exception:
-        pass
+    play_wav_tone_sync(
+        "unlock_chime", force=force, volume_override=volume_override
+    )
 
 
 _tts_state_lock = threading.Lock()
@@ -19632,24 +21756,43 @@ _tts_active_proc = None
 _tts_worker_running = False
 
 
-def _build_tts_ps_cmd(safe_text, safe_voice):
+def _tts_effective_sapi_volume(vol_pct):
+    """Maps slider `vol_pct` (`0..100`) onto `_alarm_volume_gain()` so Windows
+    SAPI / System.Speech voice loudness scales along the exact same perceptual
+    curve as synthesized WAV sirens and chimes."""
+    v_i = _clamp_alarm_volume_pct(vol_pct)
+    if v_i <= 0:
+        return 0
+    return max(1, min(100, int(round(100.0 * _alarm_volume_gain(v_i)))))
+
+
+def _build_tts_ps_cmd(safe_text, safe_voice, vol_pct=DEFAULT_ALARM_VOLUME_PCT):
+    vol_i = int(_tts_effective_sapi_volume(vol_pct))
     return (
         "$sp = $null; "
         "try { "
         "$sp = New-Object -ComObject SAPI.SpVoice; "
+        f"$vEsc = [regex]::Escape('{safe_voice}'); "
+        "$matched = $false; "
+        "foreach ($catPath in @('HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech_OneCore\\Voices', 'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices')) { "
+        "if ($matched) { break }; "
+        "try { "
         "$cat = New-Object -ComObject SAPI.SpObjectTokenCategory; "
-        "$cat.SetId('HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech_OneCore\\Voices', $false); "
-        f"foreach ($t in $cat.EnumerateTokens()) {{ if ($t.GetDescription() -match '{safe_voice}') {{ $sp.Voice = $t; break }} }}; "
-        "$sp.Rate = 1 "
+        "$cat.SetId($catPath, $false); "
+        "foreach ($t in $cat.EnumerateTokens()) { if ($t.GetDescription() -match $vEsc) { $sp.Voice = $t; $matched = $true; break } } "
+        "} catch {} "
+        "}; "
+        f"$sp.Rate = 1; $sp.Volume = {vol_i} "
         "} catch { $sp = $null }; "
         "if ($sp -ne $null) { "
         f"try {{ [void]$sp.Speak('{safe_text}') }} catch {{}} "
         "} else { "
         "try { "
         "Add-Type -AssemblyName System.Speech; "
-        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-        f"try {{ $s.SelectVoice('Microsoft {safe_voice} Desktop') }} catch {{}}; "
-        f"$s.Speak('{safe_text}') "
+        "$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+        f"$synth.Volume = {vol_i}; "
+        f"try {{ $vMatch = $synth.GetInstalledVoices() | Where-Object {{ $_.VoiceInfo.Name -like '*{safe_voice}*' }} | Select-Object -First 1; if ($vMatch) {{ $synth.SelectVoice($vMatch.VoiceInfo.Name) }} else {{ $synth.SelectVoice('Microsoft {safe_voice} Desktop') }} }} catch {{}}; "
+        f"$synth.Speak('{safe_text}') "
         "} catch {} "
         "}"
     )
@@ -19657,45 +21800,62 @@ def _build_tts_ps_cmd(safe_text, safe_voice):
 
 def _tts_worker_loop():
     global _tts_active_proc, _tts_worker_running
-    while True:
-        with _tts_state_lock:
-            if not _tts_queue:
-                _tts_active_proc = None
-                _tts_worker_running = False
-                return
-            safe_text, safe_voice = _tts_queue.pop(0)
-            ps_cmd = _build_tts_ps_cmd(safe_text, safe_voice)
-            try:
-                proc = subprocess.Popen(
-                    [
-                        "powershell",
-                        "-NoProfile",
-                        "-WindowStyle",
-                        "Hidden",
-                        "-Command",
-                        ps_cmd,
-                    ],
-                    creationflags=getattr(
-                        subprocess, "CREATE_NO_WINDOW", 0x08000000
-                    ),
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                _tts_active_proc = proc
-            except Exception:
-                proc = None
-                _tts_active_proc = None
-        if proc is not None:
-            try:
-                proc.wait(timeout=45)
-            except Exception:
+    try:
+        while True:
+            with _tts_state_lock:
+                if not _tts_queue:
+                    _tts_active_proc = None
+                    _tts_worker_running = False
+                    return
+                item = _tts_queue.pop(0)
+                if isinstance(item, tuple) and len(item) >= 3:
+                    safe_text, safe_voice, vol_pct = item[0], item[1], item[2]
+                else:
+                    safe_text, safe_voice = item[0], item[1]
+                    vol_pct = config.get(
+                        "alarm_volume_pct", DEFAULT_ALARM_VOLUME_PCT
+                    )
+                vol_i = _clamp_alarm_volume_pct(vol_pct)
+                if vol_i <= 0:
+                    continue
+                ps_cmd = _build_tts_ps_cmd(safe_text, safe_voice, vol_i)
                 try:
-                    proc.kill()
+                    proc = subprocess.Popen(
+                        [
+                            "powershell",
+                            "-NoProfile",
+                            "-WindowStyle",
+                            "Hidden",
+                            "-Command",
+                            ps_cmd,
+                        ],
+                        creationflags=getattr(
+                            subprocess, "CREATE_NO_WINDOW", 0x08000000
+                        ),
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    _tts_active_proc = proc
                 except Exception:
-                    pass
+                    proc = None
+                    _tts_active_proc = None
+            if proc is not None:
+                try:
+                    proc.wait(timeout=45)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+    finally:
+        with _tts_state_lock:
+            _tts_active_proc = None
+            _tts_worker_running = False
 
 
-def speak_async(text, force=False, voice_override=None, interrupt=False):
+def speak_async(
+    text, force=False, voice_override=None, interrupt=False, volume_override=None
+):
     """Speaks text asynchronously using Windows OneCore / SAPI speech synthesis
     (supports Zira, Mark, and David voices). Serializes queued phrases so two
     voice cues never talk over each other, or preempts active speech immediately
@@ -19705,6 +21865,16 @@ def speak_async(text, force=False, voice_override=None, interrupt=False):
         config.get("mute_all_audio", False)
         or not config.get("enable_voice_cues", True)
     ):
+        return
+    raw_vol = (
+        volume_override
+        if volume_override is not None
+        else config.get("alarm_volume_pct", DEFAULT_ALARM_VOLUME_PCT)
+    )
+    vol_i = _clamp_alarm_volume_pct(raw_vol)
+    if vol_i <= 0:
+        if interrupt:
+            stop_active_tts()
         return
     try:
         safe_text = str(text).replace("'", "")
@@ -19723,7 +21893,7 @@ def speak_async(text, force=False, voice_override=None, interrupt=False):
                     except Exception:
                         pass
                     _tts_active_proc = None
-            _tts_queue.append((safe_text, safe_voice))
+            _tts_queue.append((safe_text, safe_voice, vol_i))
             if not _tts_worker_running:
                 _tts_worker_running = True
                 threading.Thread(target=_tts_worker_loop, daemon=True).start()
@@ -19745,19 +21915,25 @@ def stop_active_tts():
             _tts_active_proc = None
 
 
-def play_upside_tier_chime(force=False):
+def play_upside_tier_chime(force=False, volume_override=None):
     """Plays a crisp 4-note ascending D-major arpeggio (D5 -> F#5 -> A5 -> D6)
     when a higher profit tier is unlocked while 100% flat."""
-    if not force and config.get("mute_all_audio", False):
+    if not force and (
+        is_audio_effectively_silent(config) or _settings_suppresses_alarms()
+    ):
+        return
+    eff_vol = _clamp_alarm_volume_pct(
+        volume_override
+        if volume_override is not None
+        else config.get("alarm_volume_pct", DEFAULT_ALARM_VOLUME_PCT)
+    )
+    if eff_vol <= 0:
         return
 
     def _chime_worker():
-        try:
-            for freq, dur in ((587, 110), (740, 110), (880, 110), (1175, 240)):
-                winsound.Beep(freq, dur)
-                time.sleep(0.03)
-        except Exception:
-            pass
+        play_wav_tone_sync(
+            "upside_chime", force=force, volume_override=eff_vol
+        )
 
     threading.Thread(target=_chime_worker, daemon=True).start()
 
@@ -19912,21 +22088,32 @@ def _format_lock_voice_msg(
 
 
 def _sound_lock_straggler_alert_burst():
-    """Plays an urgent 5-beep emergency burst and TTS callout even while
-    cooldown_active is True, so a trader whose phone-opened trade failed to
-    flatten during an active OS lock is alerted immediately."""
-    if config.get("mute_all_audio", False):
+    """Plays an urgent 3-pair emergency siren burst on a daemon thread and TTS
+    callout even while cooldown_active is True, so a trader whose phone-opened
+    trade failed to flatten during an active OS lock is alerted immediately
+    without blocking `data_loop`."""
+    global _straggler_burst_playing
+    if is_audio_effectively_silent(config):
         return
     try:
         speak_async(
             "Emergency alert. Unflattened position detected during lockout. Check broker immediately.",
             interrupt=True,
         )
-        for _ in range(3):
-            winsound.Beep(2500, 180)
-            winsound.Beep(1800, 180)
+        if _straggler_burst_playing:
+            return
+        _straggler_burst_playing = True
+
+        def _straggler_worker():
+            global _straggler_burst_playing
+            try:
+                play_wav_tone_sync("straggler_burst")
+            finally:
+                _straggler_burst_playing = False
+
+        threading.Thread(target=_straggler_worker, daemon=True).start()
     except Exception:
-        pass
+        _straggler_burst_playing = False
 
 
 _active_penalty_box_overlay = None
@@ -23181,6 +25368,69 @@ def _verify_post_flatten_unarmed_options(adapter):
     return "FLAT", []
 
 
+def _acquire_manual_flatten_slot(target_adapter):
+    """Acquires the shared manual-flatten coordination slot for `target_adapter`.
+    Returns `(token, status, prev_broker_name)` where `status` is `'acquired'`,
+    `'dup_same'` (same-account sweep already running), or `'took_over'` (superseded
+    a stale sweep from a prior broker/account after an adapter switch)."""
+    global _manual_flatten_in_flight, _manual_flatten_started_mono
+    global _manual_flatten_target_adapter, _manual_flatten_pause_warned
+    global _manual_flatten_owner_tok
+    with _manual_flatten_state_lock:
+        if _manual_flatten_in_flight:
+            if (
+                _manual_flatten_target_adapter is target_adapter
+                or _manual_flatten_target_adapter is None
+            ):
+                return None, "dup_same", None
+            prev_b = str(
+                getattr(_manual_flatten_target_adapter, "name", "")
+                or "previous broker"
+            )
+            tok = object()
+            _manual_flatten_in_flight = True
+            _manual_flatten_started_mono = time.monotonic()
+            _manual_flatten_target_adapter = target_adapter
+            _manual_flatten_pause_warned = False
+            _manual_flatten_owner_tok = tok
+            _clear_launch_grace_state()
+            return tok, "took_over", prev_b
+        tok = object()
+        _manual_flatten_in_flight = True
+        _manual_flatten_started_mono = time.monotonic()
+        _manual_flatten_target_adapter = target_adapter
+        _manual_flatten_pause_warned = False
+        _manual_flatten_owner_tok = tok
+        _clear_launch_grace_state()
+        return tok, "acquired", None
+
+
+def _release_manual_flatten_slot(token):
+    """Releases the shared manual-flatten coordination slot if `token` still owns
+    it, then wakes `data_loop()` outside `_manual_flatten_state_lock`."""
+    global _manual_flatten_in_flight, _manual_flatten_started_mono
+    global _manual_flatten_target_adapter, _manual_flatten_pause_warned
+    global _manual_flatten_owner_tok
+    did_release = False
+    with _manual_flatten_state_lock:
+        if token is not None and (
+            _manual_flatten_owner_tok is token
+            or _manual_flatten_owner_tok is None
+        ):
+            _manual_flatten_in_flight = False
+            _manual_flatten_started_mono = 0.0
+            _manual_flatten_target_adapter = None
+            _manual_flatten_pause_warned = False
+            _manual_flatten_owner_tok = None
+            did_release = True
+    if did_release:
+        try:
+            _wake_data_loop()
+        except Exception:
+            pass
+    return did_release
+
+
 def trigger_manual_panic_flatten(
     adapter=None, ui_button=None, run_async=True, on_done_cb=None
 ):
@@ -23189,35 +25439,31 @@ def trigger_manual_panic_flatten(
     (and options if Options Auto-Flatten + Waiver are armed during RTH).
     Runs on a background daemon thread when run_async=True so the Tkinter UI
     never freezes."""
-    global _manual_flatten_in_flight, _manual_flatten_started_mono
-    global _manual_flatten_target_adapter, _manual_flatten_pause_warned
     target_adapter = adapter if adapter is not None else active_adapter
     if target_adapter is None:
         if callable(on_done_cb):
             on_done_cb(False)
         return False
     _close_active_settings_window_on_breach(ui_button)
-    with _manual_flatten_state_lock:
-        if _manual_flatten_in_flight:
-            log_event(
-                "FLATTEN",
-                "Manual Emergency Flatten already in flight — ignoring duplicate trigger.",
-            )
-            if callable(on_done_cb):
-                try:
-                    on_done_cb(False)
-                except Exception:
-                    pass
-            return False
-        _manual_flatten_in_flight = True
-        _manual_flatten_started_mono = time.monotonic()
-        _manual_flatten_target_adapter = target_adapter
-        _manual_flatten_pause_warned = False
-        _clear_launch_grace_state()
+    flt_tok, slot_st, prev_b_name = _acquire_manual_flatten_slot(target_adapter)
+    if slot_st == "dup_same":
+        log_event(
+            "FLATTEN",
+            "Manual Emergency Flatten already in flight — ignoring duplicate trigger.",
+        )
+        if callable(on_done_cb):
+            try:
+                on_done_cb(False)
+            except Exception:
+                pass
+        return False
+    if slot_st == "took_over":
+        log_event(
+            "FLATTEN",
+            f"Manual Emergency Flatten superseding prior in-flight sweep from {prev_b_name}.",
+        )
 
     def _worker():
-        global _manual_flatten_in_flight, _manual_flatten_started_mono
-        global _manual_flatten_target_adapter, _manual_flatten_pause_warned
         ok = False
         panic_status = "INCOMPLETE"
         try:
@@ -23339,15 +25585,7 @@ def trigger_manual_panic_flatten(
                 setattr(target_adapter, "_last_manual_panic_status", panic_status)
             except Exception:
                 pass
-            with _manual_flatten_state_lock:
-                _manual_flatten_in_flight = False
-                _manual_flatten_started_mono = 0.0
-                _manual_flatten_target_adapter = None
-                _manual_flatten_pause_warned = False
-            try:
-                _wake_data_loop()
-            except Exception:
-                pass
+            _release_manual_flatten_slot(flt_tok)
             if callable(on_done_cb):
                 try:
                     on_done_cb(ok)
@@ -23358,11 +25596,7 @@ def trigger_manual_panic_flatten(
         try:
             threading.Thread(target=_worker, daemon=True).start()
         except Exception as th_exc:
-            with _manual_flatten_state_lock:
-                _manual_flatten_in_flight = False
-                _manual_flatten_started_mono = 0.0
-                _manual_flatten_target_adapter = None
-                _manual_flatten_pause_warned = False
+            _release_manual_flatten_slot(flt_tok)
             log_event(
                 "ERROR",
                 f"Failed to start Manual Emergency Flatten thread: {th_exc}",
@@ -23736,15 +25970,38 @@ def activate_done_for_today(
             apply_idle_button_config(ui_button)
         except Exception:
             pass
-    if not trigger_flatten:
+    if not trigger_flatten or target_adapter is None:
         if callable(on_done_cb):
-            on_done_cb(True)
+            try:
+                on_done_cb(True)
+            except Exception:
+                pass
         return True
+
+    done_flt_tok, done_slot_st, done_prev_b = _acquire_manual_flatten_slot(
+        target_adapter
+    )
+    if done_slot_st == "dup_same":
+        log_event(
+            "FLATTEN",
+            "Manual flatten sweep already in flight on active account — 'Done for Today' lockout armed without duplicate sweep.",
+        )
+        if callable(on_done_cb):
+            try:
+                on_done_cb(True)
+            except Exception:
+                pass
+        return True
+    if done_slot_st == "took_over":
+        log_event(
+            "FLATTEN",
+            f"'Done for Today' flatten sweep superseding prior in-flight sweep from {done_prev_b}.",
+        )
 
     def _worker():
         ok = True
         done_status = "FLAT"
-        if target_adapter is not None:
+        try:
             opt_armed = is_options_flatten_armed(config) and is_market_hours()
             ok = bool(
                 flatten_equities(
@@ -23824,6 +26081,16 @@ def activate_done_for_today(
                 setattr(target_adapter, "_last_done_today_status", done_status)
             except Exception:
                 pass
+        except Exception as done_err:
+            log_event("ERROR", f"'Done for Today' flatten worker exception: {done_err}")
+            ok = False
+            done_status = "INCOMPLETE"
+            try:
+                setattr(target_adapter, "_last_done_today_status", done_status)
+            except Exception:
+                pass
+        finally:
+            _release_manual_flatten_slot(done_flt_tok)
         if callable(on_done_cb):
             try:
                 on_done_cb(ok)
@@ -23831,7 +26098,19 @@ def activate_done_for_today(
                 pass
 
     if run_async:
-        threading.Thread(target=_worker, daemon=True).start()
+        try:
+            threading.Thread(target=_worker, daemon=True).start()
+        except Exception as th_done_exc:
+            _release_manual_flatten_slot(done_flt_tok)
+            log_event(
+                "ERROR",
+                f"Failed to start 'Done for Today' flatten thread: {th_done_exc}",
+            )
+            if callable(on_done_cb):
+                try:
+                    on_done_cb(False)
+                except Exception:
+                    pass
         return True
     _worker()
     return True
@@ -24276,7 +26555,14 @@ def _handle_pending_halt_breach(
 
     if is_flat:
         if (
-            hb_type in ("OPEN_PNL", "CONSEC_LOSS", "COOLDOWN_STRAGGLER", "DONE_TODAY")
+            hb_type
+            in (
+                "OPEN_PNL",
+                "CONSEC_LOSS",
+                "COOLDOWN_STRAGGLER",
+                "DONE_TODAY",
+                "SESSION_PACING",
+            )
             and eff_adapter is not None
         ):
             chk_eq_hb, chk_opt_hb = _query_uncached_positions_with_retry(
@@ -24302,13 +26588,19 @@ def _handle_pending_halt_breach(
             f"100% FLAT ({list(watched.keys())}). Completing deferred "
             f"{hb_type} enforcement ({hb_reason})...",
         )
-        if hb_type in ("DONE_TODAY", "COOLDOWN_STRAGGLER"):
+        if hb_type in ("DONE_TODAY", "COOLDOWN_STRAGGLER", "SESSION_PACING"):
             alarm_active = False
             log_event(
                 "SESSION",
-                "Voluntary 'Done for Today' position watch resolved flat — session remains locked in."
-                if hb_type == "DONE_TODAY"
-                else "Post-cooldown straggler position watch resolved 100% flat.",
+                (
+                    "Voluntary 'Done for Today' position watch resolved flat — session remains locked in."
+                    if hb_type == "DONE_TODAY"
+                    else (
+                        "Session Pacing position watch resolved 100% flat."
+                        if hb_type == "SESSION_PACING"
+                        else "Post-cooldown straggler position watch resolved 100% flat."
+                    )
+                ),
             )
             if not cooldown_active and mute_btn is not None:
                 try:
@@ -25792,7 +28084,9 @@ def _call_fetch_filled_orders_since(ad_obj, since_ep, fast_recent_only=False):
         return ad_obj.fetch_filled_orders_since(since_ep)
 
 
-def _maybe_absorb_untouched_flat_fee_drift(eq_now, is_fl_now):
+def _maybe_absorb_untouched_flat_fee_drift(
+    eq_now, is_fl_now, prefetched_has_fills=None, allow_network=True
+):
     """If an account anchored its baseline earlier today (e.g. overnight before
     the broker's 4:00-5:00 AM ET clearing/fee batch) and current flat equity
     differs from start_equity while 0 trades have been filled today on the
@@ -25804,7 +28098,12 @@ def _maybe_absorb_untouched_flat_fee_drift(eq_now, is_fl_now):
     if not _is_untouched_fee_drift_candidate(eq_now, is_fl_now):
         return False
     drift = round(float(eq_now) - float(start_equity), 2)
-    if active_adapter.has_any_filled_orders_today():
+    if prefetched_has_fills is not None:
+        if bool(prefetched_has_fills):
+            return False
+    elif not allow_network:
+        return False
+    elif active_adapter.has_any_filled_orders_today():
         return False
     old_start = round(float(start_equity), 2)
     new_start = round(float(eq_now), 2)
@@ -26371,23 +28670,48 @@ def _reconcile_off_session_activity(
                                 completed_rts = rts_36
                                 ledger = led_36
                             else:
-                                raw_fills = _call_fetch_filled_orders_since(
-                                    active_adapter,
-                                    eff_since,
-                                    fast_recent_only=False,
-                                )
-                                (
-                                    inc_fills,
-                                    new_roq_updates,
-                                    max_fill_ep,
-                                ) = _filter_inc_fills(raw_fills)
-                                (
-                                    full_reconstruct_ok,
-                                    completed_rts,
-                                    ledger,
-                                ) = _attempt_reconstruct_with_trim(
-                                    inc_fills, raw_fills, strict_36h_fees=False
-                                )
+                                _skip_58d_futile = False
+                                if (not restored_has_pos_seed) and is_fl_now and inc_36:
+                                    for _f36 in inc_36:
+                                        _i36 = str(_f36.get("instruction") or "").upper()
+                                        _s36 = str(_f36.get("side") or "").upper()
+                                        _is_cl36 = (
+                                            _s36 == "SELL"
+                                            or "CLOSE" in _i36
+                                            or "COVER" in _i36
+                                        )
+                                        if (
+                                            (not was_flat_before_reconcile)
+                                            or _is_cl36
+                                            or _f36.get("multi_leg_unknown")
+                                        ):
+                                            _skip_58d_futile = True
+                                            break
+                                if _skip_58d_futile:
+                                    raw_fills = cand_36h
+                                    inc_fills, new_roq_updates, max_fill_ep = (
+                                        inc_36,
+                                        roq_36,
+                                        max_ep_36,
+                                    )
+                                else:
+                                    raw_fills = _call_fetch_filled_orders_since(
+                                        active_adapter,
+                                        eff_since,
+                                        fast_recent_only=False,
+                                    )
+                                    (
+                                        inc_fills,
+                                        new_roq_updates,
+                                        max_fill_ep,
+                                    ) = _filter_inc_fills(raw_fills)
+                                    (
+                                        full_reconstruct_ok,
+                                        completed_rts,
+                                        ledger,
+                                    ) = _attempt_reconstruct_with_trim(
+                                        inc_fills, raw_fills, strict_36h_fees=False
+                                    )
                     else:
                         raw_fills = None
                 else:
@@ -27387,6 +29711,8 @@ def evaluate_stop_decisions(
     global last_rth_mode, current_upside_tier
     global win_trades, loss_trades, recent_loss_timestamps, triggered_alarms
     global _last_round_trip_close_ts, _pending_subpoll_consec_reason
+    global _pacing_launch_seed_pending, _pacing_exempt_qty, _pacing_tainted_syms
+    global _pacing_prev_gates_clear, _pacing_window_end_swept_key, _pacing_alarm_dedup
 
     if cfg is None:
         cfg = config
@@ -27466,6 +29792,21 @@ def evaluate_stop_decisions(
         if "triggered_alarms" in state:
             triggered_alarms.clear()
             triggered_alarms.update(state["triggered_alarms"])
+        if "_pacing_launch_seed_pending" in state:
+            _pacing_launch_seed_pending = bool(state["_pacing_launch_seed_pending"])
+        if "_pacing_exempt_qty" in state and isinstance(state["_pacing_exempt_qty"], dict):
+            _pacing_exempt_qty.clear()
+            _pacing_exempt_qty.update(dict(state["_pacing_exempt_qty"]))
+        if "_pacing_tainted_syms" in state:
+            _pacing_tainted_syms.clear()
+            _pacing_tainted_syms.update(set(state["_pacing_tainted_syms"]))
+        if "_pacing_prev_gates_clear" in state:
+            _pacing_prev_gates_clear = state["_pacing_prev_gates_clear"]
+        if "_pacing_window_end_swept_key" in state:
+            _pacing_window_end_swept_key = str(state["_pacing_window_end_swept_key"] or "")
+        if "_pacing_alarm_dedup" in state:
+            _pacing_alarm_dedup.clear()
+            _pacing_alarm_dedup.update(set(state["_pacing_alarm_dedup"]))
 
     if pos_details is None:
         pos_details = {}
@@ -28190,6 +30531,215 @@ def evaluate_stop_decisions(
             }
         )
 
+    # --- SESSION PACING: ALLOWED TRADING WINDOW & MAX TRADES PER DAY ---
+    tw_on_ev = bool(cfg.get("enable_trading_window", False))
+    mt_on_ev = bool(cfg.get("enable_max_trades_per_day", False))
+    now_et_ev = get_eastern_now()
+    et_mins_ev = (
+        int(state["et_mins"])
+        if (isinstance(state, dict) and "et_mins" in state and state["et_mins"] is not None)
+        else ((now_et_ev.hour * 60) + now_et_ev.minute)
+    )
+    early_close_ev = (
+        bool(state["early_close_day"])
+        if (isinstance(state, dict) and "early_close_day" in state)
+        else is_nyse_early_close_day(now_et_ev)
+    )
+    rth_close_m_ev = 780 if early_close_ev else 960
+    tw_s_m, tw_e_m, tw_s_hh, tw_e_hh = normalize_trading_window_pair(
+        cfg.get("trading_window_start", "09:30"),
+        cfg.get("trading_window_end", "11:30"),
+    )
+    tw_flat_end_ev = bool(cfg.get("trading_window_flatten_at_end", False))
+    eff_tw_e_m = (
+        (rth_close_m_ev - 1)
+        if (tw_flat_end_ev and tw_e_m == rth_close_m_ev and tw_s_m < (rth_close_m_ev - 1))
+        else tw_e_m
+    )
+    win_blocked_ev = bool(tw_on_ev and not (tw_s_m <= et_mins_ev < eff_tw_e_m))
+    mt_cap_ev = _clamp_max_trades_per_day(cfg.get("max_trades_per_day", 5))
+    trades_done_ev = int(win_trades) + int(loss_trades)
+    mt_blocked_ev = bool(mt_on_ev and trades_done_ev >= mt_cap_ev)
+    pacing_gates_clear = not (win_blocked_ev or mt_blocked_ev)
+
+    acct_id_ev = (
+        str(getattr(active_adapter, "account_id", "") or "")
+        if active_adapter is not None
+        else ""
+    )
+    closeable_ng_pos = {}
+    for k_ng, d_ng in non_grace_pos.items():
+        if not isinstance(d_ng, dict):
+            continue
+        q_ng = float(d_ng.get("qty", 0.0) or 0.0)
+        if abs(q_ng) <= 1e-6:
+            continue
+        sym_ng = str(d_ng.get("symbol") or k_ng).strip()
+        if (
+            d_ng.get("asset_type") != "OPTION"
+            and is_uncloseable_fractional_qty(acct_id_ev, sym_ng, q_ng)
+        ):
+            continue
+        closeable_ng_pos[k_ng] = d_ng
+
+    today_ev_s = now_et_ev.strftime("%Y-%m-%d")
+    end_sweep_key_now = f"{today_ev_s}_{tw_e_hh}"
+    hard_end_due = bool(
+        tw_on_ev
+        and tw_flat_end_ev
+        and et_mins_ev >= eff_tw_e_m
+        and _pacing_window_end_swept_key != end_sweep_key_now
+    )
+
+    if not suppress_mutations:
+        for stale_k in list(_pacing_tainted_syms):
+            if stale_k not in closeable_ng_pos:
+                _pacing_tainted_syms.discard(stale_k)
+        for stale_k in list(_pacing_exempt_qty.keys()):
+            if stale_k not in closeable_ng_pos:
+                _pacing_exempt_qty.pop(stale_k, None)
+
+        was_p_seed = bool(_pacing_launch_seed_pending)
+        _pacing_launch_seed_pending = False
+        if (
+            was_p_seed
+            and not done_for_today
+            and closeable_ng_pos
+            and not (tw_on_ev and tw_flat_end_ev and et_mins_ev >= eff_tw_e_m)
+        ):
+            for k_sd, d_sd in closeable_ng_pos.items():
+                if k_sd not in _pacing_tainted_syms:
+                    _pacing_exempt_qty[k_sd] = float(d_sd.get("qty", 0.0))
+
+        if hard_end_due:
+            _pacing_window_end_swept_key = end_sweep_key_now
+            _pacing_exempt_qty.clear()
+
+        for k_ex in list(_pacing_exempt_qty.keys()):
+            cur_q_ex = float(closeable_ng_pos[k_ex].get("qty", 0.0))
+            prev_q_ex = float(_pacing_exempt_qty[k_ex])
+            if (cur_q_ex * prev_q_ex) < 0 or abs(cur_q_ex) > (abs(prev_q_ex) + 1e-6):
+                if pacing_gates_clear and pending_halt_breach is None:
+                    _pacing_exempt_qty[k_ex] = cur_q_ex
+                else:
+                    _pacing_exempt_qty.pop(k_ex, None)
+                    _pacing_tainted_syms.add(k_ex)
+            else:
+                _pacing_exempt_qty[k_ex] = cur_q_ex
+
+        if pending_halt_breach is not None:
+            if not pacing_gates_clear:
+                for k_c in closeable_ng_pos:
+                    if k_c not in _pacing_exempt_qty:
+                        _pacing_tainted_syms.add(k_c)
+        elif pacing_gates_clear:
+            for k_c, d_c in closeable_ng_pos.items():
+                if k_c not in _pacing_tainted_syms:
+                    _pacing_exempt_qty[k_c] = float(d_c.get("qty", 0.0))
+        else:
+            for k_c in closeable_ng_pos:
+                if k_c not in _pacing_exempt_qty:
+                    _pacing_tainted_syms.add(k_c)
+
+        _pacing_prev_gates_clear = pacing_gates_clear
+        if not closeable_ng_pos:
+            _pacing_alarm_dedup.clear()
+
+    has_tainted_open = any(
+        k_t in _pacing_tainted_syms for k_t in closeable_ng_pos
+    )
+    if (
+        (not pacing_gates_clear or has_tainted_open)
+        and closeable_ng_pos
+        and pending_halt_breach is None
+    ):
+        eff_exempt_keys = (
+            set()
+            if (tw_on_ev and tw_flat_end_ev and et_mins_ev >= eff_tw_e_m)
+            else set(_pacing_exempt_qty.keys())
+        )
+        pacing_viol_pos = {
+            k_v: d_v
+            for k_v, d_v in closeable_ng_pos.items()
+            if k_v not in eff_exempt_keys
+        }
+        has_higher_breach = any(
+            a["action"]
+            in (
+                "LOCKDOWN",
+                "OPEN_PNL_FLATTEN",
+                "CONSEC_LOSS_COOLDOWN",
+                "COOLDOWN_FLATTEN",
+                "POST_BREACH_FLATTEN",
+            )
+            for a in actions
+        )
+        if pacing_viol_pos and not has_higher_breach:
+            win_lbl_ev = format_trading_window_compact(tw_s_m, tw_e_m)
+            if win_blocked_ev and mt_blocked_ev:
+                p_reason = (
+                    f"Outside Trading Window ({win_lbl_ev} ET) & "
+                    f"Max Trades ({trades_done_ev}/{mt_cap_ev})"
+                )
+            elif win_blocked_ev:
+                p_reason = (
+                    f"Trading Window Ended ({format_minutes_as_short_et(tw_e_m)} ET)"
+                    if (tw_flat_end_ev and et_mins_ev >= eff_tw_e_m)
+                    else f"Outside Trading Window ({win_lbl_ev} ET)"
+                )
+            elif mt_blocked_ev:
+                p_reason = f"Max Daily Trades Reached ({trades_done_ev}/{mt_cap_ev})"
+            else:
+                p_reason = f"Outside Trading Window ({win_lbl_ev} ET)"
+
+            if alarms_only:
+                p_dedup_k = (
+                    ("WIN" if win_blocked_ev else "")
+                    + ("_CAP" if mt_blocked_ev else "")
+                ) or "TAINT"
+                if p_dedup_k not in _pacing_alarm_dedup:
+                    if not suppress_mutations:
+                        _pacing_alarm_dedup.add(p_dedup_k)
+                    actions.append(
+                        {
+                            "action": "ALARM",
+                            "reason": p_reason,
+                            "ctx": ctx,
+                            "seed_alarms": [],
+                        }
+                    )
+            else:
+                p_has_eq = any(
+                    d_p.get("asset_type") != "OPTION"
+                    for d_p in closeable_ng_pos.values()
+                )
+                p_has_opt = any(
+                    d_p.get("asset_type") == "OPTION"
+                    for d_p in closeable_ng_pos.values()
+                )
+                p_opt_can_flat = bool(
+                    p_has_opt and is_options_flatten_armed(cfg) and bool(rth_now)
+                )
+                if p_has_eq or p_opt_can_flat:
+                    actions.append(
+                        {
+                            "action": "PACING_FLATTEN",
+                            "reason": p_reason,
+                            "include_options": p_opt_can_flat,
+                            "has_options": p_has_opt,
+                            "ctx": ctx,
+                            "symbols": list(closeable_ng_pos.keys()),
+                        }
+                    )
+                elif p_has_opt:
+                    actions.append(
+                        {
+                            "action": "PACING_MANUAL_OPT_WATCH",
+                            "reason": f"{p_reason} — CLOSE OPTIONS MANUALLY!",
+                            "ctx": ctx,
+                        }
+                    )
+
     if (
         is_locked_down
         and is_flat
@@ -28340,6 +30890,8 @@ def evaluate_stop_decisions(
             "CONSEC_LOSS_COOLDOWN",
             "COOLDOWN_FLATTEN",
             "POST_BREACH_FLATTEN",
+            "PACING_FLATTEN",
+            "PACING_MANUAL_OPT_WATCH",
         )
         for a in actions
     )
@@ -29155,7 +31707,6 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
             with _manual_flatten_state_lock:
                 if (
                     _manual_flatten_in_flight
-                    and not first_poll_of_launch
                     and _manual_flatten_target_adapter is active_adapter
                 ):
                     _flt_bound_s = _get_flatten_timeout_sec(active_adapter) + 20.0
@@ -29360,6 +31911,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     prev_pos_snapshot = {}
                     first_poll_of_launch = True
                     _launch_grace_pending = False
+                    _reset_session_pacing_runtime_state(arm_launch_seed=False)
                     _launch_fee_drift_checked = True
                     _launch_live_sync_deferred = False
                     _off_session_reconciled = True
@@ -29518,6 +32070,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     prev_pos_snapshot = {}
                     first_poll_of_launch = True
                     _launch_grace_pending = False
+                    _reset_session_pacing_runtime_state(arm_launch_seed=False)
                     _launch_fee_drift_checked = True
                     _launch_live_sync_deferred = False
                     _off_session_reconciled = True
@@ -30563,6 +33116,57 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                 act["ctx"],
                                 breach_epoch=poll_epoch,
                             )
+                    elif act_type == "PACING_FLATTEN":
+                        if pending_halt_breach is None:
+                            _pc_syms_lbl = ", ".join(act["symbols"][:3])
+                            enqueue_mobile_push(
+                                "mobile_push_stops",
+                                f"🛑 Session Pacing Flatten ({_pc_syms_lbl})",
+                                f"{act['reason']} | {act['ctx']}",
+                                prio_rank=0,
+                                dedup_key=f"pacing_flat_{poll_epoch}",
+                                cooldown_s=15.0,
+                            )
+                            log_event(
+                                "GUARDRAIL",
+                                f"SESSION PACING AUTO-FLATTEN ({act['reason']}): "
+                                f"Flattening tracked daytrade position(s) {act['symbols']} | {act['ctx']}",
+                            )
+                            speak_async(
+                                f"Session pacing active. {act['reason']}. "
+                                "Flattening daytrade position immediately."
+                            )
+                            swept_pc = flatten_equities(
+                                poll_ad,
+                                force_flatten=True,
+                                include_options=act["include_options"],
+                            )
+                            if not swept_pc and _poll_still_valid():
+                                _enter_halt_breach_watch(
+                                    "SESSION_PACING",
+                                    act["reason"],
+                                    act["ctx"],
+                                    act["has_options"],
+                                    poll_ad,
+                                    mute_btn,
+                                    force_armed=True,
+                                )
+                    elif act_type == "PACING_MANUAL_OPT_WATCH":
+                        if pending_halt_breach is None:
+                            log_event(
+                                "GUARDRAIL",
+                                f"SESSION PACING OPTIONS ALERT ({act['reason']}) | {act['ctx']}",
+                            )
+                            _enter_halt_breach_watch(
+                                "SESSION_PACING",
+                                act["reason"],
+                                act["ctx"],
+                                True,
+                                poll_ad,
+                                mute_btn,
+                                force_armed=False,
+                                manual_options_only=True,
+                            )
                     elif act_type == "REARM_DAILY_STOP":
                         save_session_state(
                             expected_epoch=poll_epoch, adapter_override=poll_ad
@@ -31417,6 +34021,808 @@ def resync_live_hud_for_active_broker(mute_button=None):
     _wake_data_loop()
 
 
+_HIDE_NEVER_ASK_QUIT_REASONS = frozenset(
+    {"commit_today", "tilt_streak", "cooldown", "daily_breach", "fail_closed"}
+)
+
+
+def _is_live_hud_running():
+    """Returns True when the live HUD root window is currently alive."""
+    if hud_root is None:
+        return False
+    try:
+        return bool(hud_root.winfo_exists())
+    except Exception:
+        return False
+
+
+def _get_close_hard_block_reason(from_hud=False):
+    """Returns a non-empty reason code ('cooldown' or 'in_position') when window
+    closure must be unconditionally hard-blocked."""
+    if dry_run_lock_active or (cooldown_active and not is_demo_mode_active()):
+        return "cooldown"
+    if (
+        from_hud
+        and not current_is_flat
+        and not is_demo_mode_active()
+        and not (consecutive_api_failures >= 2 or api_disconnect_alerted)
+    ):
+        return "in_position"
+    return ""
+
+
+def evaluate_lockout_quit_check(
+    cfg=None,
+    *,
+    from_preflight=False,
+    hud_running=None,
+    closing_preflight_only=False,
+    force=False,
+    now_et=None,
+    now_ts=None,
+):
+    """Evaluates whether manual app exit should show the 3-second Post-Lockout
+    Quit Check modal, returning a dict with `should_prompt`, `reasons`,
+    `allow_never_ask`, and `badge`."""
+    empty_res = {
+        "should_prompt": False,
+        "reasons": (),
+        "allow_never_ask": True,
+        "badge": "",
+        "countdown_sec": LOCKOUT_QUIT_COUNTDOWN_SEC,
+    }
+    if force or _programmatic_exit_in_progress or _desktop_tidy_in_progress:
+        return empty_res
+    eff_hud_running = (
+        _is_live_hud_running() if hud_running is None else bool(hud_running)
+    )
+    if closing_preflight_only or (from_preflight and eff_hud_running):
+        return empty_res
+
+    try:
+        with _config_io_lock:
+            c = cfg if isinstance(cfg, dict) else config
+            dt_et = now_et if now_et is not None else get_eastern_now()
+            if not is_quit_check_window_open(dt_et):
+                return empty_res
+
+            today_str = dt_et.strftime("%Y-%m-%d")
+            ep_now = float(now_ts) if now_ts is not None else time.time()
+            ad_cur = active_adapter
+            in_demo_now = bool(
+                is_demo_mode_active(ad_cur)
+                or str(c.get("active_broker", "")).upper() == "DEMO"
+            )
+            real_committed = bool(
+                is_real_broker_committed_for_today(c, today_override=today_str)
+                or (
+                    not in_demo_now
+                    and is_committed_for_today(c, today_override=today_str)
+                )
+            )
+            confirm_pref_on = bool(c.get("confirm_quit_during_lockout", True))
+            if not confirm_pref_on and not real_committed:
+                return empty_res
+
+            sess_items = [
+                (str(sk), dict(sv))
+                for sk, sv in list((c.get("account_sessions") or {}).items())
+                if isinstance(sv, dict)
+                and not str(sk).upper().startswith("DEMO")
+            ]
+            loss_ts_snap = list(recent_loss_timestamps)
+            act_sess_date = active_session_date
+            act_locked = bool(is_locked_down)
+            act_done = bool(done_for_today)
+            act_bsrc = str(active_breach_source or "").strip().upper()
+            act_cd = bool(cooldown_active)
+            act_w = int(win_trades or 0)
+            act_l = int(loss_trades or 0)
+            saved_cd_end = float(c.get("active_cooldown_end_epoch", 0.0) or 0.0)
+            alarms_only = bool(c.get("alarms_only_mode", False))
+            tilt_en = bool(c.get("enable_consec_loss_cooldown", False))
+            tilt_win_sec = (
+                max(0.5, float(c.get("consec_loss_window_mins", 15.0) or 15.0))
+                * 60.0
+            )
+            pst = get_session_pacing_status(c, now_et=dt_et)
+
+        reasons = []
+
+        # 1. Daily Post-Breach Lockout (excluding voluntary DONE_RESTORE walk-aways)
+        breach_hit = False
+        if (
+            not in_demo_now
+            and act_locked
+            and (act_sess_date is None or act_sess_date == today_str)
+            and not (act_done and act_bsrc == "DONE_RESTORE")
+        ):
+            breach_hit = True
+        if not breach_hit:
+            for _sk, sv in sess_items:
+                if (
+                    bool(sv.get("is_locked_down", False))
+                    and sv.get("breach_date") == today_str
+                ):
+                    sv_done = bool(
+                        sv.get("done_for_today", False)
+                        and sv.get("done_for_today_date") == today_str
+                    )
+                    sv_bsrc = str(sv.get("breach_source") or "").strip().upper()
+                    if not (sv_done and sv_bsrc == "DONE_RESTORE"):
+                        breach_hit = True
+                        break
+        if breach_hit:
+            reasons.append("daily_breach")
+
+        # 2. Active Penalty Box / Saved Cooldown Timer
+        if (not in_demo_now and act_cd) or (saved_cd_end > ep_now):
+            reasons.append("cooldown")
+
+        # 3. Qualifying Tilt Streak (cur_streak >= 1 inside rolling window)
+        if not alarms_only and tilt_en:
+            streak_hit = False
+            if not in_demo_now:
+                for ts in loss_ts_snap:
+                    if isinstance(ts, (int, float)) and (
+                        0.0 <= (ep_now - float(ts)) < tilt_win_sec
+                    ):
+                        streak_hit = True
+                        break
+            if not streak_hit:
+                for _sk, sv in sess_items:
+                    if sv.get("session_date") and sv.get("session_date") != today_str:
+                        continue
+                    saved_lts = (
+                        sv.get("loss_timestamps")
+                        if "loss_timestamps" in sv
+                        else sv.get("recent_loss_timestamps")
+                    ) or ()
+                    for loss_ts in saved_lts:
+                        if 0.0 <= (ep_now - float(loss_ts)) < tilt_win_sec:
+                            streak_hit = True
+                            break
+                    if streak_hit:
+                        break
+            if streak_hit:
+                reasons.append("tilt_streak")
+
+        # 4. Commit Rulebook for Today
+        if real_committed:
+            reasons.append("commit_today")
+
+        # 5. Session Pacing Cutoff / Daily Trade Cap (skip before_window;
+        #    fire on after_window only when trades_done > 0 and not post-RTH on an RTH-end window)
+        if not alarms_only and pst["enabled"]:
+            max_trades_seen = (act_w + act_l) if not in_demo_now else 0
+            for _sk, sv in sess_items:
+                if sv.get("session_date") == today_str:
+                    tr_sv = int(sv.get("win_trades", 0) or 0) + int(
+                        sv.get("loss_trades", 0) or 0
+                    )
+                    if tr_sv > max_trades_seen:
+                        max_trades_seen = tr_sv
+            mt_hit = bool(pst["max_on"] and max_trades_seen >= pst["max_cap"])
+            rth_c_m = get_rth_close_minutes(dt_et)
+            et_m = (dt_et.hour * 60) + dt_et.minute
+            is_post_rth_on_rth_win = bool(
+                pst["end_m"] == rth_c_m and et_m >= rth_c_m
+            )
+            win_cutoff_hit = bool(
+                pst["after_window"]
+                and (max_trades_seen > 0)
+                and not is_post_rth_on_rth_win
+            )
+            if mt_hit or win_cutoff_hit:
+                reasons.append("session_pacing")
+
+        if not reasons:
+            return empty_res
+
+        reasons_t = tuple(reasons)
+        has_commit_r = "commit_today" in reasons_t
+        allow_never = not bool(set(reasons_t) & _HIDE_NEVER_ASK_QUIT_REASONS)
+        if has_commit_r:
+            badge_str = (
+                "COMMITTED · STOP ACTIVE"
+                if len(reasons_t) > 1
+                else "COMMITTED UNTIL MIDNIGHT ET"
+            )
+        else:
+            badge_map = (
+                ("daily_breach", "DAILY STOP ACTIVE"),
+                ("cooldown", "COOLDOWN ACTIVE"),
+                ("tilt_streak", "TILT STREAK ACTIVE"),
+                ("session_pacing", "PACING GATE ACTIVE"),
+            )
+            badge_str = "SESSION LOCK ACTIVE"
+            for rk, b_lbl in badge_map:
+                if rk in reasons_t:
+                    badge_str = b_lbl
+                    break
+        return {
+            "should_prompt": True,
+            "reasons": reasons_t,
+            "allow_never_ask": allow_never,
+            "badge": badge_str,
+            "countdown_sec": (
+                COMMIT_QUIT_COUNTDOWN_SEC
+                if has_commit_r
+                else LOCKOUT_QUIT_COUNTDOWN_SEC
+            ),
+        }
+    except Exception as exc:
+        try:
+            log_event(
+                "WARN",
+                f"evaluate_lockout_quit_check failed closed ({type(exc).__name__}: {exc}).",
+            )
+        except Exception:
+            pass
+        return {
+            "should_prompt": True,
+            "reasons": ("fail_closed",),
+            "allow_never_ask": False,
+            "badge": "SESSION LOCK ACTIVE",
+            "countdown_sec": LOCKOUT_QUIT_COUNTDOWN_SEC,
+        }
+
+
+def should_prompt_lockout_quit_check(
+    cfg=None,
+    *,
+    from_preflight=False,
+    hud_running=None,
+    closing_preflight_only=False,
+    force=False,
+    now_et=None,
+    now_ts=None,
+):
+    """Boolean wrapper around `evaluate_lockout_quit_check`."""
+    return bool(
+        evaluate_lockout_quit_check(
+            cfg,
+            from_preflight=from_preflight,
+            hud_running=hud_running,
+            closing_preflight_only=closing_preflight_only,
+            force=force,
+            now_et=now_et,
+            now_ts=now_ts,
+        )["should_prompt"]
+    )
+
+
+def prompt_lockout_quit_check_dialog(
+    parent_win,
+    *,
+    from_hud=False,
+    quit_eval=None,
+    countdown_sec=None,
+):
+    """Displays a calm, topmost 3-second cooling-off confirmation modal before
+    closing PnL Enforcer while a stop or session lock is active today.
+    Returns `'keep'`, `'quit_once'`, or `'never_ask'`."""
+    global _lockout_quit_dialog_open, _active_lockout_quit_dlg
+    if _lockout_quit_dialog_open and _active_lockout_quit_dlg is not None:
+        try:
+            if _active_lockout_quit_dlg.winfo_exists():
+                _active_lockout_quit_dlg.attributes("-topmost", True)
+                _active_lockout_quit_dlg.lift()
+                _active_lockout_quit_dlg.focus_force()
+                return "keep"
+        except Exception:
+            pass
+        _lockout_quit_dialog_open = False
+        _active_lockout_quit_dlg = None
+
+    hide_all_tooltips()
+    q_info = (
+        quit_eval
+        if isinstance(quit_eval, dict)
+        else evaluate_lockout_quit_check(
+            config,
+            from_preflight=(not from_hud),
+            hud_running=from_hud,
+        )
+    )
+    if not q_info.get("should_prompt"):
+        return "quit_once"
+
+    q_reasons = tuple(q_info.get("reasons") or ())
+    is_commit_quit = "commit_today" in q_reasons
+    has_other_stop = any(r != "commit_today" for r in q_reasons)
+    allow_never = bool(q_info.get("allow_never_ask", False)) and (
+        not is_commit_quit
+    )
+    badge_txt = str(
+        q_info.get("badge")
+        or (
+            "COMMITTED UNTIL MIDNIGHT ET"
+            if is_commit_quit
+            else "SESSION LOCK ACTIVE"
+        )
+    )
+    default_cd_s = float(
+        q_info.get(
+            "countdown_sec",
+            COMMIT_QUIT_COUNTDOWN_SEC
+            if is_commit_quit
+            else LOCKOUT_QUIT_COUNTDOWN_SEC,
+        )
+    )
+    eff_cd_sec = max(
+        0.0,
+        float(default_cd_s if countdown_sec is None else countdown_sec),
+    )
+
+    host_win = parent_win
+    use_transient = True
+    center_over_host = True
+    if from_hud:
+        if (
+            settings_win_open
+            and active_preflight_win is not None
+            and active_preflight_win.winfo_exists()
+        ):
+            host_win = active_preflight_win
+            use_transient = True
+            center_over_host = True
+        else:
+            use_transient = False
+            center_over_host = False
+
+    if host_win is None or not host_win.winfo_exists():
+        return "keep"
+
+    prev_grab_win = None
+    try:
+        prev_grab_win = host_win.grab_current()
+    except Exception:
+        prev_grab_win = None
+
+    _lockout_quit_dialog_open = True
+    decision = {"action": "keep"}
+    dlg = tk.Toplevel(host_win)
+    _active_lockout_quit_dlg = dlg
+    dlg.withdraw()
+    if os.path.exists(ICON_PATH):
+        try:
+            dlg.iconbitmap(ICON_PATH)
+        except Exception:
+            pass
+    apply_dark_title_bar(dlg)
+    dlg.title(
+        "PnL Enforcer — Committed Rulebook Active!"
+        if is_commit_quit
+        else "PnL Enforcer — Closing Guardrails?"
+    )
+    dlg.config(bg="#0d1117", padx=24, pady=18)
+    dlg.resizable(False, False)
+    dlg.attributes("-topmost", True)
+    if use_transient:
+        try:
+            dlg.transient(host_win)
+        except Exception:
+            pass
+
+    init_s = max(1, int(math.ceil(eff_cd_sec))) if eff_cd_sec > 0.0 else 0
+    cd_state = {
+        "started": False,
+        "unlocked": eff_cd_sec <= 0.0,
+        "end_mono": 0.0,
+        "last_sec": init_s,
+        "after_id": None,
+        "top_after_id": None,
+        "closed": False,
+    }
+
+    def _cancel_cd_timers():
+        for tk_key in ("after_id", "top_after_id"):
+            aid = cd_state.get(tk_key)
+            if aid is not None:
+                cd_state[tk_key] = None
+                try:
+                    dlg.after_cancel(aid)
+                except Exception:
+                    pass
+
+    def _close_modal(act_val):
+        global _lockout_quit_dialog_open, _active_lockout_quit_dlg
+        if cd_state["closed"]:
+            return
+        cd_state["closed"] = True
+        decision["action"] = act_val
+        _cancel_cd_timers()
+        _lockout_quit_dialog_open = False
+        if _active_lockout_quit_dlg is dlg:
+            _active_lockout_quit_dlg = None
+        try:
+            dlg.grab_release()
+        except Exception:
+            pass
+        try:
+            if dlg.winfo_exists():
+                dlg.destroy()
+        except Exception:
+            pass
+        if act_val == "keep":
+            if prev_grab_win is not None and prev_grab_win is not dlg:
+                try:
+                    if prev_grab_win.winfo_exists():
+                        prev_grab_win.grab_set()
+                except Exception:
+                    pass
+            try:
+                if host_win.winfo_exists():
+                    host_win.lift()
+                    host_win.focus_force()
+            except Exception:
+                pass
+
+    def _on_keep(_event=None):
+        _close_modal("keep")
+        return "break"
+
+    def _on_quit_once():
+        if not cd_state["unlocked"]:
+            return
+        hb_now = _get_close_hard_block_reason(from_hud=from_hud)
+        if hb_now:
+            log_event(
+                "GUARDRAIL",
+                f"Post-lockout quit check auto-dismissed ({hb_now} engaged).",
+            )
+            _close_modal("keep")
+            return
+        _close_modal("quit_once")
+
+    def _on_quit_never():
+        if not cd_state["unlocked"] or not allow_never:
+            return
+        hb_now = _get_close_hard_block_reason(from_hud=from_hud)
+        if hb_now:
+            log_event(
+                "GUARDRAIL",
+                f"Post-lockout quit check auto-dismissed ({hb_now} engaged).",
+            )
+            _close_modal("keep")
+            return
+        re_ev = evaluate_lockout_quit_check(
+            config,
+            from_preflight=(not from_hud),
+            hud_running=from_hud,
+        )
+        if not re_ev.get("allow_never_ask", False):
+            if btn_quit_never is not None and btn_quit_never.winfo_exists():
+                try:
+                    btn_quit_never.pack_forget()
+                except Exception:
+                    pass
+            return
+        _close_modal("never_ask")
+
+    def _on_dlg_destroy(ev=None):
+        global _lockout_quit_dialog_open, _active_lockout_quit_dlg
+        if ev is not None and getattr(ev, "widget", None) is not dlg:
+            return
+        cd_state["closed"] = True
+        _cancel_cd_timers()
+        _lockout_quit_dialog_open = False
+        if _active_lockout_quit_dlg is dlg:
+            _active_lockout_quit_dlg = None
+
+    dlg.bind("<Destroy>", _on_dlg_destroy, add="+")
+    dlg.protocol("WM_DELETE_WINDOW", _on_keep)
+    dlg.bind("<Escape>", _on_keep)
+    dlg.bind("<Return>", _on_keep)
+    dlg.bind("<KP_Enter>", _on_keep)
+
+    hdr_row = tk.Frame(dlg, bg="#0d1117")
+    hdr_row.pack(fill="x", pady=(0, 8))
+    _make_emoji_header_label(
+        hdr_row,
+        text=(
+            "🔒  YOU COMMITTED TODAY — CLOSE GUARDRAILS?"
+            if is_commit_quit
+            else "⏸  CLOSING GUARDRAILS FOR TODAY?"
+        ),
+        font=("Arial", 12, "bold"),
+        fg="#fbbf24" if is_commit_quit else "#7dd3fc",
+        bg="#0d1117",
+        anchor="w",
+    ).pack(side="left")
+    tk.Label(
+        hdr_row,
+        text=badge_txt,
+        font=("Arial", 8, "bold"),
+        fg="#fef3c7" if is_commit_quit else "#bae6fd",
+        bg="#78350f" if is_commit_quit else "#1a2636",
+        padx=8,
+        pady=3,
+    ).pack(side="right", padx=(12, 0))
+
+    card_outer = tk.Frame(
+        dlg,
+        bg="#131922",
+        bd=0,
+        highlightthickness=1,
+        highlightbackground="#4a3518" if is_commit_quit else "#243040",
+    )
+    card_outer.pack(fill="x", pady=(0, 14))
+    NeonBarCanvas(
+        card_outer,
+        core_color="#f59e0b" if is_commit_quit else "#38bdf8",
+        card_bg="#131922",
+        glow_on=True,
+    ).pack(side="left", fill="y")
+    card_body = tk.Frame(card_outer, bg="#131922", padx=18, pady=14)
+    card_body.pack(side="left", fill="both", expand=True)
+    if is_commit_quit:
+        wait_hint_s = max(1, int(round(COMMIT_QUIT_COUNTDOWN_SEC)))
+        body_msg_txt = (
+            "You hit 'Commit Today' AND a session stop/lock is active right now — "
+            "are you REALLY sure you want to close your guardrails before Midnight ET?\n\n"
+            "This is the exact moment you armed Commit Today for. Only close Enforcer if "
+            "your trading platform is closed and you're completely done for the day."
+            if has_other_stop
+            else (
+                "You hit 'Commit Today' to lock your rules until Midnight ET — "
+                "are you REALLY sure you want to close your guardrails right now?\n\n"
+                f"If you're genuinely done trading and shutting down for the day, wait {wait_hint_s}s "
+                "below to exit. If your broker is still open, keep your guardrails on!"
+            )
+        )
+    else:
+        body_msg_txt = (
+            "A stop or session lock is active today. If you're wrapping up for the day, "
+            "you're all set — if you're still at the desk, make sure you're in the right "
+            "mindset before trading without stops."
+        )
+    tk.Label(
+        card_body,
+        text=body_msg_txt,
+        font=("Arial", 10, "bold"),
+        fg="#e2e8f0" if is_commit_quit else "#cbd5e1",
+        bg="#131922",
+        justify="left",
+        wraplength=560,
+        anchor="w",
+    ).pack(fill="x")
+
+    btn_row = tk.Frame(dlg, bg="#0d1117")
+    btn_row.pack(fill="x")
+
+    quit_once_base_lbl = (
+        "Close Guardrails Anyway" if is_commit_quit else "Quit This Time"
+    )
+    once_init_txt = (
+        f"{quit_once_base_lbl} ({init_s}s)"
+        if init_s > 0
+        else quit_once_base_lbl
+    )
+    once_res_sec = max(10 if is_commit_quit else 3, init_s)
+    btn_quit_once = make_stadium_button(
+        btn_row,
+        text=once_init_txt,
+        font=("Arial", 9, "bold"),
+        fill_color="#181e26",
+        fill_top_color="#202833",
+        border_color="#3b4758",
+        hover_fill="#232c38",
+        hover_fill_top="#2c3746",
+        hover_border="#94a3b8",
+        fg="#cbd5e1",
+        disabledforeground="#64748b",
+        hover_fg="#ffffff",
+        canvas_bg="#0d1117",
+        height=34,
+        pad_x=18,
+        state="normal" if cd_state["unlocked"] else "disabled",
+        reserve_texts=(
+            f"{quit_once_base_lbl} ({once_res_sec}s)",
+            quit_once_base_lbl,
+        ),
+        command=_on_quit_once,
+    )
+    btn_quit_once.pack(side="left")
+
+    btn_quit_never = None
+    if allow_never:
+        never_init_txt = (
+            f"Quit & Never Ask Again ({init_s}s)"
+            if init_s > 0
+            else "Quit & Never Ask Again"
+        )
+        btn_quit_never = make_stadium_button(
+            btn_row,
+            text=never_init_txt,
+            font=("Arial", 9, "bold"),
+            fill_color="#141820",
+            fill_top_color="#1a202a",
+            border_color="#2e3746",
+            hover_fill="#1d2430",
+            hover_fill_top="#252e3d",
+            hover_border="#64748b",
+            fg="#94a3b8",
+            disabledforeground="#526070",
+            hover_fg="#e2e8f0",
+            canvas_bg="#0d1117",
+            height=34,
+            pad_x=16,
+            state="normal" if cd_state["unlocked"] else "disabled",
+            reserve_texts=(
+                "Quit & Never Ask Again (3s)",
+                "Quit & Never Ask Again",
+            ),
+            command=_on_quit_never,
+        )
+        btn_quit_never.pack(side="left", padx=(8, 0))
+
+    btn_keep = make_stadium_button(
+        btn_row,
+        text="🔒 Keep Guardrails On",
+        font=("Arial", 10, "bold"),
+        fill_color="#0d3b20",
+        fill_top_color="#14532d",
+        border_color="#10b981",
+        hover_fill="#114b29",
+        hover_fill_top="#196638",
+        hover_border="#34d399",
+        fg="#ffffff",
+        hover_fg="#ffffff",
+        canvas_bg="#0d1117",
+        height=34,
+        pad_x=22,
+        command=_on_keep,
+    )
+    btn_keep.pack(side="right", padx=(14, 0))
+
+    def _sync_hover_after_unlock(btn_w):
+        if btn_w is None or not btn_w.winfo_exists():
+            return
+        try:
+            px, py = dlg.winfo_pointerx(), dlg.winfo_pointery()
+            under = dlg.winfo_containing(px, py)
+            if under is btn_w:
+                btn_w._hovered = True
+                btn_w._redraw()
+        except Exception:
+            pass
+
+    def _tick_cd():
+        cd_state["after_id"] = None
+        if cd_state["closed"] or not dlg.winfo_exists():
+            return
+        hb_tick = _get_close_hard_block_reason(from_hud=from_hud)
+        if hb_tick:
+            log_event(
+                "GUARDRAIL",
+                f"Post-lockout quit check auto-dismissed ({hb_tick} engaged).",
+            )
+            _close_modal("keep")
+            return
+        if not cd_state["unlocked"]:
+            rem = cd_state["end_mono"] - time.monotonic()
+            if rem <= 0.0:
+                cd_state["unlocked"] = True
+                cd_state["last_sec"] = 0
+                if btn_quit_once.winfo_exists():
+                    btn_quit_once.config(
+                        text=quit_once_base_lbl, state="normal"
+                    )
+                    _sync_hover_after_unlock(btn_quit_once)
+                if btn_quit_never is not None and btn_quit_never.winfo_exists():
+                    btn_quit_never.config(
+                        text="Quit & Never Ask Again", state="normal"
+                    )
+                    _sync_hover_after_unlock(btn_quit_never)
+            else:
+                sec_now = max(1, int(math.ceil(rem)))
+                if sec_now != cd_state["last_sec"]:
+                    cd_state["last_sec"] = sec_now
+                    if btn_quit_once.winfo_exists():
+                        btn_quit_once.config(
+                            text=f"{quit_once_base_lbl} ({sec_now}s)"
+                        )
+                    if (
+                        btn_quit_never is not None
+                        and btn_quit_never.winfo_exists()
+                    ):
+                        btn_quit_never.config(
+                            text=f"Quit & Never Ask Again ({sec_now}s)"
+                        )
+        try:
+            cd_state["after_id"] = dlg.after(
+                250 if cd_state["unlocked"] else 100, _tick_cd
+            )
+        except Exception:
+            pass
+
+    def _start_cd_on_map(_ev=None):
+        if cd_state["started"] or cd_state["closed"] or not dlg.winfo_exists():
+            return
+        cd_state["started"] = True
+        cd_state["end_mono"] = time.monotonic() + eff_cd_sec
+        _tick_cd()
+
+    dlg.bind("<Map>", _start_cd_on_map, add="+")
+    dlg._quit_check_refs = {
+        "btn_keep": btn_keep,
+        "btn_quit_once": btn_quit_once,
+        "btn_quit_never": btn_quit_never,
+        "state": cd_state,
+        "allow_never_ask": allow_never,
+        "is_commit_quit": is_commit_quit,
+        "countdown_sec": eff_cd_sec,
+        "body_text": body_msg_txt,
+        "badge": badge_txt,
+        "on_keep": _on_keep,
+        "on_quit_once": _on_quit_once,
+        "on_quit_never": _on_quit_never,
+    }
+
+    try:
+        dlg.update_idletasks()
+        dw = int(dlg.winfo_reqwidth())
+        dh = int(dlg.winfo_reqheight())
+        if center_over_host:
+            center_dialog_over_parent(
+                dlg, parent=host_win, width=dw, height=dh, grab=True
+            )
+        else:
+            host_win.update_idletasks()
+            hx = int(host_win.winfo_rootx())
+            hy = int(host_win.winfo_rooty())
+            hw = max(60, int(host_win.winfo_width()))
+            hh = max(35, int(host_win.winfo_height()))
+            m_l, m_t, m_r, m_b = get_monitor_work_area(
+                hx + hw // 2, hy + hh // 2, widget=host_win
+            )
+            mw = max(240, m_r - m_l)
+            mh = max(200, m_b - m_t)
+            dx = m_l + max(12, (mw - dw) // 2)
+            dy = m_t + max(12, (mh - dh) // 2)
+            dlg.geometry(f"{dw}x{dh}+{int(dx)}+{int(dy)}")
+            apply_dark_title_bar(dlg)
+            dlg.deiconify()
+            dlg.lift()
+            try:
+                dlg.grab_set()
+            except Exception:
+                pass
+        dlg.attributes("-topmost", True)
+        dlg.lift()
+        dlg.focus_force()
+
+        def _reassert_top():
+            cd_state["top_after_id"] = None
+            try:
+                if not cd_state["closed"] and dlg.winfo_exists():
+                    dlg.attributes("-topmost", False)
+                    dlg.attributes("-topmost", True)
+                    dlg.lift()
+            except Exception:
+                pass
+
+        cd_state["top_after_id"] = dlg.after(35, _reassert_top)
+        dlg.after(60, _start_cd_on_map)
+    except Exception:
+        try:
+            dlg.deiconify()
+            _start_cd_on_map()
+        except Exception:
+            pass
+
+    try:
+        host_win.wait_window(dlg)
+    finally:
+        _lockout_quit_dialog_open = False
+        if _active_lockout_quit_dlg is dlg:
+            _active_lockout_quit_dlg = None
+
+    return decision["action"]
+
+
 def show_preflight_window(
     parent=None, mute_btn=None, post_daily_breach_prompt=False, startup_boot=None
 ):
@@ -31425,7 +34831,7 @@ def show_preflight_window(
     global force_reanchor, is_locked_down, current_is_flat
     global active_adapter, start_equity, daily_breach_settings_prompted
     global _demo_sim_pad_win, alarm_active, last_alarm_reason
-    global _pf_prefs_summary_refresh_cb
+    global _pf_prefs_summary_refresh_cb, _sync_pf_confirm_quit_var_fn
 
     eff_startup_boot = bool(
         IS_WINDOWS_BOOT_STARTUP if startup_boot is None else startup_boot
@@ -31504,6 +34910,7 @@ def show_preflight_window(
         "ratchet_prev_after_id": None,
         "pulse_stop_fn": None,
         "card3_pulse_keys": (),
+        "pending_prefs_spotlight": (),
         "closing": False,
     }
 
@@ -31540,9 +34947,41 @@ def show_preflight_window(
             except Exception:
                 pass
 
+    def _release_stale_pf_grab(_event=None):
+        """Releases any Tk modal grab held by a destroyed, withdrawn, or
+        minimized (`iconic`) window so Pre-Flight buttons and `✕` can never be
+        deadlocked by an invisible/minimized popup."""
+        try:
+            if not pf.winfo_exists():
+                return False
+            cur_g = pf.grab_current()
+            if cur_g is None or cur_g is pf:
+                return False
+            if not cur_g.winfo_exists():
+                try:
+                    cur_g.grab_release()
+                except Exception:
+                    pass
+                return True
+            g_top = cur_g.winfo_toplevel()
+            g_state = str(g_top.state()) if g_top.winfo_exists() else "withdrawn"
+            if (not g_top.winfo_exists()) or g_state in ("withdrawn", "iconic"):
+                try:
+                    cur_g.grab_release()
+                except Exception:
+                    pass
+                log_event(
+                    "WARN",
+                    f"Released stale modal grab on {g_state} window ({cur_g}) so Pre-Flight stays responsive.",
+                )
+                return True
+        except Exception:
+            pass
+        return False
+
     def _restore_pf_modal_focus(closed_dlg=None):
         """Releases any modal grab held by a child dialog before destroying it
-        and restores focus/grab to an active Preferences dialog or Pre-Flight."""
+        and restores focus/grab to an active visible Preferences dialog or Pre-Flight."""
         _stop_control_pulse()
         if closed_dlg is not None:
             try:
@@ -31556,15 +34995,28 @@ def show_preflight_window(
                 pass
         try:
             prefs_dlg = _prefs_modal_refs.get("dlg")
-            if (
-                prefs_dlg is not None
-                and prefs_dlg is not closed_dlg
-                and prefs_dlg.winfo_exists()
-            ):
-                prefs_dlg.lift()
-                prefs_dlg.focus_force()
-                prefs_dlg.grab_set()
-                return
+            if prefs_dlg is not None and prefs_dlg is not closed_dlg:
+                p_alive = False
+                p_state = "withdrawn"
+                try:
+                    p_alive = bool(prefs_dlg.winfo_exists())
+                    if p_alive:
+                        p_state = str(prefs_dlg.state())
+                except Exception:
+                    p_alive = False
+                if p_alive and p_state == "normal":
+                    prefs_dlg.lift()
+                    prefs_dlg.focus_force()
+                    prefs_dlg.grab_set()
+                    return
+                try:
+                    if p_alive:
+                        prefs_dlg.grab_release()
+                except Exception:
+                    pass
+                if p_state == "withdrawn" or not p_alive:
+                    _prefs_modal_refs["dlg"] = None
+            _release_stale_pf_grab()
             if not pf_timer_state.get("closing") and pf.winfo_exists():
                 pf.lift()
                 pf.focus_force()
@@ -31573,9 +35025,19 @@ def show_preflight_window(
 
     def _on_pf_button1(_event=None):
         _stop_control_pulse()
+        _release_stale_pf_grab()
+
+    def _on_pf_focus_in(ev=None):
+        if ev is not None and getattr(ev, "widget", None) is not pf:
+            return
+        if not pf_timer_state.get("closing"):
+            _release_stale_pf_grab()
 
     pf._pf_stop_pulse_fn = _stop_control_pulse
+    pf._release_stale_pf_grab_fn = _release_stale_pf_grab
+    pf._restore_pf_modal_focus_fn = _restore_pf_modal_focus
     pf.bind("<Button-1>", _on_pf_button1, add="+")
+    pf.bind("<FocusIn>", _on_pf_focus_in, add="+")
 
     _prefs_modal_refs = {
         "dlg": None,
@@ -31583,11 +35045,13 @@ def show_preflight_window(
         "btn_mobile_push": None,
         "cb_reset925": None,
         "cb_ignore_prepos": None,
+        "cb_confirm_quit_lockout": None,
         "lbl_session_lock": None,
         "cb_mute_all": None,
         "cb_voice_cues": None,
         "cb_upside_chime": None,
         "lbl_silent_badge": None,
+        "refresh_vol_slider_fn": None,
         "btn_test_audio": None,
         "btn_done": None,
         "cb_win_boot": None,
@@ -31604,6 +35068,7 @@ def show_preflight_window(
         "tooltip": "",
         "last_w": 0,
     }
+    _rp_refs = {"frame": None}
     _fp_hooks = {"schedule": lambda *_: None, "refresh": lambda *_: None}
 
     def _remember_pf_pos(flush_disk=False):
@@ -31637,9 +35102,11 @@ def show_preflight_window(
     pf.bind("<Configure>", _on_pf_configure, add="+")
 
     def _cancel_pf_timers():
-        global _pf_prefs_summary_refresh_cb
+        global _pf_prefs_summary_refresh_cb, _sync_pf_confirm_quit_var_fn
         _pf_prefs_summary_refresh_cb = None
+        _sync_pf_confirm_quit_var_fn = None
         pf_timer_state["closing"] = True
+        pf_timer_state["pending_prefs_spotlight"] = ()
         if parent is not None:
             try:
                 if _prev_default_root is not None and _prev_default_root.winfo_exists():
@@ -31650,7 +35117,10 @@ def show_preflight_window(
                 pass
         try:
             pf._pf_stop_pulse_fn = None
+            pf._release_stale_pf_grab_fn = None
+            pf._restore_pf_modal_focus_fn = None
             pf.unbind("<Button-1>")
+            pf.unbind("<FocusIn>")
             pf.unbind("<Configure>")
         except Exception:
             pass
@@ -31692,39 +35162,120 @@ def show_preflight_window(
             except Exception:
                 pass
 
+    def _show_pf_lockout_block_notice():
+        msg_blk = "🔒 Hold tight — Settings will apply/close once the active lockout timer finishes."
+        try:
+            _set_pf_status_notice(msg_blk, "#fbbf24")
+            return
+        except Exception:
+            pass
+        try:
+            if default_status_lbl is not None and default_status_lbl.winfo_exists():
+                default_status_lbl.config(text=msg_blk, fg="#fbbf24")
+        except Exception:
+            pass
+
+    def _finalize_pf_window_close(*, mark_launched=False, flush_pos_disk=False):
+        global settings_win_open, active_preflight_close_fn, active_preflight_win
+        if mark_launched:
+            launched["status"] = True
+        try:
+            _remember_pf_pos(flush_disk=flush_pos_disk)
+        except Exception:
+            pass
+        active_preflight_close_fn = None
+        active_preflight_win = None
+        settings_win_open = False
+        try:
+            _cancel_pf_timers()
+        except Exception:
+            pass
+        try:
+            if pf.winfo_exists():
+                try:
+                    pf.grab_release()
+                except Exception:
+                    pass
+                pf.destroy()
+        except Exception:
+            pass
+
     def on_close(event=None, force=False):
         global settings_win_open, first_poll_of_launch
         global active_preflight_close_fn, active_preflight_win
-        if (
-            (
-                dry_run_lock_active
-                or (cooldown_active and not is_demo_mode_active())
-            )
-            and not force
-        ):
+        _release_stale_pf_grab()
+        if _get_close_hard_block_reason(from_hud=False) and not force:
             log_event(
                 "GUARDRAIL",
                 "BLOCKED: Attempted to close Pre-Flight Settings window during an active lockout!",
             )
+            _show_pf_lockout_block_notice()
             return "break"
-        _remember_pf_pos(flush_disk=True)
-        _cancel_pf_timers()
-        active_preflight_close_fn = None
-        active_preflight_win = None
-        if parent is None or current_is_flat:
-            first_poll_of_launch = True
-        settings_win_open = False
-        cur_b_now = (
-            getattr(active_adapter, "name", "")
-            or str(config.get("active_broker", "SCHWAB")).upper()
-        )
-        if parent is not None and cur_b_now != _pf_opened_broker_name:
-            save_config(config)
-            _resync_live_hud_after_preflight_switch(keep_pf_on_top=False)
+        if (
+            not force
+            and not launched["status"]
+            and parent is None
+            and not _is_live_hud_running()
+        ):
+            q_ev_pf = evaluate_lockout_quit_check(
+                config,
+                from_preflight=True,
+                hud_running=False,
+                force=False,
+            )
+            if q_ev_pf["should_prompt"]:
+                q_act_pf = prompt_lockout_quit_check_dialog(
+                    pf,
+                    from_hud=False,
+                    quit_eval=q_ev_pf,
+                )
+                if q_act_pf == "keep":
+                    return "break"
+                if _get_close_hard_block_reason(from_hud=False):
+                    log_event(
+                        "GUARDRAIL",
+                        "BLOCKED: Attempted to close Pre-Flight Settings window during an active lockout!",
+                    )
+                    _show_pf_lockout_block_notice()
+                    return "break"
+                if q_act_pf == "never_ask":
+                    config["confirm_quit_during_lockout"] = False
+                    try:
+                        var_confirm_quit_lockout.set(False)
+                    except Exception:
+                        pass
+                    save_config(config)
+                    log_event(
+                        "GUARDRAIL",
+                        "User confirmed app exit during active session lock (never ask again — confirm_quit_during_lockout=False).",
+                    )
+                elif "commit_today" in (q_ev_pf.get("reasons") or ()):
+                    log_event(
+                        "GUARDRAIL",
+                        "User confirmed app exit during COMMITTED session (10s Commit Today check acknowledged).",
+                    )
+                else:
+                    log_event(
+                        "GUARDRAIL",
+                        "User confirmed app exit during active session lock (this time).",
+                    )
         try:
-            pf.destroy()
-        except Exception:
-            pass
+            if parent is None or current_is_flat:
+                first_poll_of_launch = True
+            cur_b_now = (
+                getattr(active_adapter, "name", "")
+                or str(config.get("active_broker", "SCHWAB")).upper()
+            )
+            if parent is not None and cur_b_now != _pf_opened_broker_name:
+                save_config(config)
+                _resync_live_hud_after_preflight_switch(keep_pf_on_top=False)
+        except Exception as close_err:
+            log_event(
+                "WARN",
+                f"Pre-Flight close cleanup hiccup ({type(close_err).__name__}: {close_err}).",
+            )
+        finally:
+            _finalize_pf_window_close(mark_launched=False, flush_pos_disk=True)
         if parent is not None:
             _flush_deferred_alarms(default_ui_button=mute_btn)
         if (
@@ -31757,6 +35308,7 @@ def show_preflight_window(
 
     if parent is not None:
         active_preflight_close_fn = lambda: on_close(force=True)
+    pf._on_close_pf_fn = on_close
     pf.protocol("WM_DELETE_WINDOW", on_close)
     pf.bind("<Alt-F4>", on_close)
 
@@ -31930,6 +35482,28 @@ def show_preflight_window(
     var_cd_mins = tk.StringVar(
         value=f"{config.get('open_cooldown_mins', 1.0):g}"
     )
+    _init_tw_sm, _init_tw_em, _init_tw_s_hhmm, _init_tw_e_hhmm = (
+        normalize_trading_window_pair(
+            config.get("trading_window_start", "09:30"),
+            config.get("trading_window_end", "11:30"),
+        )
+    )
+    var_tw_enable = tk.BooleanVar(
+        value=bool(config.get("enable_trading_window", False))
+    )
+    var_tw_start = tk.StringVar(value=_init_tw_s_hhmm)
+    var_tw_end = tk.StringVar(value=_init_tw_e_hhmm)
+    var_tw_flat_end = tk.BooleanVar(
+        value=bool(config.get("trading_window_flatten_at_end", False))
+    )
+    var_mt_enable = tk.BooleanVar(
+        value=bool(config.get("enable_max_trades_per_day", False))
+    )
+    var_mt_max = tk.StringVar(
+        value=str(
+            _clamp_max_trades_per_day(config.get("max_trades_per_day", 5))
+        )
+    )
 
     var_alarms_only = tk.BooleanVar(
         value=config.get("alarms_only_mode", False)
@@ -31953,6 +35527,12 @@ def show_preflight_window(
     var_ignore_preexisting = tk.BooleanVar(
         value=bool(config.get("ignore_preexisting_positions", True))
     )
+    var_confirm_quit_lockout = tk.BooleanVar(
+        value=bool(config.get("confirm_quit_during_lockout", True))
+    )
+    _sync_pf_confirm_quit_var_fn = lambda v: var_confirm_quit_lockout.set(
+        bool(v)
+    )
     _ignore_prepos_guard = {"suppress": False}
     _preexisting_state = {
         "broker": None,
@@ -31967,6 +35547,9 @@ def show_preflight_window(
     btn_review_ignored = None
     btn_commit_today_pill = None
     btn_done_today_pill = None
+    btn_preset_menu = None
+    btn_session_pacing = None
+    lbl_session_pacing = None
     var_reanchor = tk.BooleanVar(value=False)
     var_revert_baseline = tk.BooleanVar(value=False)
     var_revert_done_today = tk.BooleanVar(value=False)
@@ -32163,6 +35746,13 @@ def show_preflight_window(
             pass
 
     var_mute_all_audio.trace_add("write", _on_toggle_mute_all_audio)
+    var_alarm_volume = tk.StringVar(
+        value=str(
+            _clamp_alarm_volume_pct(
+                config.get("alarm_volume_pct", DEFAULT_ALARM_VOLUME_PCT)
+            )
+        )
+    )
     var_voice_cues = tk.BooleanVar(
         value=config.get("enable_voice_cues", True)
     )
@@ -32535,6 +36125,16 @@ def show_preflight_window(
         allow_key_edit = (not in_tr_lk) or (
             consecutive_api_failures >= 2 or api_disconnect_alerted
         )
+        ref_lbl_probe = tk.Label(
+            base_sub_lbl,
+            text="H",
+            font=("Arial", 9, "bold"),
+            bd=0,
+            padx=0,
+            pady=0,
+        )
+        sib_req_h = max(14, int(ref_lbl_probe.winfo_reqheight()))
+        ref_lbl_probe.destroy()
 
         def _populate_span_row(row_parent, row_items):
             for span_item in row_items:
@@ -32555,18 +36155,32 @@ def show_preflight_window(
                 is_pulsed = bool(act_key and act_key in pulse_keys)
                 eff_fg = "#ffffff" if is_pulsed else seg_col
                 eff_bg = "#0284c7" if is_pulsed else "#131922"
-                lbl = tk.Label(
-                    row_parent,
-                    text=seg_txt,
-                    font=("Arial", 9, "bold"),
-                    fg=eff_fg,
-                    bg=eff_bg,
-                    bd=0,
-                    padx=4 if is_pulsed else 0,
-                    pady=0,
-                    anchor="w",
-                    cursor="hand2" if is_clickable else "arrow",
-                )
+                if (not is_clickable) and _has_astral_emoji(seg_txt):
+                    lbl = AlignedEmojiLabel(
+                        row_parent,
+                        text=seg_txt,
+                        font=("Arial", 9, "bold"),
+                        fg=eff_fg,
+                        bg=eff_bg,
+                        padx=4 if is_pulsed else 0,
+                        pady=0,
+                        anchor="w",
+                        cursor="arrow",
+                        fixed_height=sib_req_h,
+                    )
+                else:
+                    lbl = tk.Label(
+                        row_parent,
+                        text=seg_txt,
+                        font=("Arial", 9, "bold"),
+                        fg=eff_fg,
+                        bg=eff_bg,
+                        bd=0,
+                        padx=4 if is_pulsed else 0,
+                        pady=0,
+                        anchor="w",
+                        cursor="hand2" if is_clickable else "arrow",
+                    )
                 lbl.pack(side="left")
                 if is_clickable:
                     lbl.bind(
@@ -32664,6 +36278,31 @@ def show_preflight_window(
             is_only_in_trade_locked()
             or is_committed_for_today()
         )
+
+    def _is_quit_confirm_tamper_locked():
+        """Prevents disabling `confirm_quit_during_lockout` (`True -> False`)
+        while in an active trade, Committed for Today, on an active Tilt Streak,
+        or in an active Daily Breach / Cooldown lockout."""
+        if not bool(config.get("confirm_quit_during_lockout", True)):
+            return False
+        if is_in_trade_tamper_locked() or is_tilt_streak_tamper_locked():
+            return True
+        if (
+            not is_demo_mode_active()
+            and str(var_broker.get() or "").upper() != "DEMO"
+        ):
+            if cooldown_active or (
+                float(config.get("active_cooldown_end_epoch", 0.0) or 0.0)
+                > time.time()
+            ):
+                return True
+            if is_locked_down and not (
+                done_for_today
+                and str(active_breach_source or "").strip().upper()
+                == "DONE_RESTORE"
+            ):
+                return True
+        return False
 
     def _render_card3_telemetry_live(force=False):
         if base_sub_lbl is None:
@@ -33249,6 +36888,11 @@ def show_preflight_window(
                         _acct_sw_id = acct_id
 
                         def _bg_acct_switch_sync():
+                            sw_snap = None
+                            sw_has_fills_today = None
+                            sw_prefetched_fills = None
+                            sw_prefetched_closing = None
+                            sw_prefetched_win = None
                             try:
                                 if (
                                     active_adapter is not _acct_sw_ad
@@ -33262,12 +36906,15 @@ def show_preflight_window(
                                     and sw_snap[0] > 0
                                     and get_adapter_epoch() == _acct_sw_ep
                                 ):
+                                    sw_has_fills_today = None
                                     if _is_untouched_fee_drift_candidate(
                                         sw_snap[0], sw_snap[1], adapter_override=_acct_sw_ad
                                     ) and hasattr(
                                         _acct_sw_ad, "has_any_filled_orders_today"
                                     ):
-                                        _acct_sw_ad.has_any_filled_orders_today()
+                                        sw_has_fills_today = bool(
+                                            _acct_sw_ad.has_any_filled_orders_today()
+                                        )
                                     sw_prefetched_fills = None
                                     sw_prefetched_closing = None
                                     sw_prefetched_win = None
@@ -33335,11 +36982,14 @@ def show_preflight_window(
                                             )
                             except Exception:
                                 sw_snap = None
+                                sw_has_fills_today = None
                                 sw_prefetched_fills = None
                                 sw_prefetched_closing = None
                                 sw_prefetched_win = None
 
-                            def _apply_acct_sw_on_ui():
+                            def _apply_acct_sw_on_ui(
+                                sw_has_fills_today=sw_has_fills_today,
+                            ):
                                 global _initial_positions_verified, current_is_flat
                                 if pf_timer_state.get("closing"):
                                     return
@@ -33367,7 +37017,10 @@ def show_preflight_window(
                                     current_is_flat = bool(s_fl)
                                     if s_fl:
                                         if not _maybe_absorb_untouched_flat_fee_drift(
-                                            s_eq, True
+                                            s_eq,
+                                            True,
+                                            prefetched_has_fills=sw_has_fills_today,
+                                            allow_network=False,
                                         ):
                                             _reconcile_off_session_activity(
                                                 s_eq,
@@ -33559,10 +37212,10 @@ def show_preflight_window(
             hdr_title = "▶  ⚡ NEW POSITION(S) FOUND TODAY — DAYTRADE OR SWING?"
             hdr_fg = "#38bdf8"
         elif all_tags:
-            hdr_title = "▶  🛡️ PRE-EXISTING POSITIONS DETECTED IN ACCOUNT"
+            hdr_title = "▶  PRE-EXISTING POSITIONS DETECTED IN ACCOUNT"
             hdr_fg = "#4ec994"
         else:
-            hdr_title = "▶  🛡️ PRE-EXISTING & IGNORED POSITIONS MANAGER"
+            hdr_title = "▶  PRE-EXISTING & IGNORED POSITIONS MANAGER"
             hdr_fg = "#4ec994"
 
         tk.Label(
@@ -33607,7 +37260,7 @@ def show_preflight_window(
             sub_txt = (
                 f"Detected {len(new_today_tags)} new position{'s' if len(new_today_tags) != 1 else ''} "
                 f"({', '.join(new_today_tags[:3])}) opened since your session started today.\n"
-                "New positions default to ⚡ TRACK AS DAYTRADE, while your earlier swing positions stay 🛡️ IGNORED."
+                "New positions default to ⚡ Track (Daytrade), while your earlier swing positions stay ✓ Ignored (Swing)."
             )
         else:
             sub_txt = (
@@ -33639,6 +37292,8 @@ def show_preflight_window(
             glow_on=True,
         ).pack(side="left", fill="y")
 
+        cvs = None
+        cvs_win_id = None
         if len(all_tags) > 6:
             scroll_wrap = tk.Frame(list_outer, bg="#131922")
             scroll_wrap.pack(side="left", fill="both", expand=True)
@@ -33647,7 +37302,7 @@ def show_preflight_window(
                 bg="#131922",
                 bd=0,
                 highlightthickness=0,
-                width=740,
+                width=780,
                 height=264,
             )
             sb = tk.Scrollbar(
@@ -33658,7 +37313,9 @@ def show_preflight_window(
                 "<Configure>",
                 lambda _e: cvs.configure(scrollregion=cvs.bbox("all")),
             )
-            cvs.create_window((0, 0), window=list_frame, anchor="nw", width=740)
+            cvs_win_id = cvs.create_window(
+                (0, 0), window=list_frame, anchor="nw", width=780
+            )
             cvs.configure(yscrollcommand=sb.set)
             cvs.pack(side="left", fill="both", expand=True)
             sb.pack(side="right", fill="y")
@@ -33710,6 +37367,160 @@ def show_preflight_window(
                 r_f = tk.Frame(list_frame, bg="#131922")
                 r_f.pack(fill="x", pady=2)
 
+                def _make_row_toggle(t_var):
+                    if read_only:
+                        btn_ro = make_stadium_button(
+                            r_f,
+                            text="🔒 Ignored (Swing)",
+                            font=("Arial", 9, "bold"),
+                            fill_color="#0d2e22",
+                            fill_top_color="#144332",
+                            border_color="#10b981",
+                            fg="#6ee7b7",
+                            disabledforeground="#6ee7b7",
+                            canvas_bg="#131922",
+                            width=192,
+                            height=28,
+                            auto_width=False,
+                            state="disabled",
+                        )
+                        btn_ro.pack(side="right", padx=(14, 0))
+
+                        def _sync_ro(*_):
+                            if t_var.get():
+                                btn_ro.config(
+                                    text="🔒 Ignored (Swing)",
+                                    fill_color="#0d2e22",
+                                    fill_top_color="#144332",
+                                    border_color="#10b981",
+                                    fg="#6ee7b7",
+                                    disabledforeground="#6ee7b7",
+                                    state="disabled",
+                                )
+                            else:
+                                btn_ro.config(
+                                    text="🔒 Tracked Daytrade",
+                                    fill_color="#33220c",
+                                    fill_top_color="#473010",
+                                    border_color="#f59e0b",
+                                    fg="#fde68a",
+                                    disabledforeground="#fde68a",
+                                    state="disabled",
+                                )
+                            _update_summary_strip()
+
+                        t_var.trace_add("write", _sync_ro)
+                        return _sync_ro
+
+                    seg_box = tk.Frame(
+                        r_f,
+                        bg="#0b0f16",
+                        bd=0,
+                        highlightthickness=1,
+                        highlightbackground="#243142",
+                        padx=2,
+                        pady=2,
+                    )
+                    seg_box.pack(side="right", padx=(14, 0))
+
+                    btn_seg_ig = make_stadium_button(
+                        seg_box,
+                        text="✓ Ignore (Swing)",
+                        font=("Arial", 8, "bold"),
+                        fill_color="#0d3b28",
+                        fill_top_color="#145338",
+                        border_color="#10b981",
+                        hover_fill="#114b33",
+                        hover_fill_top="#196646",
+                        hover_border="#34d399",
+                        fg="#ecfdf5",
+                        canvas_bg="#0b0f16",
+                        width=120,
+                        height=25,
+                        pad_x=14,
+                        corner_radius=5,
+                        reserve_texts=("✓ Ignore (Swing)", "Ignore (Swing)"),
+                        command=lambda: (
+                            t_var.set(True) if not bool(t_var.get()) else None
+                        ),
+                    )
+                    btn_seg_ig.pack(side="left", padx=(0, 3))
+
+                    btn_seg_tr = make_stadium_button(
+                        seg_box,
+                        text="Track (Daytrade)",
+                        font=("Arial", 8, "bold"),
+                        fill_color="#11161f",
+                        fill_top_color="#141a24",
+                        border_color="#1e293b",
+                        hover_fill="#162334",
+                        hover_fill_top="#1d2f45",
+                        hover_border="#38bdf8",
+                        fg="#7f8fa3",
+                        canvas_bg="#0b0f16",
+                        width=126,
+                        height=25,
+                        pad_x=14,
+                        corner_radius=5,
+                        reserve_texts=("✓ Track (Daytrade)", "Track (Daytrade)"),
+                        command=lambda: (
+                            t_var.set(False) if bool(t_var.get()) else None
+                        ),
+                    )
+                    btn_seg_tr.pack(side="left")
+
+                    def _sync_seg(*_):
+                        is_ig = bool(t_var.get())
+                        if is_ig:
+                            btn_seg_ig.config(
+                                text="✓ Ignore (Swing)",
+                                fill_color="#0d3b28",
+                                fill_top_color="#145338",
+                                border_color="#10b981",
+                                hover_fill="#114b33",
+                                hover_fill_top="#196646",
+                                hover_border="#34d399",
+                                fg="#ecfdf5",
+                            )
+                            btn_seg_tr.config(
+                                text="Track (Daytrade)",
+                                fill_color="#11161f",
+                                fill_top_color="#141a24",
+                                border_color="#1e293b",
+                                hover_fill="#162334",
+                                hover_fill_top="#1d2f45",
+                                hover_border="#38bdf8",
+                                fg="#7f8fa3",
+                            )
+                        else:
+                            btn_seg_ig.config(
+                                text="Ignore (Swing)",
+                                fill_color="#11161f",
+                                fill_top_color="#141a24",
+                                border_color="#1e293b",
+                                hover_fill="#142921",
+                                hover_fill_top="#1b382d",
+                                hover_border="#10b981",
+                                fg="#7f8fa3",
+                            )
+                            btn_seg_tr.config(
+                                text="✓ Track (Daytrade)",
+                                fill_color="#0f2942",
+                                fill_top_color="#163a5c",
+                                border_color="#38bdf8",
+                                hover_fill="#133454",
+                                hover_fill_top="#1c4770",
+                                hover_border="#7dd3fc",
+                                fg="#ffffff",
+                            )
+                        _update_summary_strip()
+
+                    t_var.trace_add("write", _sync_seg)
+                    return _sync_seg
+
+                row_sync = _make_row_toggle(rv)
+                r_f._sync_fn = row_sync
+
                 left_info = tk.Frame(r_f, bg="#131922")
                 left_info.pack(side="left", fill="x", expand=True)
 
@@ -33745,7 +37556,7 @@ def show_preflight_window(
                     )
                 elif tag in init_tags and not is_rezero:
                     b_txt, b_fg, b_bg = (
-                        "🛡️ ALREADY IGNORED (SWING)",
+                        "✓ ALREADY IGNORED (SWING)",
                         "#6ee7b7",
                         "#132a22",
                     )
@@ -33809,79 +37620,6 @@ def show_preflight_window(
                         bg="#131922",
                     ).pack(side="left")
 
-                def _make_row_toggle(t_var):
-                    btn = make_stadium_button(
-                        r_f,
-                        text="🛡️ IGNORE (Swing / Hold)",
-                        font=("Arial", 9, "bold"),
-                        fill_color="#0d2e22",
-                        fill_top_color="#144332",
-                        border_color="#10b981",
-                        hover_fill="#113b2c",
-                        hover_fill_top="#19543f",
-                        hover_border="#34d399",
-                        fg="#6ee7b7",
-                        canvas_bg="#131922",
-                        width=226,
-                        height=30,
-                        auto_width=False,
-                        command=lambda: (
-                            None
-                            if read_only
-                            else t_var.set(not bool(t_var.get()))
-                        ),
-                    )
-                    btn.pack(side="right", padx=(14, 0))
-
-                    def _sync_btn(*_):
-                        if t_var.get():
-                            btn.config(
-                                text=(
-                                    "🔒 IGNORED (Swing / Hold)"
-                                    if read_only
-                                    else "🛡️ IGNORE (Swing / Hold)"
-                                ),
-                                fill_color="#0d2e22",
-                                fill_top_color="#144332",
-                                border_color="#10b981",
-                                hover_fill="#113b2c",
-                                hover_fill_top="#19543f",
-                                hover_border="#34d399",
-                                fg="#6ee7b7",
-                                disabledforeground="#6ee7b7",
-                                state="disabled" if read_only else "normal",
-                            )
-                        else:
-                            btn.config(
-                                text=(
-                                    "🔒 TRACKED DAYTRADE"
-                                    if read_only
-                                    else "⚡ TRACK AS DAYTRADE"
-                                ),
-                                fill_color="#33220c" if read_only else "#0f213a",
-                                fill_top_color=(
-                                    "#473010" if read_only else "#163052"
-                                ),
-                                border_color=(
-                                    "#f59e0b" if read_only else "#38bdf8"
-                                ),
-                                hover_fill="#132a48",
-                                hover_fill_top="#1c3b63",
-                                hover_border="#7dd3fc",
-                                fg="#fde68a" if read_only else "#ffffff",
-                                disabledforeground=(
-                                    "#fde68a" if read_only else "#ffffff"
-                                ),
-                                state="disabled" if read_only else "normal",
-                            )
-                        _update_summary_strip()
-
-                    t_var.trace_add("write", _sync_btn)
-                    return _sync_btn
-
-                row_sync = _make_row_toggle(rv)
-                r_f._sync_fn = row_sync
-
         summary_lbl = tk.Label(
             dlg,
             text="",
@@ -33897,7 +37635,7 @@ def show_preflight_window(
         def _update_summary_strip():
             if not row_vars:
                 summary_lbl.config(
-                    text="🛡️ 0 Pre-Existing Positions Currently Open",
+                    text="0 Pre-Existing Positions Currently Open",
                     fg="#94a3b8",
                 )
                 return
@@ -33905,7 +37643,7 @@ def show_preflight_window(
             tr_c = len(row_vars) - ig_c
             summary_lbl.config(
                 text=(
-                    f"Selection Summary:   🛡️ {ig_c} Ignored ($0.00 Daytrade Impact, Never Auto-Flattened)   ·   "
+                    f"Selection Summary:   ✓ {ig_c} Ignored ($0.00 Daytrade Impact, Never Auto-Flattened)   ·   "
                     f"⚡ {tr_c} Tracked as Active Daytrade{'s' if tr_c != 1 else ''}"
                 ),
                 fg="#6ee7b7" if ig_c > 0 else "#7dd3fc",
@@ -33915,6 +37653,11 @@ def show_preflight_window(
             if hasattr(w_child, "_sync_fn"):
                 w_child._sync_fn()
         _update_summary_strip()
+        if cvs is not None and cvs_win_id is not None:
+            list_frame.update_idletasks()
+            req_lw = max(780, int(list_frame.winfo_reqwidth()))
+            cvs.configure(width=req_lw)
+            cvs.itemconfigure(cvs_win_id, width=req_lw)
 
         rules_box = tk.Frame(
             dlg,
@@ -33929,7 +37672,7 @@ def show_preflight_window(
         tk.Label(
             rules_box,
             text=(
-                "• 🛡️ Ignored Ticker Rule: Ignoring a swing ticker excludes ALL shares, options, and working orders on that ticker symbol\n"
+                "• ✓ Ignored Ticker Rule: Ignoring a swing ticker excludes ALL shares, options, and working orders on that ticker symbol\n"
                 "  for the rest of the session ($0.00 daytrade PnL impact, never locks Settings/Close, and skipped by Auto-Flatten).\n"
                 "• ⚡ Tracked Daytrade Rule: Monitored live for Open PnL, Daily Stop, and Auto-Flatten (starting at $0.00 Realized PnL)."
             ),
@@ -34620,6 +38363,8 @@ def show_preflight_window(
                 and (parent is not None or _preexisting_state.get("had_saved", False))
             ):
                 save_session_state()
+            hide_all_tooltips()
+            _stop_control_pulse()
             broker_reconfig_in_progress = True
             try:
                 new_ad = connect_broker_adapter(
@@ -34645,21 +38390,29 @@ def show_preflight_window(
                         refresh_baseline_preview(force_restore=True)
                     if chosen == "DEMO":
                         ignored_positions.clear()
-                        if default_status_lbl is not None:
-                            default_status_lbl.config(
-                                text=(
-                                    "🧪 Demo Simulator Mode active ($25,000 paper sandbox) — Demo Pad opened! Adjust rules or click 'APPLY >>'."
-                                    if parent is not None
-                                    else "🧪 Demo Simulator Mode selected ($25,000 paper sandbox) — click 'LAUNCH DEMO SIMULATOR >>' or '🧪 Launch & Pad' below."
-                                ),
-                                fg="#c4b5fd",
-                            )
-                    elif outgoing_ad is not None and outgoing_ad.name == "DEMO":
-                        if default_status_lbl is not None:
-                            default_status_lbl.config(
-                                text=f"✓ Switched back to live {chosen} account — Demo sandbox state cleared.",
-                                fg="#34d399",
-                            )
+                        _set_pf_status_notice(
+                            "🧪 Demo Simulator Mode active ($25,000 paper sandbox) — Demo Pad opened! Adjust rules or click 'APPLY >>'."
+                            if parent is not None
+                            else "🧪 Demo Simulator Mode selected ($25,000 paper sandbox) — click 'LAUNCH DEMO SIMULATOR >>' or '🧪 Launch & Pad' below.",
+                            "#c4b5fd",
+                            kind=None,
+                        )
+                    else:
+                        _st_txt, _st_fg = format_broker_connected_status(
+                            chosen,
+                            outgoing_broker=(
+                                outgoing_ad.name if outgoing_ad is not None else None
+                            ),
+                            from_api_keys=False,
+                            token_rem_hours=(
+                                get_schwab_token_remaining_hours()
+                                if chosen == "SCHWAB"
+                                else None
+                            ),
+                            tamper_locked=is_in_trade_tamper_locked(),
+                        )
+                        _set_pf_status_notice(_st_txt, _st_fg, kind="conn_ok")
+                    _fp_hooks["schedule"]()
                     _resync_live_hud_after_preflight_switch(keep_pf_on_top=True)
                     if (
                         chosen == "DEMO"
@@ -34682,6 +38435,7 @@ def show_preflight_window(
                 else:
                     if active_adapter is not None:
                         var_broker.set(active_adapter.name)
+                    _refresh_stale_schwab_cancel_notice(chosen)
             finally:
                 broker_reconfig_in_progress = False
                 _sync_broker_acct_pills()
@@ -34694,7 +38448,9 @@ def show_preflight_window(
             consecutive_api_failures >= 2 or api_disconnect_alerted
         ):
             return
-        chosen = var_broker.get()
+        hide_all_tooltips()
+        _stop_control_pulse()
+        chosen = str(var_broker.get() or "SCHWAB").upper()
         broker_reconfig_in_progress = True
         try:
             new_ad = connect_broker_adapter(
@@ -34706,7 +38462,7 @@ def show_preflight_window(
                     if (
                         outgoing_edit_ad is not None
                         and outgoing_edit_ad.name == "DEMO"
-                        and str(chosen or "").upper() != "DEMO"
+                        and chosen != "DEMO"
                     ):
                         _cleanup_demo_runtime_state(
                             reset_demo_adapter=True,
@@ -34715,6 +38471,7 @@ def show_preflight_window(
                     else:
                         _bump_adapter_epoch()
                         _deferred_alarms.clear()
+                    _pf_initial_shown["needs_bg_sync"] = False
                     _initial_positions_verified = False
                     active_adapter = new_ad
                     config["active_broker"] = chosen
@@ -34722,6 +38479,26 @@ def show_preflight_window(
                     broker_reconfig_in_progress = False
                     refresh_baseline_preview(force_restore=True)
                 _resync_live_hud_after_preflight_switch(keep_pf_on_top=True)
+                _fp_hooks["schedule"]()
+                if chosen in ("SCHWAB", "WEBULL"):
+                    _st_txt, _st_fg = format_broker_connected_status(
+                        chosen,
+                        outgoing_broker=(
+                            outgoing_edit_ad.name
+                            if outgoing_edit_ad is not None
+                            else None
+                        ),
+                        from_api_keys=True,
+                        token_rem_hours=(
+                            get_schwab_token_remaining_hours()
+                            if chosen == "SCHWAB"
+                            else None
+                        ),
+                        tamper_locked=is_in_trade_tamper_locked(),
+                    )
+                    _set_pf_status_notice(_st_txt, _st_fg, kind="conn_ok")
+            else:
+                _refresh_stale_schwab_cancel_notice(chosen)
         finally:
             broker_reconfig_in_progress = False
             try:
@@ -34740,7 +38517,7 @@ def show_preflight_window(
         dlg.attributes("-topmost", True)
         dlg.grab_set()
 
-        tk.Label(
+        _make_emoji_header_label(
             dlg,
             text="📊 CUSTOMIZE HUD COLUMNS & DISPLAY ORDER",
             font=("Arial", 11, "bold"),
@@ -35195,7 +38972,7 @@ def show_preflight_window(
             bg="#0d1117",
             anchor="w",
         ).pack(side="left")
-        tk.Label(
+        _make_emoji_header_label(
             hdr_row,
             text="🔒 SAFE LOG AUTO-ATTACHED",
             font=("Arial", 8, "bold"),
@@ -35747,6 +39524,7 @@ def show_preflight_window(
         try:
             import math
             import tkinter.font as _tkfont
+            em_lift_px = _lift_text_widget_emojis(txt_box)
             base_fnt = _tkfont.Font(txt_box, font=txt_box.cget("font"))
             fnt_cache = {}
 
@@ -35799,7 +39577,8 @@ def show_preflight_window(
                 if seg_chars:
                     f_use = cur_fnt or base_fnt
                     ln_px += f_use.measure("".join(seg_chars))
-                total_y_px += max_ln_ls + sp1 + sp3 + 2
+                em_extra = em_lift_px if (em_lift_px > 0 and _has_astral_emoji(ln)) else 0
+                total_y_px += max_ln_ls + sp1 + sp3 + em_extra + 2
                 if ln_px > max_line_px:
                     max_line_px = ln_px
             req_w = max(min_w, int(math.ceil((max_line_px + 34) / char_px)))
@@ -36223,7 +40002,7 @@ def show_preflight_window(
             bg="#0d1117",
             anchor="w",
         ).pack(side="left")
-        tk.Label(
+        _make_emoji_header_label(
             hdr_row,
             text="🔒 100% BALANCE-FREE & ANONYMOUS",
             font=("Arial", 8, "bold"),
@@ -36664,7 +40443,7 @@ def show_preflight_window(
 
     btn_privacy_mode = make_stadium_button(
         top_bar,
-        text="👁 Privacy: OFF",
+        text="Privacy",
         font=("Arial", 9, "bold"),
         fill_color="#141820",
         fill_top_color="#1c212b",
@@ -36674,10 +40453,13 @@ def show_preflight_window(
         hover_border="#38bdf8",
         fg="#cbd5e1",
         canvas_bg="#11161f",
-        width=116,
+        width=108,
         height=32,
-        pad_x=18,
-        auto_width=False,
+        pad_x=16,
+        auto_width=True,
+        reserve_texts=("Privacy",),
+        toggle_state=False,
+        toggle_on_hex="#38bdf8",
         command=_toggle_privacy_mode,
     )
     btn_privacy_mode.pack(side="left", padx=(0, 6))
@@ -36685,7 +40467,8 @@ def show_preflight_window(
     def _refresh_privacy_mode_ui():
         if var_privacy_mode.get():
             btn_privacy_mode.config(
-                text="🙈 Privacy: ON",
+                text="Privacy",
+                toggle_state=True,
                 fill_color="#102a3a",
                 fill_top_color="#173a4f",
                 border_color="#38bdf8",
@@ -36696,7 +40479,8 @@ def show_preflight_window(
             )
         else:
             btn_privacy_mode.config(
-                text="👁 Privacy: OFF",
+                text="Privacy",
+                toggle_state=False,
                 fill_color="#141820",
                 fill_top_color="#1c212b",
                 border_color="#2e3746",
@@ -36733,7 +40517,107 @@ def show_preflight_window(
                 half_d[k] = round(abs(fv) * 0.5) if fv != 0 else 0.0
         return full_d, half_d
 
-    def refresh_preset_buttons_highlight(*_):
+    def _collect_ui_rule_profile_dict():
+        raw_p = {
+            "alarms_only_mode": bool(var_alarms_only.get()),
+            "enable_open_flatten": bool(var_open_flat.get()),
+            "enable_consec_loss_cooldown": bool(var_tilt_cd.get()),
+            "consec_loss_count": var_tilt_count.get(),
+            "consec_loss_window_mins": var_tilt_window.get(),
+            "enable_open_cooldown": bool(var_open_cd.get()),
+            "open_cooldown_mins": var_cd_mins.get(),
+            "enable_trading_window": bool(var_tw_enable.get()),
+            "trading_window_start": var_tw_start.get(),
+            "trading_window_end": var_tw_end.get(),
+            "trading_window_flatten_at_end": bool(var_tw_flat_end.get()),
+            "enable_max_trades_per_day": bool(var_mt_enable.get()),
+            "max_trades_per_day": var_mt_max.get(),
+            "enable_auto_flatten": bool(var_flatten.get()),
+            "enable_kill_tos": bool(var_kill_tos.get()),
+            "enable_kill_webull": bool(var_kill_wb.get()),
+            "enable_lock_os": bool(var_lock_os.get()),
+            "daily_lock_mins": var_daily_lock_mins.get(),
+            "reset_at_925": bool(var_reset925.get()),
+            "ignore_preexisting_positions": bool(var_ignore_preexisting.get()),
+            "enable_pm_warn_1": bool(var_pm_w1_on.get()),
+            "enable_pm_warn_2": bool(var_pm_w2_on.get()),
+            "enable_pm_lock": bool(var_pm_lock_on.get()),
+            "enable_t1_warn_1": bool(var_t1_w1_on.get()),
+            "enable_t1_warn_2": bool(var_t1_w2_on.get()),
+            "enable_t2": bool(var_t2_on.get()),
+            "enable_t3": bool(var_t3_on.get()),
+            "enable_t4": bool(var_t4_on.get()),
+        }
+        for dk in dollar_keys:
+            raw_p[dk] = dollar_vars[dk].get()
+        return sanitize_rule_profile_dict(raw_p)
+
+    def _does_profile_match_ui(prof_raw, ui_prof, tamper_lk):
+        prof = sanitize_rule_profile_dict(prof_raw)
+        if not isinstance(prof, dict) or not isinstance(ui_prof, dict):
+            return False
+        open_cd_lk = bool(tamper_lk and config.get("enable_open_cooldown", False))
+        ao_lk = bool(tamper_lk and not config.get("alarms_only_mode", False))
+        for k in PROFILE_RULE_KEYS:
+            if tamper_lk and k in (
+                "enable_consec_loss_cooldown",
+                "consec_loss_count",
+                "consec_loss_min_dollars",
+                "consec_win_reset_dollars",
+                "consec_loss_window_mins",
+            ):
+                continue
+            if open_cd_lk and k in ("enable_open_cooldown", "open_cooldown_mins"):
+                continue
+            if ao_lk and k == "alarms_only_mode":
+                continue
+            pv = prof.get(k)
+            uv = ui_prof.get(k)
+            if isinstance(DEFAULT_CONFIG[k], bool):
+                if bool(pv) != bool(uv):
+                    return False
+            elif k in ("consec_loss_count", "max_trades_per_day"):
+                if int(pv) != int(uv):
+                    return False
+            elif k in ("trading_window_start", "trading_window_end"):
+                if str(pv) != str(uv):
+                    return False
+            elif k in dollar_keys:
+                if abs(float(pv) - float(uv)) >= 0.5:
+                    return False
+            else:
+                if abs(float(pv) - float(uv)) >= 0.01:
+                    return False
+        return True
+
+    def _detect_active_preset_state():
+        tamper_lk = is_tilt_streak_tamper_locked()
+        saved_profs = config.get("rule_profiles")
+        if isinstance(saved_profs, dict) and saved_profs:
+            try:
+                # Ensure numeric inputs currently parse cleanly before matching a profile
+                for _check_v in (
+                    var_tilt_count,
+                    var_tilt_window,
+                    var_cd_mins,
+                    var_daily_lock_mins,
+                    var_mt_max,
+                ):
+                    if not math.isfinite(float(str(_check_v.get()).strip())):
+                        raise ValueError("bad_num")
+                for dk in dollar_keys:
+                    if not math.isfinite(float(str(dollar_vars[dk].get()).strip())):
+                        raise ValueError("bad_dollar")
+                s_chk = parse_et_time_to_minutes(var_tw_start.get(), None)
+                e_chk = parse_et_time_to_minutes(var_tw_end.get(), None)
+                if s_chk is None or e_chk is None or (e_chk - s_chk) < 5:
+                    raise ValueError("bad_tw")
+                ui_prof = _collect_ui_rule_profile_dict()
+                for p_name, p_dict in saved_profs.items():
+                    if _does_profile_match_ui(p_dict, ui_prof, tamper_lk):
+                        return ("profile", str(p_name))
+            except Exception:
+                pass
         try:
             full_d, half_d = _get_preset_target_dicts()
             curr_d = {}
@@ -36744,7 +40628,6 @@ def show_preflight_window(
                     if k in SIGNED_DOLLAR_KEYS
                     else round(abs(raw_v))
                 )
-            tamper_lk = is_tilt_streak_tamper_locked()
             cmp_keys = [
                 k
                 for k in dollar_keys
@@ -36754,78 +40637,85 @@ def show_preflight_window(
                     in ("consec_loss_min_dollars", "consec_win_reset_dollars")
                 )
             ]
-            is_full = all(abs(curr_d[k] - full_d[k]) < 0.5 for k in cmp_keys)
-            is_half = (
-                not is_full
-                and all(abs(curr_d[k] - half_d[k]) < 0.5 for k in cmp_keys)
-            )
+            if all(abs(curr_d[k] - full_d[k]) < 0.5 for k in cmp_keys):
+                return ("standard", "Standard Full Risk")
+            if all(abs(curr_d[k] - half_d[k]) < 0.5 for k in cmp_keys):
+                return ("half", "50% Low Energy")
         except Exception:
-            is_full = False
-            is_half = False
+            pass
+        return ("custom", "Custom")
 
-        if is_full:
-            btn_full_risk.config(
-                text="✓ Standard Full Risk",
-                fill_color="#0f213a",
-                fill_top_color="#163052",
-                border_color="#38bdf8",
-                hover_fill="#132a48",
-                hover_fill_top="#1c3b63",
-                hover_border="#7dd3fc",
-                fg="#ffffff",
-            )
-            btn_half_risk.config(
-                text="50% Low Energy",
-                fill_color="#141820",
-                fill_top_color="#1c212b",
-                border_color="#2e3746",
-                hover_fill="#181e28",
-                hover_fill_top="#232a36",
-                hover_border="#475569",
-                fg="#94a3b8",
-            )
-        elif is_half:
-            btn_full_risk.config(
-                text="Standard Full Risk",
-                fill_color="#141820",
-                fill_top_color="#1c212b",
-                border_color="#2e3746",
-                hover_fill="#181e28",
-                hover_fill_top="#232a36",
-                hover_border="#475569",
-                fg="#94a3b8",
-            )
-            btn_half_risk.config(
-                text="✓ 50% Low Energy",
-                fill_color="#0d2e22",
-                fill_top_color="#144332",
-                border_color="#10b981",
-                hover_fill="#113b2c",
-                hover_fill_top="#19543f",
-                hover_border="#34d399",
-                fg="#ffffff",
-            )
-        else:
-            btn_full_risk.config(
-                text="Standard Full Risk",
-                fill_color="#141820",
-                fill_top_color="#1c212b",
-                border_color="#2e3746",
-                hover_fill="#181e28",
-                hover_fill_top="#232a36",
-                hover_border="#475569",
-                fg="#94a3b8",
-            )
-            btn_half_risk.config(
-                text="50% Low Energy",
-                fill_color="#141820",
-                fill_top_color="#1c212b",
-                border_color="#2e3746",
-                hover_fill="#181e28",
-                hover_fill_top="#232a36",
-                hover_border="#475569",
-                fg="#94a3b8",
-            )
+    preset_dropdown = DarkDropdownMenu(
+        pf,
+        tearoff=0,
+        font=("Arial", 9, "bold"),
+        bg="#141820",
+        fg="#e2e8f0",
+        activebackground="#1e293b",
+        activeforeground="#ffffff",
+    )
+
+    def refresh_preset_buttons_highlight(*_):
+        if btn_preset_menu is not None:
+            try:
+                if btn_preset_menu.winfo_exists():
+                    mode_p, name_p = _detect_active_preset_state()
+                    lk_pfx = "🔒 " if is_in_trade_tamper_locked() else ""
+                    if mode_p == "profile":
+                        disp_n = (
+                            name_p
+                            if len(name_p) <= 14
+                            else (name_p[:13].rstrip() + "…")
+                        )
+                        btn_preset_menu.config(
+                            text=f"{lk_pfx}Preset: {disp_n} ✓",
+                            fill_color="#0f2537",
+                            fill_top_color="#16354d",
+                            border_color="#38bdf8",
+                            hover_fill="#133047",
+                            hover_fill_top="#1c4361",
+                            hover_border="#7dd3fc",
+                            fg="#e0f2fe",
+                            disabledforeground="#94a3b8",
+                        )
+                    elif mode_p == "standard":
+                        btn_preset_menu.config(
+                            text=f"{lk_pfx}Preset: Standard Full ✓",
+                            fill_color="#0f213a",
+                            fill_top_color="#163052",
+                            border_color="#38bdf8",
+                            hover_fill="#132a48",
+                            hover_fill_top="#1c3b63",
+                            hover_border="#7dd3fc",
+                            fg="#ffffff",
+                            disabledforeground="#94a3b8",
+                        )
+                    elif mode_p == "half":
+                        btn_preset_menu.config(
+                            text=f"{lk_pfx}Preset: 50% Low Energy ✓",
+                            fill_color="#0d2e22",
+                            fill_top_color="#144332",
+                            border_color="#10b981",
+                            hover_fill="#113b2c",
+                            hover_fill_top="#19543f",
+                            hover_border="#34d399",
+                            fg="#ffffff",
+                            disabledforeground="#94a3b8",
+                        )
+                    else:
+                        btn_preset_menu.config(
+                            text=f"{lk_pfx}Preset: Custom",
+                            fill_color="#141820",
+                            fill_top_color="#1c212b",
+                            border_color="#2e3746",
+                            hover_fill="#181e28",
+                            hover_fill_top="#232a36",
+                            hover_border="#475569",
+                            fg="#cbd5e1",
+                            disabledforeground="#64748b",
+                        )
+            except Exception:
+                pass
         sched_undo = _pf_undo_hooks.get("schedule")
         if callable(sched_undo):
             sched_undo()
@@ -36896,74 +40786,698 @@ def show_preflight_window(
                 fg="#5dade2"
             )
 
-    btn_half_risk = make_stadium_button(
-        top_bar,
-        text="50% Low Energy",
-        font=("Arial", 9, "bold"),
-        fill_color="#141820",
-        fill_top_color="#1c212b",
-        border_color="#2e3746",
-        hover_fill="#181e28",
-        hover_fill_top="#232a36",
-        hover_border="#475569",
-        fg="#94a3b8",
-        canvas_bg="#11161f",
-        width=122,
-        height=32,
-        pad_x=22,
-        reserve_texts=("50% Low Energy", "✓ 50% Low Energy"),
-        command=apply_half_risk_preset,
-    )
-    btn_half_risk.pack(side="right", padx=(3, 0))
-    attach_tooltip(
-        btn_half_risk,
-        "Cuts all dollar risk thresholds, warning alarms, and tier triggers in half (50%)\n"
-        "relative to your saved Default settings (or Factory Defaults if none saved yet).\n"
-        "Ideal for choppy markets, B-setup days, or low-energy sessions."
-    )
+    def apply_named_rule_profile(prof_name):
+        if is_in_trade_tamper_locked():
+            return False
+        saved_profs = config.get("rule_profiles")
+        if not isinstance(saved_profs, dict) or prof_name not in saved_profs:
+            return False
+        prof = sanitize_rule_profile_dict(saved_profs.get(prof_name))
+        if not isinstance(prof, dict):
+            return False
+        tamper_lk = is_tilt_streak_tamper_locked()
+        open_cd_lk = bool(tamper_lk and config.get("enable_open_cooldown", False))
+        ao_lk = bool(tamper_lk and not config.get("alarms_only_mode", False))
+        prev_ao = bool(var_alarms_only.get())
 
-    btn_full_risk = make_stadium_button(
+        _tilt_cd_popup_guard["suppress"] = True
+        _opt_waiver_guard["suppress"] = True
+        _ignore_prepos_guard["suppress"] = True
+        try:
+            if not ao_lk:
+                var_alarms_only.set(bool(prof["alarms_only_mode"]))
+            var_open_flat.set(bool(prof["enable_open_flatten"]))
+            if not tamper_lk:
+                var_tilt_cd.set(bool(prof["enable_consec_loss_cooldown"]))
+                var_tilt_count.set(str(int(prof["consec_loss_count"])))
+                var_tilt_window.set(f"{float(prof['consec_loss_window_mins']):g}")
+            if not open_cd_lk:
+                var_open_cd.set(bool(prof["enable_open_cooldown"]))
+                var_cd_mins.set(f"{float(prof['open_cooldown_mins']):g}")
+            var_tw_enable.set(bool(prof["enable_trading_window"]))
+            var_tw_start.set(str(prof["trading_window_start"]))
+            var_tw_end.set(str(prof["trading_window_end"]))
+            var_tw_flat_end.set(bool(prof["trading_window_flatten_at_end"]))
+            var_mt_enable.set(bool(prof["enable_max_trades_per_day"]))
+            var_mt_max.set(str(int(prof["max_trades_per_day"])))
+            # Note: var_flatten_options is intentionally excluded from profiles
+            var_flatten.set(bool(prof["enable_auto_flatten"]))
+            var_kill_tos.set(bool(prof["enable_kill_tos"]))
+            var_kill_wb.set(bool(prof["enable_kill_webull"]))
+            var_lock_os.set(bool(prof["enable_lock_os"]))
+            var_daily_lock_mins.set(f"{float(prof['daily_lock_mins']):g}")
+            var_reset925.set(bool(prof["reset_at_925"]))
+            if bool(var_ignore_preexisting.get()) != bool(
+                prof["ignore_preexisting_positions"]
+            ):
+                var_ignore_preexisting.set(
+                    bool(prof["ignore_preexisting_positions"])
+                )
+            var_pm_w1_on.set(bool(prof["enable_pm_warn_1"]))
+            var_pm_w2_on.set(bool(prof["enable_pm_warn_2"]))
+            var_pm_lock_on.set(bool(prof["enable_pm_lock"]))
+            var_t1_w1_on.set(bool(prof["enable_t1_warn_1"]))
+            var_t1_w2_on.set(bool(prof["enable_t1_warn_2"]))
+            var_t2_on.set(bool(prof["enable_t2"]))
+            var_t3_on.set(bool(prof["enable_t3"]))
+            var_t4_on.set(bool(prof["enable_t4"]))
+            for dk in dollar_keys:
+                if tamper_lk and dk in (
+                    "consec_loss_min_dollars",
+                    "consec_win_reset_dollars",
+                ):
+                    continue
+                dollar_vars[dk].set(_fmt_ui_dollar(dk, prof[dk]))
+        finally:
+            _ignore_prepos_guard["suppress"] = False
+            _opt_waiver_guard["suppress"] = False
+            _tilt_cd_popup_guard["suppress"] = False
+
+        _sync_prev_toggle_state()
+        _refresh_dynamic_stop_box_colors()
+        refresh_smart_dimming()
+        refresh_preset_buttons_highlight()
+        ref_undo = _pf_undo_hooks.get("refresh")
+        if callable(ref_undo):
+            ref_undo()
+        if default_status_lbl is not None:
+            now_ao = bool(var_alarms_only.get())
+            ao_note = (
+                " · 🔔 Alarms Only ON"
+                if (now_ao and not prev_ao)
+                else (" · Enforcement ON" if (prev_ao and not now_ao) else "")
+            )
+            lk_note = (
+                " (🔒 Active Loss Streak settings stayed locked)"
+                if tamper_lk
+                else ""
+            )
+            undo_hint = (
+                " · ↺ Undo Edits to go back"
+                if callable(_pf_undo_hooks.get("is_dirty"))
+                and _pf_undo_hooks["is_dirty"]()
+                else ""
+            )
+            default_status_lbl.config(
+                text=f"✓ Profile '{prof_name}' loaded{ao_note} — not saved yet{undo_hint}{lk_note}.",
+                fg="#7dd3fc",
+            )
+        return True
+
+    def _summarize_rule_profile_one_line(prof_raw):
+        p = sanitize_rule_profile_dict(prof_raw)
+        if not isinstance(p, dict):
+            return ""
+        parts = [
+            f"RTH -${int(round(abs(float(p['t1_max_loss'])))):,}",
+            f"Ext -${int(round(abs(float(p['pm_max_loss'])))):,}",
+        ]
+        if p.get("enable_open_flatten"):
+            parts.append(f"Open -${int(round(abs(float(p['open_max_loss'])))):,}")
+        if p.get("enable_trading_window"):
+            sm, em, _, _ = normalize_trading_window_pair(
+                p.get("trading_window_start"), p.get("trading_window_end")
+            )
+            parts.append(f"{format_trading_window_compact(sm, em)} ET")
+        if p.get("enable_max_trades_per_day"):
+            parts.append(f"Max {int(p['max_trades_per_day'])}T")
+        if p.get("alarms_only_mode"):
+            parts.append("Alarms Only")
+        return " · ".join(parts)
+
+    def open_rule_profiles_dialog():
+        hide_all_tooltips()
+        _stop_control_pulse()
+        if pf_timer_state.get("closing") or not pf.winfo_exists():
+            return
+        if is_in_trade_tamper_locked():
+            return
+
+        dlg = tk.Toplevel(pf)
+        dlg.withdraw()
+        if os.path.exists(ICON_PATH):
+            try:
+                dlg.iconbitmap(ICON_PATH)
+            except Exception:
+                pass
+        apply_dark_title_bar(dlg)
+        dlg.title("PnL Enforcer — Named Rule Profiles")
+        dlg.configure(bg="#0d1117", padx=24, pady=20)
+        dlg.resizable(False, False)
+        dlg.attributes("-topmost", True)
+        dlg.transient(pf)
+
+        def _close_prof_dlg(_ev=None):
+            _restore_pf_modal_focus(dlg)
+
+        dlg.protocol("WM_DELETE_WINDOW", _close_prof_dlg)
+        dlg.bind("<Escape>", _close_prof_dlg)
+
+        hdr_row = tk.Frame(dlg, bg="#0d1117")
+        hdr_row.pack(fill="x", pady=(0, 4))
+        tk.Label(
+            hdr_row,
+            text="▶  NAMED RULE PROFILES",
+            font=("Arial", 12, "bold"),
+            fg="#7dd3fc",
+            bg="#0d1117",
+            anchor="w",
+        ).pack(side="left")
+        lbl_prof_count = tk.Label(
+            hdr_row,
+            text="",
+            font=("Arial", 8, "bold"),
+            fg="#bae6fd",
+            bg="#162231",
+            padx=8,
+            pady=3,
+        )
+        lbl_prof_count.pack(side="right", padx=(12, 0))
+
+        tk.Label(
+            dlg,
+            text="Save your current Pre-Flight rules under a custom name (e.g. Fed Day, Small Size, Friday Chop) for 1-click recall:",
+            font=("Arial", 9, "bold"),
+            fg="#94a3b8",
+            bg="#0d1117",
+            anchor="w",
+        ).pack(fill="x", pady=(0, 10))
+
+        save_outer = tk.Frame(
+            dlg,
+            bg="#131922",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground="#243040",
+        )
+        save_outer.pack(fill="x", pady=(0, 12))
+        NeonBarCanvas(
+            save_outer, core_color="#38bdf8", card_bg="#131922", glow_on=True
+        ).pack(side="left", fill="y")
+        save_card = tk.Frame(save_outer, bg="#131922", padx=16, pady=12)
+        save_card.pack(side="left", fill="both", expand=True)
+
+        tk.Label(
+            save_card,
+            text="SAVE CURRENT SCREEN AS PROFILE",
+            font=("Arial", 9, "bold"),
+            fg="#7dd3fc",
+            bg="#131922",
+            anchor="w",
+        ).pack(fill="x", pady=(0, 6))
+
+        cur_mode_init, cur_name_init = _detect_active_preset_state()
+        var_prof_name = tk.StringVar(
+            value=cur_name_init if cur_mode_init == "profile" else ""
+        )
+
+        inp_row = tk.Frame(save_card, bg="#131922")
+        inp_row.pack(fill="x")
+        tk.Label(
+            inp_row,
+            text="Profile Name:",
+            font=("Arial", 10, "bold"),
+            fg="#cbd5e1",
+            bg="#131922",
+        ).pack(side="left", padx=(0, 8))
+        ent_prof_name = tk.Entry(
+            inp_row,
+            textvariable=var_prof_name,
+            font=("Segoe UI", 10, "bold"),
+            width=24,
+            bg="#132333",
+            fg="#f1f5f9",
+            insertbackground="#f1f5f9",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground="#2e526e",
+            highlightcolor="#38bdf8",
+        )
+        ent_prof_name.pack(side="left", ipady=4, padx=(0, 10))
+
+        lbl_prof_msg = tk.Label(
+            save_card,
+            text="",
+            font=("Arial", 9, "bold"),
+            fg="#58d68d",
+            bg="#131922",
+            anchor="w",
+        )
+
+        chip_row = tk.Frame(save_card, bg="#131922")
+        chip_row.pack(fill="x", pady=(8, 0))
+        tk.Label(
+            chip_row,
+            text="Quick Names:",
+            font=("Arial", 8, "bold"),
+            fg="#64748b",
+            bg="#131922",
+        ).pack(side="left", padx=(0, 6))
+        for _qn in ("Fed Day", "Small Size", "Friday Chop", "A+ Trend"):
+            make_stadium_button(
+                chip_row,
+                text=_qn,
+                font=("Arial", 8, "bold"),
+                fill_color="#141820",
+                fill_top_color="#1c212b",
+                border_color="#2e3746",
+                hover_fill="#182230",
+                hover_border="#38bdf8",
+                fg="#cbd5e1",
+                canvas_bg="#131922",
+                width=82,
+                height=22,
+                pad_x=14,
+                command=lambda n=_qn: (
+                    var_prof_name.set(n),
+                    ent_prof_name.icursor("end"),
+                ),
+            ).pack(side="left", padx=(0, 6))
+
+        lbl_prof_msg.pack(fill="x", pady=(6, 0))
+
+        list_outer = tk.Frame(
+            dlg,
+            bg="#131922",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground="#243040",
+        )
+        list_outer.pack(fill="x", pady=(0, 12))
+        list_card = tk.Frame(list_outer, bg="#131922", padx=16, pady=12)
+        list_card.pack(fill="both", expand=True)
+        tk.Label(
+            list_card,
+            text="SAVED CUSTOM PROFILES",
+            font=("Arial", 9, "bold"),
+            fg="#7dd3fc",
+            bg="#131922",
+            anchor="w",
+        ).pack(fill="x", pady=(0, 6))
+        rows_holder = tk.Frame(list_card, bg="#131922")
+        rows_holder.pack(fill="x")
+
+        def _rebuild_saved_rows():
+            for child in rows_holder.winfo_children():
+                child.destroy()
+            profs_d = config.get("rule_profiles")
+            if not isinstance(profs_d, dict):
+                profs_d = {}
+            lbl_prof_count.config(
+                text=f"{len(profs_d)} / {MAX_RULE_PROFILES} SAVED"
+            )
+            if not profs_d:
+                tk.Label(
+                    rows_holder,
+                    text="No custom profiles saved yet — type a name above and click 'Save Current Rules ✓'.",
+                    font=("Arial", 9, "bold"),
+                    fg="#64748b",
+                    bg="#131922",
+                    anchor="w",
+                    pady=8,
+                ).pack(fill="x")
+                return
+            act_m, act_n = _detect_active_preset_state()
+            for p_name, p_dict in list(profs_d.items()):
+                r_f = tk.Frame(
+                    rows_holder,
+                    bg="#0f1722",
+                    bd=0,
+                    highlightthickness=1,
+                    highlightbackground=(
+                        "#38bdf8"
+                        if (act_m == "profile" and act_n == p_name)
+                        else "#222d3d"
+                    ),
+                    padx=10,
+                    pady=6,
+                )
+                r_f.pack(fill="x", pady=3)
+                info_col = tk.Frame(r_f, bg="#0f1722")
+                info_col.pack(side="left", fill="x", expand=True)
+                nm_lbl = tk.Label(
+                    info_col,
+                    text=(
+                        f"✓ {p_name}"
+                        if (act_m == "profile" and act_n == p_name)
+                        else p_name
+                    ),
+                    font=("Arial", 10, "bold"),
+                    fg=(
+                        "#7dd3fc"
+                        if (act_m == "profile" and act_n == p_name)
+                        else "#e2e8f0"
+                    ),
+                    bg="#0f1722",
+                    anchor="w",
+                    cursor="hand2",
+                )
+                nm_lbl.pack(fill="x")
+                nm_lbl.bind(
+                    "<Button-1>",
+                    lambda _e, pn=p_name: var_prof_name.set(pn),
+                )
+                tk.Label(
+                    info_col,
+                    text=_summarize_rule_profile_one_line(p_dict),
+                    font=("Arial", 8, "bold"),
+                    fg="#94a3b8",
+                    bg="#0f1722",
+                    anchor="w",
+                ).pack(fill="x")
+
+                def _do_delete(pn=p_name):
+                    if isinstance(config.get("rule_profiles"), dict):
+                        config["rule_profiles"].pop(pn, None)
+                        save_config(config)
+                        log_event(
+                            "CONFIG",
+                            f"Deleted custom rule profile (remaining={len(config['rule_profiles'])}).",
+                        )
+                    refresh_preset_buttons_highlight()
+                    _rebuild_saved_rows()
+                    lbl_prof_msg.config(
+                        text=f"Removed profile '{pn}'.", fg="#f5b041"
+                    )
+
+                def _do_load(pn=p_name):
+                    if apply_named_rule_profile(pn):
+                        _close_prof_dlg()
+
+                make_stadium_button(
+                    r_f,
+                    text="Delete",
+                    font=("Arial", 8, "bold"),
+                    fill_color="#2a141b",
+                    border_color="#881337",
+                    hover_fill="#3f1a26",
+                    hover_border="#f43f5e",
+                    fg="#fda4af",
+                    canvas_bg="#0f1722",
+                    width=66,
+                    height=26,
+                    pad_x=12,
+                    auto_width=False,
+                    command=_do_delete,
+                ).pack(side="right", padx=(6, 0))
+                make_stadium_button(
+                    r_f,
+                    text="Load ✓",
+                    font=("Arial", 8, "bold"),
+                    fill_color="#0f2537",
+                    fill_top_color="#16354d",
+                    border_color="#38bdf8",
+                    hover_fill="#14324a",
+                    hover_border="#7dd3fc",
+                    fg="#e0f2fe",
+                    canvas_bg="#0f1722",
+                    width=74,
+                    height=26,
+                    pad_x=12,
+                    auto_width=False,
+                    command=_do_load,
+                ).pack(side="right", padx=(8, 0))
+
+        def _save_current_profile(_ev=None):
+            raw_nm = re.sub(r"\s+", " ", str(var_prof_name.get() or "")).strip()
+            if not raw_nm:
+                ent_prof_name.config(highlightbackground="#f43f5e")
+                lbl_prof_msg.config(
+                    text="Enter a profile name first (e.g. 'Fed Day' or 'Small Size').",
+                    fg="#f87171",
+                )
+                return
+            if len(raw_nm) > 28:
+                ent_prof_name.config(highlightbackground="#f43f5e")
+                lbl_prof_msg.config(
+                    text="Keep profile names to 28 characters or fewer.",
+                    fg="#f87171",
+                )
+                return
+            if raw_nm.lower() in RESERVED_PRESET_NAMES_LOWER:
+                ent_prof_name.config(highlightbackground="#f43f5e")
+                lbl_prof_msg.config(
+                    text=f"'{raw_nm}' is a built-in preset name — pick a custom name.",
+                    fg="#f87171",
+                )
+                return
+            if not _validate_preflight_numeric_inputs("saving a rule profile"):
+                return
+            s_m_chk = parse_et_time_to_minutes(var_tw_start.get(), None)
+            e_m_chk = parse_et_time_to_minutes(var_tw_end.get(), None)
+            if (
+                bool(var_tw_enable.get())
+                and (s_m_chk is None or e_m_chk is None or (e_m_chk - s_m_chk) < 5)
+            ):
+                lbl_prof_msg.config(
+                    text="Fix Session Pacing window times before saving profile.",
+                    fg="#f87171",
+                )
+                return
+            if not isinstance(config.get("rule_profiles"), dict):
+                config["rule_profiles"] = {}
+            profs_d = config["rule_profiles"]
+            existing_match = next(
+                (k for k in profs_d.keys() if k.lower() == raw_nm.lower()),
+                None,
+            )
+            if existing_match is None and len(profs_d) >= MAX_RULE_PROFILES:
+                lbl_prof_msg.config(
+                    text=f"Maximum of {MAX_RULE_PROFILES} profiles reached — delete an older profile first.",
+                    fg="#f87171",
+                )
+                return
+            if existing_match is not None and existing_match != raw_nm:
+                profs_d.pop(existing_match, None)
+            profs_d[raw_nm] = _collect_ui_rule_profile_dict()
+            save_config(config)
+            ent_prof_name.config(highlightbackground="#2e526e")
+            var_prof_name.set(raw_nm)
+            log_event(
+                "CONFIG",
+                f"Saved custom rule profile (total={len(profs_d)}).",
+            )
+            refresh_preset_buttons_highlight()
+            _rebuild_saved_rows()
+            act_verb = "Updated" if existing_match is not None else "Saved"
+            lbl_prof_msg.config(
+                text=f"✓ {act_verb} profile '{raw_nm}'! Select it anytime from Preset ▾.",
+                fg="#58d68d",
+            )
+            if default_status_lbl is not None:
+                default_status_lbl.config(
+                    text=f"✓ {act_verb} custom rule profile '{raw_nm}' in Preset ▾.",
+                    fg="#58d68d",
+                )
+
+        make_stadium_button(
+            inp_row,
+            text="Save Current Rules ✓",
+            font=("Arial", 9, "bold"),
+            fill_color="#0d3b20",
+            fill_top_color="#14532d",
+            border_color="#10b981",
+            hover_fill="#114b29",
+            hover_fill_top="#196638",
+            hover_border="#34d399",
+            fg="#ffffff",
+            canvas_bg="#131922",
+            width=168,
+            height=30,
+            pad_x=18,
+            auto_width=False,
+            command=_save_current_profile,
+        ).pack(side="right")
+        ent_prof_name.bind("<Return>", _save_current_profile)
+
+        _rebuild_saved_rows()
+
+        tk.Label(
+            dlg,
+            text=(
+                "Note: Standard Full Risk & 50% Low Energy remain pinned at the top of Preset ▾.\n"
+                "BETA Options Auto-Flatten, broker credentials, and audio/HUD preferences stay independent of rule profiles."
+            ),
+            font=("Arial", 8, "bold"),
+            fg="#64748b",
+            bg="#0d1117",
+            anchor="w",
+            justify="left",
+        ).pack(fill="x", pady=(0, 12))
+
+        foot_row = tk.Frame(dlg, bg="#0d1117")
+        foot_row.pack(fill="x")
+        make_stadium_button(
+            foot_row,
+            text="Done",
+            font=("Arial", 9, "bold"),
+            fill_color="#141820",
+            fill_top_color="#1c212b",
+            border_color="#475569",
+            hover_fill="#1e293b",
+            hover_border="#7dd3fc",
+            fg="#e2e8f0",
+            canvas_bg="#0d1117",
+            width=110,
+            height=32,
+            auto_width=False,
+            command=_close_prof_dlg,
+        ).pack(side="right")
+
+        dlg.update_idletasks()
+        center_dialog_over_parent(dlg, parent=pf)
+        dlg.deiconify()
+        dlg.grab_set()
+        try:
+            ent_prof_name.focus_set()
+            ent_prof_name.selection_range(0, "end")
+        except Exception:
+            pass
+        pf.wait_window(dlg)
+
+    def rebuild_preset_dropdown():
+        preset_dropdown.delete(0, "end")
+        act_m, act_n = _detect_active_preset_state()
+        is_std = act_m == "standard"
+        is_hlf = act_m == "half"
+        preset_dropdown.add_command(
+            label=(
+                "✓ Standard Full Risk  (100% Dollars)"
+                if is_std
+                else "   Standard Full Risk  (100% Dollars)"
+            ),
+            command=apply_standard_full_preset,
+            fg="#7dd3fc" if is_std else "#e2e8f0",
+            activeforeground="#ffffff",
+            bg="#102336" if is_std else "#141820",
+            activebg="#16324d" if is_std else "#1e293b",
+        )
+        preset_dropdown.add_command(
+            label=(
+                "✓ 50% Low Energy  (50% Dollars)"
+                if is_hlf
+                else "   50% Low Energy  (50% Dollars)"
+            ),
+            command=apply_half_risk_preset,
+            fg="#6ee7b7" if is_hlf else "#e2e8f0",
+            activeforeground="#ffffff",
+            bg="#0f2920" if is_hlf else "#141820",
+            activebg="#15392c" if is_hlf else "#1e293b",
+        )
+        profs_d = config.get("rule_profiles")
+        if isinstance(profs_d, dict) and profs_d:
+            preset_dropdown.add_separator()
+            for p_name in list(profs_d.keys()):
+                is_cur_p = act_m == "profile" and act_n == p_name
+                preset_dropdown.add_command(
+                    label=(f"✓ {p_name}" if is_cur_p else f"   {p_name}"),
+                    command=lambda pn=p_name: apply_named_rule_profile(pn),
+                    fg="#7dd3fc" if is_cur_p else "#e2e8f0",
+                    activeforeground="#ffffff",
+                    bg="#102336" if is_cur_p else "#141820",
+                    activebg="#16324d" if is_cur_p else "#1e293b",
+                )
+        preset_dropdown.add_separator()
+        preset_dropdown.add_command(
+            label="✦ + Save / Manage Profiles...",
+            command=lambda: (
+                hide_all_tooltips(),
+                pf.after_idle(open_rule_profiles_dialog),
+            ),
+            fg="#bae6fd",
+            activeforeground="#ffffff",
+            bg="#141820",
+            activebg="#1e293b",
+        )
+
+    preset_dropdown._before_popup = rebuild_preset_dropdown
+    rebuild_preset_dropdown()
+
+    btn_preset_menu = make_stadium_button(
         top_bar,
-        text="Standard Full Risk",
+        text="Preset: Standard Full ✓",
         font=("Arial", 9, "bold"),
         fill_color="#141820",
         fill_top_color="#1c212b",
         border_color="#2e3746",
         hover_fill="#181e28",
         hover_fill_top="#232a36",
-        hover_border="#475569",
-        fg="#94a3b8",
+        hover_border="#38bdf8",
+        fg="#e2e8f0",
         canvas_bg="#11161f",
-        width=142,
+        width=206,
         height=32,
         pad_x=22,
-        reserve_texts=("Standard Full Risk", "✓ Standard Full Risk"),
-        command=apply_standard_full_preset,
+        chevron="▾",
+        menu=preset_dropdown,
+        reserve_texts=(
+            "Preset: 50% Low Energy ✓",
+            "🔒 Preset: 50% Low Energy ✓",
+        ),
     )
-    btn_full_risk.pack(side="right", padx=3)
+    btn_preset_menu.pack(side="right", padx=(4, 0))
     attach_tooltip(
-        btn_full_risk,
-        "Restores 100% of your saved Default dollar thresholds\n"
-        "(or Factory Default dollar thresholds if you haven't clicked 'Save as Default' yet)."
+        btn_preset_menu,
+        "Risk Presets & Custom Named Rule Profiles:\n"
+        "• Standard Full Risk: Restores 100% of your saved Default dollar thresholds.\n"
+        "• 50% Low Energy: Cuts all dollar thresholds & triggers in half (50%) for choppy or B-setup days.\n"
+        "• Named Rule Profiles: Save & load full custom rulebooks (e.g. 'Fed Day', 'Small Size') including Session Pacing.\n"
+        "• Safety: Loading a preset stages edits on screen (click SAVE to apply) and never auto-enables BETA Options Flatten.",
     )
 
     for dv in dollar_vars.values():
         dv.trace_add("write", refresh_preset_buttons_highlight)
     refresh_preset_buttons_highlight()
 
-    tk.Label(
-        top_bar,
-        text="PRESETS:",
-        font=("Arial", 9, "bold"),
-        fg="#94a3b8",
-        bg="#11161f"
-    ).pack(side="right", padx=(4, 3))
-
     default_status_lbl = None
+    _pf_sched_state = {"sig": None, "date": "", "last_idle_txt": "", "notice": None}
     btn_restore_def = None
     btn_save_def = None
     btn_alarms_only = None
     btn_launch = None
+
+    def _set_pf_status_notice(text, fg, kind=None):
+        if default_status_lbl is None:
+            return
+        try:
+            if not default_status_lbl.winfo_exists():
+                return
+            default_status_lbl.config(text=text, fg=fg)
+            _pf_sched_state["notice"] = (
+                (text, kind, time.monotonic())
+                if kind in ("conn_ok", "conn_pending")
+                else None
+            )
+        except Exception:
+            pass
+
+    def _refresh_stale_schwab_cancel_notice(broker_name):
+        if (
+            active_adapter is not None
+            or str(broker_name or "").upper() != "SCHWAB"
+            or os.path.exists(SCHWAB_TOKEN_PATH)
+        ):
+            return
+        cur_n = _pf_sched_state.get("notice")
+        if (
+            isinstance(cur_n, tuple)
+            and len(cur_n) >= 2
+            and cur_n[1] == "conn_pending"
+            and str(cur_n[0]).startswith("🔑")
+        ):
+            try:
+                if (
+                    default_status_lbl is not None
+                    and default_status_lbl.winfo_exists()
+                    and str(default_status_lbl.cget("text")) == cur_n[0]
+                ):
+                    _set_pf_status_notice(
+                        "🔑 Schwab sign-in required — open BROKER ▾ → API Keys & Renew when ready.",
+                        "#fbbf24",
+                        kind="conn_pending",
+                    )
+            except Exception:
+                pass
 
     def _norm_pf_num(raw_s, signed=False, is_int=False):
         s = str(raw_s).strip()
@@ -36986,6 +41500,9 @@ def show_preflight_window(
         "open_flat": var_open_flat,
         "tilt_cd": var_tilt_cd,
         "open_cd": var_open_cd,
+        "tw_enable": var_tw_enable,
+        "tw_flat_end": var_tw_flat_end,
+        "mt_enable": var_mt_enable,
         "flatten": var_flatten,
         "flatten_options": var_flatten_options,
         "kill_tos": var_kill_tos,
@@ -36993,6 +41510,7 @@ def show_preflight_window(
         "lock_os": var_lock_os,
         "reset925": var_reset925,
         "ignore_preexisting": var_ignore_preexisting,
+        "confirm_quit_lockout": var_confirm_quit_lockout,
         "reanchor": var_reanchor,
         "voice_cues": var_voice_cues,
         "upside_chime": var_upside_chime,
@@ -37009,9 +41527,18 @@ def show_preflight_window(
         "tilt_count": (var_tilt_count, False, True),
         "tilt_window": (var_tilt_window, False, False),
         "cd_mins": (var_cd_mins, False, False),
+        "mt_max": (var_mt_max, False, True),
         "daily_lock_mins": (var_daily_lock_mins, False, False),
         "poll": (var_poll, False, True),
+        "alarm_volume_pct": (var_alarm_volume, False, True),
     }
+
+    def _norm_tw_undo_pair(raw_s, raw_e):
+        sm = parse_et_time_to_minutes(raw_s, None)
+        em = parse_et_time_to_minutes(raw_e, None)
+        if sm is not None and em is not None and (em - sm) >= 5:
+            return ("PAIR", format_minutes_as_hhmm(sm), format_minutes_as_hhmm(em))
+        return ("RAW", str(raw_s).strip(), str(raw_e).strip())
 
     def _collect_pf_undo_state():
         bools = {k: bool(v.get()) for k, v in _pf_undo_bool_vars.items()}
@@ -37026,9 +41553,12 @@ def show_preflight_window(
                 raw_d,
                 _norm_pf_num(raw_d, signed=(k in SIGNED_DOLLAR_KEYS), is_int=False),
             )
+        raw_tws = str(var_tw_start.get())
+        raw_twe = str(var_tw_end.get())
         return {
             "bools": bools,
             "nums": nums,
+            "tw_strings": (raw_tws, raw_twe, _norm_tw_undo_pair(raw_tws, raw_twe)),
             "tts_voice": str(var_tts_voice.get()),
             "dollars": dollars,
             "hud_columns": list(selected_hud_columns),
@@ -37048,6 +41578,7 @@ def show_preflight_window(
         tamper_lk = is_tilt_streak_tamper_locked()
         open_cd_lk = bool(tamper_lk and config.get("enable_open_cooldown", False))
         ao_lk = bool(tamper_lk and not config.get("alarms_only_mode", False))
+        quit_chk_lk = _is_quit_confirm_tamper_locked()
 
         for k, b_val in cur["bools"].items():
             if tamper_lk and k == "tilt_cd":
@@ -37055,6 +41586,8 @@ def show_preflight_window(
             if open_cd_lk and k == "open_cd":
                 continue
             if ao_lk and k == "alarms_only":
+                continue
+            if quit_chk_lk and k == "confirm_quit_lockout":
                 continue
             if b_val != snap["bools"].get(k):
                 return True
@@ -37065,6 +41598,8 @@ def show_preflight_window(
                 continue
             if norm_v != snap["nums"][k][1]:
                 return True
+        if cur["tw_strings"][2] != snap["tw_strings"][2]:
+            return True
         if cur["tts_voice"] != snap["tts_voice"]:
             return True
         for k, (_raw_d, norm_d) in cur["dollars"].items():
@@ -37146,6 +41681,7 @@ def show_preflight_window(
     _pf_undo_hooks["refresh"] = _refresh_undo_edits_btn
     _pf_undo_hooks["capture"] = _capture_pf_undo_snapshot
     _pf_undo_hooks["is_dirty"] = _has_unsaved_pf_edits
+    var_confirm_quit_lockout.trace_add("write", _schedule_undo_btn_refresh)
 
     def undo_preflight_edits():
         if is_in_trade_tamper_locked() or not _pf_undo_snapshot["ready"]:
@@ -37156,6 +41692,7 @@ def show_preflight_window(
         tamper_lk = is_tilt_streak_tamper_locked()
         open_cd_lk = bool(tamper_lk and config.get("enable_open_cooldown", False))
         ao_lk = bool(tamper_lk and not config.get("alarms_only_mode", False))
+        quit_chk_lk = _is_quit_confirm_tamper_locked()
         _pf_undo_busy["suppress"] = True
         _tilt_cd_popup_guard["suppress"] = True
         _opt_waiver_guard["suppress"] = True
@@ -37171,6 +41708,8 @@ def show_preflight_window(
                     continue
                 if open_cd_lk and k == "open_cd":
                     continue
+                if quit_chk_lk and k == "confirm_quit_lockout":
+                    continue
                 val_b = bool(snap["bools"].get(k, False))
                 if k == "flatten_options":
                     val_b = bool(val_b and is_options_waiver_verified(config))
@@ -37181,6 +41720,8 @@ def show_preflight_window(
                 if open_cd_lk and k == "cd_mins":
                     continue
                 v_obj.set(snap["nums"][k][0])
+            var_tw_start.set(snap["tw_strings"][0])
+            var_tw_end.set(snap["tw_strings"][1])
             var_tts_voice.set(snap["tts_voice"])
             selected_hud_columns.clear()
             selected_hud_columns.extend(snap["hud_columns"])
@@ -37265,6 +41806,33 @@ def show_preflight_window(
                 var_cd_mins.set(
                     f"{src.get('open_cooldown_mins', DEFAULT_CONFIG['open_cooldown_mins']):g}"
                 )
+            _, _, def_tw_s, def_tw_e = normalize_trading_window_pair(
+                src.get("trading_window_start", DEFAULT_CONFIG["trading_window_start"]),
+                src.get("trading_window_end", DEFAULT_CONFIG["trading_window_end"]),
+            )
+            var_tw_enable.set(
+                bool(src.get("enable_trading_window", DEFAULT_CONFIG["enable_trading_window"]))
+            )
+            var_tw_start.set(def_tw_s)
+            var_tw_end.set(def_tw_e)
+            var_tw_flat_end.set(
+                bool(
+                    src.get(
+                        "trading_window_flatten_at_end",
+                        DEFAULT_CONFIG["trading_window_flatten_at_end"],
+                    )
+                )
+            )
+            var_mt_enable.set(
+                bool(src.get("enable_max_trades_per_day", DEFAULT_CONFIG["enable_max_trades_per_day"]))
+            )
+            var_mt_max.set(
+                str(
+                    _clamp_max_trades_per_day(
+                        src.get("max_trades_per_day", DEFAULT_CONFIG["max_trades_per_day"])
+                    )
+                )
+            )
             if not tamper_lk:
                 var_alarms_only.set(
                     src.get("alarms_only_mode", DEFAULT_CONFIG["alarms_only_mode"])
@@ -37314,6 +41882,15 @@ def show_preflight_window(
                 var_ignore_preexisting.set(target_ig_prepos)
         finally:
             _ignore_prepos_guard["suppress"] = False
+        if not _is_quit_confirm_tamper_locked():
+            var_confirm_quit_lockout.set(
+                bool(
+                    src.get(
+                        "confirm_quit_during_lockout",
+                        DEFAULT_CONFIG["confirm_quit_during_lockout"],
+                    )
+                )
+            )
         _auto_share_guard["suppress"] = True
         try:
             restored_auto_share = bool(
@@ -37369,6 +41946,16 @@ def show_preflight_window(
                 var_mute_all_audio.set(target_mute)
         finally:
             _prefs_trace_state["suppress_user_toggle"] = False
+        var_alarm_volume.set(
+            str(
+                _clamp_alarm_volume_pct(
+                    src.get(
+                        "alarm_volume_pct",
+                        DEFAULT_CONFIG["alarm_volume_pct"],
+                    )
+                )
+            )
+        )
         var_voice_cues.set(
             src.get("enable_voice_cues", DEFAULT_CONFIG["enable_voice_cues"])
         )
@@ -37499,6 +42086,18 @@ def show_preflight_window(
                 "consec_loss_window_mins": max(0.5, abs(float(var_tilt_window.get()))),
                 "enable_open_cooldown": bool(var_open_cd.get()),
                 "open_cooldown_mins": max(0.1, abs(float(var_cd_mins.get()))),
+                "enable_trading_window": bool(var_tw_enable.get()),
+                "trading_window_start": normalize_trading_window_pair(
+                    var_tw_start.get(), var_tw_end.get()
+                )[2],
+                "trading_window_end": normalize_trading_window_pair(
+                    var_tw_start.get(), var_tw_end.get()
+                )[3],
+                "trading_window_flatten_at_end": bool(var_tw_flat_end.get()),
+                "enable_max_trades_per_day": bool(var_mt_enable.get()),
+                "max_trades_per_day": _clamp_max_trades_per_day(
+                    var_mt_max.get()
+                ),
                 "enable_auto_flatten": bool(var_flatten.get()),
                 "enable_flatten_options": bool(var_flatten_options.get()),
                 "enable_kill_tos": bool(var_kill_tos.get()),
@@ -37507,6 +42106,11 @@ def show_preflight_window(
                 "daily_lock_mins": max(0.0, abs(float(var_daily_lock_mins.get()))),
                 "reset_at_925": bool(var_reset925.get()),
                 "ignore_preexisting_positions": bool(var_ignore_preexisting.get()),
+                "confirm_quit_during_lockout": (
+                    True
+                    if _is_quit_confirm_tamper_locked()
+                    else bool(var_confirm_quit_lockout.get())
+                ),
                 "auto_share_sanitized_logs": bool(var_auto_share_logs.get()),
                 "share_anonymous_version_count": bool(
                     var_share_version_count.get()
@@ -37516,6 +42120,9 @@ def show_preflight_window(
                     var_check_updates_on_startup.get()
                 ),
                 "mute_all_audio": bool(var_mute_all_audio.get()),
+                "alarm_volume_pct": _clamp_alarm_volume_pct(
+                    var_alarm_volume.get()
+                ),
                 "enable_voice_cues": bool(var_voice_cues.get()),
                 "tts_voice": TTS_LABEL_TO_ID.get(var_tts_voice.get(), "Zira"),
                 "enable_upside_chime": bool(var_upside_chime.get()),
@@ -37566,7 +42173,9 @@ def show_preflight_window(
         global active_preflight_close_fn, active_preflight_win
         global daily_breach_settings_prompted, breach_visual_sim_active
         global consecutive_loop_exceptions
+        global _pacing_window_end_swept_key, _pacing_prev_gates_clear
 
+        _release_stale_pf_grab()
         if dry_run_lock_active or (
             cooldown_active and not is_demo_mode_active()
         ):
@@ -37574,6 +42183,7 @@ def show_preflight_window(
                 "GUARDRAIL",
                 "BLOCKED: Attempted to save/close Pre-Flight during an active lockout!",
             )
+            _show_pf_lockout_block_notice()
             return
 
         if active_adapter is None:
@@ -37599,37 +42209,62 @@ def show_preflight_window(
         if is_in_trade_tamper_locked():
             try:
                 new_poll = min(10, max(1, int(float(var_poll.get()))))
-            except ValueError:
+            except (ValueError, tk.TclError):
                 messagebox.showerror(
                     "Invalid Input",
                     "Please enter a valid number for API Poll Interval (s).",
                     parent=pf,
                 )
                 return
-            new_cfg = json.loads(json.dumps(config))
-            new_cfg["hud_columns"] = list(selected_hud_columns)
-            new_cfg["poll_interval"] = new_poll
-            new_cfg["privacy_mode"] = bool(var_privacy_mode.get())
-            new_cfg["mute_all_audio"] = bool(var_mute_all_audio.get())
-            new_cfg["enable_voice_cues"] = bool(var_voice_cues.get())
-            new_cfg["tts_voice"] = TTS_LABEL_TO_ID.get(
-                var_tts_voice.get(), "Zira"
-            )
-            new_cfg["enable_upside_chime"] = bool(var_upside_chime.get())
-            new_cfg["auto_share_sanitized_logs"] = bool(
-                var_auto_share_logs.get()
-            )
-            new_cfg["share_anonymous_version_count"] = bool(
-                var_share_version_count.get()
-            )
-            new_cfg["show_debug_console"] = bool(var_debug_console.get())
-            new_cfg["check_updates_on_startup"] = bool(
-                var_check_updates_on_startup.get()
-            )
-            new_cfg["start_with_windows"] = bool(
-                var_start_with_windows.get()
-            )
-            save_config(new_cfg)
+            try:
+                new_cfg = json.loads(json.dumps(config))
+                new_cfg["hud_columns"] = list(selected_hud_columns)
+                new_cfg["poll_interval"] = new_poll
+                new_cfg["privacy_mode"] = bool(var_privacy_mode.get())
+                new_cfg["mute_all_audio"] = bool(var_mute_all_audio.get())
+                new_cfg["alarm_volume_pct"] = _clamp_alarm_volume_pct(
+                    var_alarm_volume.get()
+                )
+                new_cfg["enable_voice_cues"] = bool(var_voice_cues.get())
+                new_cfg["tts_voice"] = TTS_LABEL_TO_ID.get(
+                    var_tts_voice.get(), "Zira"
+                )
+                new_cfg["enable_upside_chime"] = bool(var_upside_chime.get())
+                new_cfg["auto_share_sanitized_logs"] = bool(
+                    var_auto_share_logs.get()
+                )
+                new_cfg["share_anonymous_version_count"] = bool(
+                    var_share_version_count.get()
+                )
+                new_cfg["show_debug_console"] = bool(var_debug_console.get())
+                new_cfg["check_updates_on_startup"] = bool(
+                    var_check_updates_on_startup.get()
+                )
+                new_cfg["start_with_windows"] = bool(
+                    var_start_with_windows.get()
+                )
+                if not _is_quit_confirm_tamper_locked():
+                    new_cfg["confirm_quit_during_lockout"] = bool(
+                        var_confirm_quit_lockout.get()
+                    )
+                _remember_pf_pos(flush_disk=False)
+                if config.get("preflight_x") is not None:
+                    new_cfg["preflight_x"] = config["preflight_x"]
+                if config.get("preflight_y") is not None:
+                    new_cfg["preflight_y"] = config["preflight_y"]
+                save_config(new_cfg)
+            except Exception as save_err:
+                log_event(
+                    "ERROR",
+                    f"Failed to save HUD/Audio settings while locked ({type(save_err).__name__}: {save_err}).",
+                )
+                messagebox.showerror(
+                    "Save Error",
+                    f"Could not save settings ({type(save_err).__name__}).\n"
+                    f"You can still close this window with the top-right ✕ button.",
+                    parent=pf,
+                )
+                return
             lk_reason_str = (
                 "while in an active daytrade"
                 if is_only_in_trade_locked()
@@ -37640,26 +42275,37 @@ def show_preflight_window(
                 f"Saved HUD/Audio/System settings {lk_reason_str} "
                 f"(Enforcement & Rulebook Cards 1, 2, 4, 5 stayed locked).",
             )
-            consecutive_loop_exceptions = 0
-            rebuild_hud_columns()
-            _sync_hud_demo_pad_button_visibility()
-            _sync_hud_settings_btn_state(is_flat_now=current_is_flat)
-            if mute_btn is not None:
-                if alarm_active and not cooldown_active:
-                    mute_btn.config(
-                        text=format_alarm_button_text(
-                            last_alarm_reason or "Active Alarm"
+            hud_refresh_failed = False
+            try:
+                consecutive_loop_exceptions = 0
+                rebuild_hud_columns()
+                _sync_hud_demo_pad_button_visibility()
+                _sync_hud_settings_btn_state(is_flat_now=current_is_flat)
+                if mute_btn is not None:
+                    if alarm_active and not cooldown_active:
+                        mute_btn.config(
+                            text=format_alarm_button_text(
+                                last_alarm_reason or "Active Alarm"
+                            )
                         )
-                    )
-                elif not cooldown_active:
-                    apply_idle_button_config(mute_btn)
-            launched["status"] = True
-            _remember_pf_pos()
-            active_preflight_close_fn = None
-            active_preflight_win = None
-            settings_win_open = False
-            _cancel_pf_timers()
-            pf.destroy()
+                    elif not cooldown_active:
+                        apply_idle_button_config(mute_btn)
+            except Exception as hud_err:
+                hud_refresh_failed = True
+                log_event(
+                    "WARN",
+                    f"Settings saved; HUD refresh hiccup during close ({type(hud_err).__name__}: {hud_err}).",
+                )
+            finally:
+                _finalize_pf_window_close(
+                    mark_launched=True, flush_pos_disk=False
+                )
+            if hud_refresh_failed and hud_root is not None:
+                try:
+                    if hud_root.winfo_exists():
+                        hud_root.after(0, rebuild_hud_columns)
+                except Exception:
+                    pass
             if parent is not None:
                 _flush_deferred_alarms(default_ui_button=mute_btn)
             _wake_data_loop()
@@ -37795,6 +42441,34 @@ def show_preflight_window(
                 new_cfg["open_cooldown_mins"] = max(
                     0.1, abs(float(var_cd_mins.get()))
                 )
+            _, _, sl_tw_s, sl_tw_e = normalize_trading_window_pair(
+                var_tw_start.get(), var_tw_end.get()
+            )
+            new_cfg["enable_trading_window"] = bool(var_tw_enable.get())
+            new_cfg["trading_window_start"] = sl_tw_s
+            new_cfg["trading_window_end"] = sl_tw_e
+            new_cfg["trading_window_flatten_at_end"] = bool(
+                var_tw_flat_end.get()
+            )
+            new_cfg["enable_max_trades_per_day"] = bool(var_mt_enable.get())
+            new_cfg["max_trades_per_day"] = _clamp_max_trades_per_day(
+                var_mt_max.get()
+            )
+            pacing_cfg_changed = any(
+                new_cfg.get(_pk) != config.get(_pk)
+                for _pk in (
+                    "enable_trading_window",
+                    "trading_window_start",
+                    "trading_window_end",
+                    "trading_window_flatten_at_end",
+                    "enable_max_trades_per_day",
+                    "max_trades_per_day",
+                )
+            )
+            if pacing_cfg_changed:
+                _pacing_alarm_dedup.clear()
+                _pacing_window_end_swept_key = ""
+                _pacing_prev_gates_clear = None
             new_cfg["enable_auto_flatten"] = bool(var_flatten.get())
             new_cfg["enable_flatten_options"] = bool(var_flatten_options.get())
             for _ow_k in (
@@ -37813,6 +42487,11 @@ def show_preflight_window(
             new_cfg["reset_at_925"] = bool(var_reset925.get())
             new_cfg["ignore_preexisting_positions"] = bool(
                 var_ignore_preexisting.get()
+            )
+            new_cfg["confirm_quit_during_lockout"] = (
+                True
+                if _is_quit_confirm_tamper_locked()
+                else bool(var_confirm_quit_lockout.get())
             )
             new_cfg["auto_share_sanitized_logs"] = bool(
                 var_auto_share_logs.get()
@@ -37839,10 +42518,22 @@ def show_preflight_window(
             new_cfg["seen_layout_tour_version"] = config.get(
                 "seen_layout_tour_version", ""
             )
+            new_cfg["last_seen_ui_version"] = str(
+                config.get("last_seen_ui_version", "") or ""
+            )
+            new_cfg["spotlight_since_version"] = str(
+                config.get("spotlight_since_version", "") or ""
+            )
+            new_cfg["whats_new_ack_version"] = str(
+                config.get("whats_new_ack_version", "") or ""
+            )
             new_cfg["desktop_tidy_dismissed"] = bool(
                 config.get("desktop_tidy_dismissed", False)
             )
             new_cfg["mute_all_audio"] = bool(var_mute_all_audio.get())
+            new_cfg["alarm_volume_pct"] = _clamp_alarm_volume_pct(
+                var_alarm_volume.get()
+            )
             new_cfg["enable_voice_cues"] = bool(var_voice_cues.get())
             new_cfg["tts_voice"] = TTS_LABEL_TO_ID.get(
                 var_tts_voice.get(), "Zira"
@@ -38261,31 +42952,42 @@ def show_preflight_window(
                 new_cfg["preflight_y"] = config["preflight_y"]
             save_config(new_cfg)
             log_event("CONFIG", format_config_summary(new_cfg))
-            consecutive_loop_exceptions = 0
-            rebuild_hud_columns()
-            _sync_hud_demo_pad_button_visibility()
-            _sync_hud_settings_btn_state(is_flat_now=current_is_flat)
+            hud_refresh_failed_norm = False
+            try:
+                consecutive_loop_exceptions = 0
+                rebuild_hud_columns()
+                _sync_hud_demo_pad_button_visibility()
+                _sync_hud_settings_btn_state(is_flat_now=current_is_flat)
 
-            if mute_btn is not None:
-                if alarm_active and not cooldown_active:
-                    mute_btn.config(
-                        text=format_alarm_button_text(
-                            last_alarm_reason or "Active Alarm"
+                if mute_btn is not None:
+                    if alarm_active and not cooldown_active:
+                        mute_btn.config(
+                            text=format_alarm_button_text(
+                                last_alarm_reason or "Active Alarm"
+                            )
                         )
-                    )
-                elif not cooldown_active:
-                    apply_idle_button_config(mute_btn)
-
-            launched["status"] = True
-            active_preflight_close_fn = None
-            active_preflight_win = None
-            settings_win_open = False
-            _cancel_pf_timers()
-            if parent is None:
-                bg_p_sl = pf_timer_state.pop("bg_auth_pending", None)
-                if isinstance(bg_p_sl, tuple):
-                    _enqueue_postlaunch_preflight_auth(*bg_p_sl)
-            pf.destroy()
+                    elif not cooldown_active:
+                        apply_idle_button_config(mute_btn)
+            except Exception as hud_err_norm:
+                hud_refresh_failed_norm = True
+                log_event(
+                    "WARN",
+                    f"Settings saved; HUD refresh hiccup during apply ({type(hud_err_norm).__name__}: {hud_err_norm}).",
+                )
+            finally:
+                if parent is None:
+                    bg_p_sl = pf_timer_state.pop("bg_auth_pending", None)
+                    if isinstance(bg_p_sl, tuple):
+                        _enqueue_postlaunch_preflight_auth(*bg_p_sl)
+                _finalize_pf_window_close(
+                    mark_launched=True, flush_pos_disk=False
+                )
+            if hud_refresh_failed_norm and hud_root is not None:
+                try:
+                    if hud_root.winfo_exists():
+                        hud_root.after(0, rebuild_hud_columns)
+                except Exception:
+                    pass
             if parent is not None:
                 _flush_deferred_alarms(default_ui_button=mute_btn)
             _wake_data_loop()
@@ -38304,13 +43006,24 @@ def show_preflight_window(
                         )
                 except Exception:
                     pass
-        except ValueError:
+        except (ValueError, tk.TclError):
             if not _validate_preflight_numeric_inputs("launching"):
                 return
             messagebox.showerror(
                 "Invalid Numeric Value",
                 "Please check your numeric fields and enter valid numbers.",
                 parent=pf
+            )
+        except Exception as unexpected_save_err:
+            log_event(
+                "ERROR",
+                f"Unexpected error in save_and_launch ({type(unexpected_save_err).__name__}: {unexpected_save_err}).",
+            )
+            messagebox.showerror(
+                "Save Error",
+                f"Could not apply settings ({type(unexpected_save_err).__name__}).\n"
+                f"You can close this window with the top-right ✕ button if needed.",
+                parent=pf,
             )
 
     # --- SPACIOUS 2-COLUMN BODY CONTAINER ---
@@ -38551,7 +43264,7 @@ def show_preflight_window(
         bar_color="#38bdf8",
         card_pady=11
     )
-    c1_tamper_lbl = tk.Label(
+    c1_tamper_lbl = AlignedEmojiLabel(
         c1._hdr_row,
         text="🔒 Locks on active streak",
         font=("Arial", 8, "bold"),
@@ -39901,6 +44614,530 @@ def show_preflight_window(
     attach_tooltip(lbl_cd_mins, open_cd_tip)
     attach_tooltip(ent_cd_mins, open_cd_tip)
 
+    def _format_session_pacing_pill_text(locked=False):
+        pfx = "🔒 " if locked else ""
+        tw_on = bool(var_tw_enable.get())
+        mt_on = bool(var_mt_enable.get())
+        if not tw_on and not mt_on:
+            return f"{pfx}Pacing: OFF ▸"
+        sm_p, em_p, _, _ = normalize_trading_window_pair(
+            var_tw_start.get(), var_tw_end.get()
+        )
+        win_txt = format_trading_window_compact(sm_p, em_p)
+        mt_cnt = _clamp_max_trades_per_day(var_mt_max.get())
+        if tw_on and mt_on:
+            return f"{pfx}{win_txt} · Max {mt_cnt} ▸"
+        if tw_on:
+            sfx = " [Exit]" if bool(var_tw_flat_end.get()) else " ET"
+            return f"{pfx}{win_txt}{sfx} ▸"
+        return f"{pfx}Max {mt_cnt} Trade{'s' if mt_cnt != 1 else ''} ▸"
+
+    def open_session_pacing_dialog():
+        hide_all_tooltips()
+        _stop_control_pulse()
+        if pf_timer_state.get("closing") or not pf.winfo_exists():
+            return
+        is_locked = is_in_trade_tamper_locked()
+
+        dlg = tk.Toplevel(pf)
+        dlg.withdraw()
+        if os.path.exists(ICON_PATH):
+            try:
+                dlg.iconbitmap(ICON_PATH)
+            except Exception:
+                pass
+        apply_dark_title_bar(dlg)
+        dlg.title("PnL Enforcer — Session Pacing (Window & Trade Cap)")
+        dlg.configure(bg="#0d1117", padx=24, pady=20)
+        dlg.resizable(False, False)
+        dlg.attributes("-topmost", True)
+        dlg.transient(pf)
+
+        _, _, init_s_hhmm, init_e_hhmm = normalize_trading_window_pair(
+            var_tw_start.get(), var_tw_end.get()
+        )
+        d_tw_on = tk.BooleanVar(value=bool(var_tw_enable.get()))
+        d_tw_start = tk.StringVar(value=init_s_hhmm)
+        d_tw_end = tk.StringVar(value=init_e_hhmm)
+        d_tw_flat = tk.BooleanVar(value=bool(var_tw_flat_end.get()))
+        d_mt_on = tk.BooleanVar(value=bool(var_mt_enable.get()))
+        d_mt_max = tk.StringVar(
+            value=str(_clamp_max_trades_per_day(var_mt_max.get()))
+        )
+
+        def _on_cancel(_ev=None):
+            _restore_pf_modal_focus(dlg)
+
+        hdr_row = tk.Frame(dlg, bg="#0d1117")
+        hdr_row.pack(fill="x", pady=(0, 4))
+        tk.Label(
+            hdr_row,
+            text="▶  SESSION PACING  (TRADING WINDOW & MAX TRADES)",
+            font=("Arial", 12, "bold"),
+            fg="#7dd3fc",
+            bg="#0d1117",
+            anchor="w",
+        ).pack(side="left")
+        _make_emoji_header_label(
+            hdr_row,
+            text=(
+                "🔒 READ-ONLY (IN TRADE / COMMITTED)"
+                if is_locked
+                else "FLATTENS NEW TRADES · ZERO OS LOCK"
+            ),
+            font=("Arial", 8, "bold"),
+            fg="#fde68a" if is_locked else "#93c5fd",
+            bg="#3b260c" if is_locked else "#162231",
+            padx=8,
+            pady=3,
+        ).pack(side="right", padx=(12, 0))
+
+        tk.Label(
+            dlg,
+            text="Optional guardrails to stop overtrading outside your A+ hours or beyond your daily trade quota:",
+            font=("Arial", 9, "bold"),
+            fg="#94a3b8",
+            bg="#0d1117",
+            anchor="w",
+        ).pack(fill="x", pady=(0, 10))
+
+        # --- Section 1: Allowed Trading Window (ET) ---
+        tw_outer = tk.Frame(
+            dlg,
+            bg="#131922",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground="#243040",
+        )
+        tw_outer.pack(fill="x", pady=(0, 10))
+        NeonBarCanvas(
+            tw_outer, core_color="#38bdf8", card_bg="#131922", glow_on=True
+        ).pack(side="left", fill="y")
+        tw_card = tk.Frame(tw_outer, bg="#131922", padx=16, pady=12)
+        tw_card.pack(side="left", fill="both", expand=True)
+
+        cb_d_tw = make_glass_checkbutton(
+            tw_card,
+            text="Allowed Trading Window (Eastern Time)",
+            variable=d_tw_on,
+            font=("Arial", 10, "bold"),
+            fg="#dce4ee",
+            bg="#131922",
+            anchor="w",
+        )
+        cb_d_tw.pack(fill="x")
+
+        tw_time_row = tk.Frame(tw_card, bg="#131922")
+        tw_time_row.pack(fill="x", pady=(8, 4))
+        lbl_d_start = tk.Label(
+            tw_time_row,
+            text="Start (ET):",
+            font=("Arial", 10, "bold"),
+            fg="#97a7b9",
+            bg="#131922",
+        )
+        lbl_d_start.pack(side="left", padx=(22, 6))
+        ent_d_start = tk.Entry(
+            tw_time_row,
+            textvariable=d_tw_start,
+            font=("Consolas", 11, "bold"),
+            width=9,
+            bg="#132333",
+            fg="#e6eef8",
+            disabledbackground="#11161e",
+            disabledforeground="#64748b",
+            insertbackground="#f1f5f9",
+            justify="center",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground="#2e526e",
+            highlightcolor="#38bdf8",
+        )
+        ent_d_start.pack(side="left")
+
+        lbl_d_end = tk.Label(
+            tw_time_row,
+            text="End (ET):",
+            font=("Arial", 10, "bold"),
+            fg="#97a7b9",
+            bg="#131922",
+        )
+        lbl_d_end.pack(side="left", padx=(18, 6))
+        ent_d_end = tk.Entry(
+            tw_time_row,
+            textvariable=d_tw_end,
+            font=("Consolas", 11, "bold"),
+            width=9,
+            bg="#132333",
+            fg="#e6eef8",
+            disabledbackground="#11161e",
+            disabledforeground="#64748b",
+            insertbackground="#f1f5f9",
+            justify="center",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground="#2e526e",
+            highlightcolor="#38bdf8",
+        )
+        ent_d_end.pack(side="left")
+        tk.Label(
+            tw_time_row,
+            text="(24h or AM/PM, e.g. 09:30 – 11:30)",
+            font=("Arial", 8, "bold"),
+            fg="#64748b",
+            bg="#131922",
+        ).pack(side="left", padx=(10, 0))
+
+        chip_tw_row = tk.Frame(tw_card, bg="#131922")
+        chip_tw_row.pack(fill="x", pady=(4, 6))
+        tk.Label(
+            chip_tw_row,
+            text="Quick Windows:",
+            font=("Arial", 8, "bold"),
+            fg="#64748b",
+            bg="#131922",
+        ).pack(side="left", padx=(22, 6))
+        tw_chip_btns = []
+        for _cw_lbl, _cw_s, _cw_e in (
+            ("Morning 9:30–11:30", "09:30", "11:30"),
+            ("Skip Open 9:45–15:55", "09:45", "15:55"),
+            ("RTH 9:30–16:00", "09:30", "16:00"),
+        ):
+            _b_cw = make_stadium_button(
+                chip_tw_row,
+                text=_cw_lbl,
+                font=("Arial", 8, "bold"),
+                fill_color="#141820",
+                fill_top_color="#1c212b",
+                border_color="#2e3746",
+                hover_fill="#182230",
+                hover_border="#38bdf8",
+                fg="#cbd5e1",
+                canvas_bg="#131922",
+                width=126,
+                height=22,
+                pad_x=14,
+                state="disabled" if is_locked else "normal",
+                command=lambda s=_cw_s, e=_cw_e: (
+                    d_tw_on.set(True),
+                    d_tw_start.set(s),
+                    d_tw_end.set(e),
+                ),
+            )
+            _b_cw.pack(side="left", padx=(0, 6))
+            tw_chip_btns.append(_b_cw)
+
+        cb_d_flat = make_glass_checkbutton(
+            tw_card,
+            text="└─ Auto-close open daytrades at Window End  (OFF = let open winners run)",
+            variable=d_tw_flat,
+            font=("Arial", 9, "bold"),
+            fg="#cbd5e1",
+            bg="#131922",
+            anchor="w",
+        )
+        cb_d_flat.pack(fill="x", padx=(18, 0), pady=(2, 0))
+
+        # --- Section 2: Max Trades Per Day ---
+        mt_outer = tk.Frame(
+            dlg,
+            bg="#131922",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground="#243040",
+        )
+        mt_outer.pack(fill="x", pady=(0, 10))
+        NeonBarCanvas(
+            mt_outer, core_color="#10b981", card_bg="#131922", glow_on=True
+        ).pack(side="left", fill="y")
+        mt_card = tk.Frame(mt_outer, bg="#131922", padx=16, pady=12)
+        mt_card.pack(side="left", fill="both", expand=True)
+
+        mt_row = tk.Frame(mt_card, bg="#131922")
+        mt_row.pack(fill="x")
+        cb_d_mt = make_glass_checkbutton(
+            mt_row,
+            text="Max Completed Trades Per Day",
+            variable=d_mt_on,
+            font=("Arial", 10, "bold"),
+            fg="#dce4ee",
+            bg="#131922",
+            anchor="w",
+        )
+        cb_d_mt.pack(side="left")
+
+        ent_d_mt = tk.Entry(
+            mt_row,
+            textvariable=d_mt_max,
+            font=("Consolas", 11, "bold"),
+            width=7,
+            bg="#132333",
+            fg="#e6eef8",
+            disabledbackground="#11161e",
+            disabledforeground="#64748b",
+            insertbackground="#f1f5f9",
+            justify="center",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground="#2e526e",
+            highlightcolor="#38bdf8",
+        )
+        ent_d_mt.pack(side="right")
+        _attach_numeric_entry_behavior(ent_d_mt, d_mt_max, mode="pos_int", min_val=1)
+        lbl_d_mt = tk.Label(
+            mt_row,
+            text="Max Trades:",
+            font=("Arial", 10, "bold"),
+            fg="#97a7b9",
+            bg="#131922",
+        )
+        lbl_d_mt.pack(side="right", padx=(14, 8))
+
+        cur_w_cnt = int(win_trades)
+        cur_l_cnt = int(loss_trades)
+        tk.Label(
+            mt_card,
+            text=(
+                f"Today's Completed Round-Trips: {cur_w_cnt + cur_l_cnt}  "
+                f"(W: {cur_w_cnt} · L: {cur_l_cnt})  —  counts every closed trade (no scratch filter)."
+            ),
+            font=("Arial", 8, "bold"),
+            fg="#6ee7b7" if (cur_w_cnt + cur_l_cnt) == 0 else "#cbd5e1",
+            bg="#131922",
+            anchor="w",
+        ).pack(fill="x", padx=(22, 0), pady=(6, 0))
+
+        lbl_d_err = tk.Label(
+            dlg,
+            text="",
+            font=("Arial", 9, "bold"),
+            fg="#f87171",
+            bg="#0d1117",
+            anchor="w",
+        )
+        lbl_d_err.pack(fill="x", pady=(0, 6))
+
+        tk.Label(
+            dlg,
+            text=(
+                "• Untouched runners already open before cutoff stay exempt unless 'Auto-close at Window End' is checked.\n"
+                "• Breaking an active pacing gate (new ticker or adding size) cancels working daytrade orders and flattens\n"
+                "  all tracked daytrade positions with zero Windows OS lock. Ignored Swing positions stay untouched."
+            ),
+            font=("Arial", 8, "bold"),
+            fg="#64748b",
+            bg="#0d1117",
+            anchor="w",
+            justify="left",
+        ).pack(fill="x", pady=(0, 12))
+
+        def _sync_pacing_modal_dimming(*_):
+            if is_locked:
+                cb_d_tw.config(state="disabled")
+                ent_d_start.config(state="disabled")
+                ent_d_end.config(state="disabled")
+                cb_d_flat.config(state="disabled")
+                cb_d_mt.config(state="disabled")
+                ent_d_mt.config(state="disabled")
+                return
+            tw_en = bool(d_tw_on.get())
+            ent_d_start.config(state="normal" if tw_en else "disabled")
+            ent_d_end.config(state="normal" if tw_en else "disabled")
+            lbl_d_start.config(fg="#97a7b9" if tw_en else "#526070")
+            lbl_d_end.config(fg="#97a7b9" if tw_en else "#526070")
+            cb_d_flat.config(
+                state="normal" if tw_en else "disabled",
+                fg="#cbd5e1" if tw_en else "#526070",
+            )
+            mt_en = bool(d_mt_on.get())
+            ent_d_mt.config(state="normal" if mt_en else "disabled")
+            lbl_d_mt.config(fg="#97a7b9" if mt_en else "#526070")
+
+        d_tw_on.trace_add("write", _sync_pacing_modal_dimming)
+        d_mt_on.trace_add("write", _sync_pacing_modal_dimming)
+        _sync_pacing_modal_dimming()
+
+        def _on_apply(_ev=None):
+            if is_locked:
+                _on_cancel()
+                return
+            s_m = parse_et_time_to_minutes(d_tw_start.get(), None)
+            e_m = parse_et_time_to_minutes(d_tw_end.get(), None)
+            if bool(d_tw_on.get()) or (
+                str(d_tw_start.get()).strip() or str(d_tw_end.get()).strip()
+            ):
+                if s_m is None:
+                    ent_d_start.config(highlightbackground="#f43f5e")
+                    lbl_d_err.config(
+                        text="Enter a valid Start (ET) time such as 09:30 or 9:30 AM."
+                    )
+                    return
+                if e_m is None:
+                    ent_d_end.config(highlightbackground="#f43f5e")
+                    lbl_d_err.config(
+                        text="Enter a valid End (ET) time such as 11:30 or 3:55 PM."
+                    )
+                    return
+                if s_m >= e_m or (e_m - s_m) < 5:
+                    ent_d_end.config(highlightbackground="#f43f5e")
+                    lbl_d_err.config(
+                        text="Window End (ET) must be at least 5 minutes after Start (ET) on the same day."
+                    )
+                    return
+            else:
+                s_m, e_m = 570, 690
+
+            raw_mt_s = str(d_mt_max.get()).strip()
+            try:
+                mt_f = float(raw_mt_s)
+                if not math.isfinite(mt_f) or int(round(abs(mt_f))) < 1:
+                    raise ValueError("bad_mt")
+                mt_clean = _clamp_max_trades_per_day(mt_f)
+            except Exception:
+                if bool(d_mt_on.get()):
+                    ent_d_mt.config(highlightbackground="#f43f5e")
+                    lbl_d_err.config(
+                        text="Enter a whole number >= 1 for Max Completed Trades Per Day."
+                    )
+                    return
+                mt_clean = _clamp_max_trades_per_day(var_mt_max.get())
+
+            var_tw_enable.set(bool(d_tw_on.get()))
+            var_tw_start.set(format_minutes_as_hhmm(s_m))
+            var_tw_end.set(format_minutes_as_hhmm(e_m))
+            var_tw_flat_end.set(bool(d_tw_flat.get()))
+            var_mt_enable.set(bool(d_mt_on.get()))
+            var_mt_max.set(str(mt_clean))
+            _refresh_session_pacing_pill()
+            refresh_preset_buttons_highlight()
+            refresh_smart_dimming()
+            _restore_pf_modal_focus(dlg)
+
+        dlg.protocol("WM_DELETE_WINDOW", _on_cancel)
+        dlg.bind("<Escape>", _on_cancel)
+        if not is_locked:
+            dlg.bind("<Return>", _on_apply)
+
+        btn_row = tk.Frame(dlg, bg="#0d1117")
+        btn_row.pack(fill="x")
+        if is_locked:
+            make_stadium_button(
+                btn_row,
+                text="Close",
+                font=("Arial", 9, "bold"),
+                fill_color="#141820",
+                fill_top_color="#1c212b",
+                border_color="#475569",
+                hover_fill="#1e293b",
+                hover_border="#64748b",
+                fg="#e2e8f0",
+                canvas_bg="#0d1117",
+                width=110,
+                height=32,
+                auto_width=False,
+                command=_on_cancel,
+            ).pack(side="right")
+        else:
+            make_stadium_button(
+                btn_row,
+                text="Done ✓",
+                font=("Arial", 9, "bold"),
+                fill_color="#0d3b20",
+                fill_top_color="#14532d",
+                border_color="#10b981",
+                hover_fill="#114b29",
+                hover_fill_top="#196638",
+                hover_border="#34d399",
+                fg="#ffffff",
+                canvas_bg="#0d1117",
+                width=114,
+                height=32,
+                auto_width=False,
+                command=_on_apply,
+            ).pack(side="right", padx=(8, 0))
+            make_stadium_button(
+                btn_row,
+                text="Cancel",
+                font=("Arial", 9, "bold"),
+                fill_color="#141820",
+                fill_top_color="#1c212b",
+                border_color="#2e3746",
+                hover_fill="#1e293b",
+                hover_border="#475569",
+                fg="#94a3b8",
+                canvas_bg="#0d1117",
+                width=96,
+                height=32,
+                auto_width=False,
+                command=_on_cancel,
+            ).pack(side="right")
+
+        dlg.update_idletasks()
+        center_dialog_over_parent(dlg, parent=pf)
+        dlg.deiconify()
+        dlg.grab_set()
+        try:
+            dlg.focus_set()
+        except Exception:
+            pass
+        pf.wait_window(dlg)
+
+    r_pacing = tk.Frame(c1, bg="#131922")
+    r_pacing.pack(fill="x", pady=(3, 1))
+    lbl_session_pacing = tk.Label(
+        r_pacing,
+        text="Session Pacing (Window / Trade Cap):",
+        font=("Arial", 9, "bold"),
+        fg="#97a7b9",
+        bg="#131922",
+        anchor="w",
+    )
+    lbl_session_pacing.pack(side="left")
+    btn_session_pacing = make_stadium_button(
+        r_pacing,
+        text=_format_session_pacing_pill_text(),
+        font=("Arial", 8, "bold"),
+        fill_color="#141820",
+        fill_top_color="#1c212b",
+        border_color="#2e3746",
+        hover_fill="#181e28",
+        hover_fill_top="#232a36",
+        hover_border="#38bdf8",
+        fg="#94a3b8",
+        canvas_bg="#131922",
+        width=186,
+        height=24,
+        pad_x=18,
+        reserve_texts=(
+            "🔒 10:30–15:55 · Max 99 ▸",
+            "Pacing: OFF ▸",
+        ),
+        command=open_session_pacing_dialog,
+    )
+    btn_session_pacing.pack(side="right")
+
+    def _refresh_session_pacing_pill(*_):
+        try:
+            if btn_session_pacing is None or not btn_session_pacing.winfo_exists():
+                return
+        except Exception:
+            return
+        btn_session_pacing.config(
+            text=_format_session_pacing_pill_text(
+                locked=is_in_trade_tamper_locked()
+            )
+        )
+
+    pacing_tip = (
+        "Session Pacing (Allowed Trading Window ET & Max Trades Per Day):\n"
+        "• Allowed Trading Window: Blocks new daytrade entries or scale-ins outside your set Eastern Time window\n"
+        "  (lets open winners keep running past cutoff unless 'Auto-close at Window End' is checked).\n"
+        "• Max Trades Per Day: Blocks new daytrades once today's completed W + L count hits your daily cap.\n"
+        "• Zero Clutter & Zero OS Lock: Stays completely OFF unless enabled; enforces via daytrade auto-flatten (no Windows lock)."
+    )
+    attach_tooltip(lbl_session_pacing, pacing_tip)
+    attach_tooltip(btn_session_pacing, pacing_tip)
+
     # --- CARD 2: DAILY STOP ACTIONS (MAX LOSS & PROFIT LOCK) ---
     c2 = make_card(
         left_col,
@@ -39908,9 +45145,9 @@ def show_preflight_window(
         "Fires when Net PnL hits your active Max Loss or Profit Lock in Rulebook 4 or 5.",
         accent="#f5b041",
         bar_color="#fbbf24",
-        card_pady=11
+        card_pady=9
     )
-    c2_tamper_lbl = tk.Label(
+    c2_tamper_lbl = AlignedEmojiLabel(
         c2._hdr_row,
         text="",
         font=("Arial", 8, "bold"),
@@ -40092,7 +45329,7 @@ def show_preflight_window(
         warn_banner.pack(fill="x", pady=(0, 10))
         tk.Label(
             warn_banner,
-            text=f"🛡️  ONLY CLOSES {app_label.upper()} AFTER THE TRIPLE / 15-SECOND FLAT CHECK PASSES",
+            text=f"✓  ONLY CLOSES {app_label.upper()} AFTER THE TRIPLE / 15-SECOND FLAT CHECK PASSES",
             font=("Arial", 10, "bold"),
             fg="#fef3c7",
             bg="#3b1d0c",
@@ -40187,6 +45424,7 @@ def show_preflight_window(
             "  deferred until the position is 100% flat. Pre-existing Ignored Swing positions are untouched.",
             "norm",
         )
+        _lift_text_widget_emojis(txt_w)
         txt_w.config(state="disabled")
 
         btn_row = tk.Frame(dlg, bg="#0d1117")
@@ -40879,7 +46117,7 @@ def show_preflight_window(
                 on_cancel()
                 return
             decision["ok"] = True
-            dlg.destroy()
+            _restore_pf_modal_focus(dlg)
 
         dlg.protocol("WM_DELETE_WINDOW", on_cancel)
         dlg.bind("<Escape>", on_cancel)
@@ -40887,7 +46125,7 @@ def show_preflight_window(
 
         hdr_row = tk.Frame(dlg, bg="#0d1117")
         hdr_row.pack(fill="x", pady=(0, 4))
-        tk.Label(
+        _make_emoji_header_label(
             hdr_row,
             text=(
                 "🔒  RULEBOOK COMMITTED FOR TODAY"
@@ -40923,7 +46161,7 @@ def show_preflight_window(
             pady=11,
         )
         warn_banner.pack(fill="x", pady=(4, 12))
-        tk.Label(
+        _make_emoji_header_label(
             warn_banner,
             text=(
                 "🔒 YOUR RISK STOPS & ENFORCEMENT RULES ARE FROZEN UNTIL 00:00 MIDNIGHT ET"
@@ -41200,6 +46438,19 @@ def show_preflight_window(
                     config["open_cooldown_mins"] = max(
                         0.1, abs(float(var_cd_mins.get()))
                     )
+                _, _, cm_tw_s, cm_tw_e = normalize_trading_window_pair(
+                    var_tw_start.get(), var_tw_end.get()
+                )
+                config["enable_trading_window"] = bool(var_tw_enable.get())
+                config["trading_window_start"] = cm_tw_s
+                config["trading_window_end"] = cm_tw_e
+                config["trading_window_flatten_at_end"] = bool(
+                    var_tw_flat_end.get()
+                )
+                config["enable_max_trades_per_day"] = bool(var_mt_enable.get())
+                config["max_trades_per_day"] = _clamp_max_trades_per_day(
+                    var_mt_max.get()
+                )
                 config["enable_auto_flatten"] = bool(var_flatten.get())
                 config["enable_flatten_options"] = bool(var_flatten_options.get())
                 config["enable_kill_tos"] = bool(var_kill_tos.get())
@@ -41211,6 +46462,11 @@ def show_preflight_window(
                 config["reset_at_925"] = bool(var_reset925.get())
                 config["ignore_preexisting_positions"] = bool(
                     var_ignore_preexisting.get()
+                )
+                config["confirm_quit_during_lockout"] = (
+                    True
+                    if _is_quit_confirm_tamper_locked()
+                    else bool(var_confirm_quit_lockout.get())
                 )
                 config["enable_pm_warn_1"] = bool(var_pm_w1_on.get())
                 config["enable_pm_warn_2"] = bool(var_pm_w2_on.get())
@@ -41344,6 +46600,7 @@ def show_preflight_window(
     )
     audio_choices = [
         "Warning Siren (Short Preview)",
+        "Manual Action Siren (Preview)",
         "Connection Lost Tone (2-Tone)",
         "Upside Tier Chime",
         "Voice: Lockout Alert",
@@ -41386,13 +46643,38 @@ def show_preflight_window(
                 )
             except Exception:
                 pass
+        quit_chk_lk = _is_quit_confirm_tamper_locked()
+        cb_qchk = _prefs_modal_refs.get("cb_confirm_quit_lockout")
+        if cb_qchk is not None:
+            try:
+                cb_qchk.config(
+                    state="disabled" if quit_chk_lk else "normal",
+                    disabledforeground=(
+                        "#94a3b8"
+                        if var_confirm_quit_lockout.get()
+                        else "#526070"
+                    ),
+                )
+            except Exception:
+                pass
         lbl_sl = _prefs_modal_refs.get("lbl_session_lock")
         if lbl_sl is not None:
             try:
-                lbl_sl.config(text="🔒 Locked In Trade" if in_tr_lk else "")
+                if in_tr_lk:
+                    sl_txt = (
+                        "🔒 Locked In Trade"
+                        if is_only_in_trade_locked()
+                        else "🔒 Committed Today"
+                    )
+                elif quit_chk_lk:
+                    sl_txt = "🔒 Active Session Lock"
+                else:
+                    sl_txt = ""
+                lbl_sl.config(text=sl_txt)
             except Exception:
                 pass
         muted_all = bool(var_mute_all_audio.get())
+        cur_vol_modal = _clamp_alarm_volume_pct(var_alarm_volume.get())
         cb_ma = _prefs_modal_refs.get("cb_mute_all")
         if cb_ma is not None:
             try:
@@ -41412,6 +46694,14 @@ def show_preflight_window(
                         padx=7,
                         pady=2,
                     )
+                elif cur_vol_modal <= 0:
+                    lbl_sb.config(
+                        text="VOLUME AT 0%",
+                        fg="#fde68a",
+                        bg="#451a03",
+                        padx=7,
+                        pady=2,
+                    )
                 else:
                     lbl_sb.config(
                         text="",
@@ -41420,6 +46710,12 @@ def show_preflight_window(
                         padx=0,
                         pady=0,
                     )
+            except Exception:
+                pass
+        rf_vol = _prefs_modal_refs.get("refresh_vol_slider_fn")
+        if callable(rf_vol):
+            try:
+                rf_vol()
             except Exception:
                 pass
         cb_vc = _prefs_modal_refs.get("cb_voice_cues")
@@ -41641,6 +46937,7 @@ def show_preflight_window(
     def play_selected_test_audio():
         choice = var_audio_test.get()
         sel_voice_id = TTS_LABEL_TO_ID.get(var_tts_voice.get(), "Zira")
+        sel_vol_pct = _clamp_alarm_volume_pct(var_alarm_volume.get())
         active_parent = _prefs_modal_refs.get("dlg")
         try:
             if active_parent is None or not active_parent.winfo_exists():
@@ -41651,24 +46948,44 @@ def show_preflight_window(
             def _siren_sample():
                 try:
                     for _ in range(4):
-                        winsound.Beep(2600, 180)
+                        play_wav_tone_sync(
+                            "warning_pulse",
+                            force=True,
+                            volume_override=sel_vol_pct,
+                        )
                         time.sleep(0.04)
                 except Exception:
                     pass
             threading.Thread(target=_siren_sample, daemon=True).start()
+        elif choice == "Manual Action Siren (Preview)":
+            def _man_siren_sample():
+                try:
+                    for _ in range(4):
+                        play_wav_tone_sync(
+                            "manual_action_pulse",
+                            force=True,
+                            volume_override=sel_vol_pct,
+                        )
+                        time.sleep(0.04)
+                except Exception:
+                    pass
+            threading.Thread(target=_man_siren_sample, daemon=True).start()
         elif choice == "Connection Lost Tone (2-Tone)":
             threading.Thread(
-                target=lambda: play_disconnect_tone_once(force=True),
+                target=lambda v_ov=sel_vol_pct: play_disconnect_tone_once(
+                    force=True, volume_override=v_ov
+                ),
                 daemon=True,
             ).start()
         elif choice == "Upside Tier Chime":
-            play_upside_tier_chime(force=True)
+            play_upside_tier_chime(force=True, volume_override=sel_vol_pct)
         elif choice == "Voice: Lockout Alert":
             speak_async(
                 "Open P and L stop triggered. Locked out for 2 minutes. Initial flat check passed.",
                 force=True,
                 voice_override=sel_voice_id,
                 interrupt=True,
+                volume_override=sel_vol_pct,
             )
         elif choice == "Voice: 15s Sweep Clear":
             speak_async(
@@ -41676,6 +46993,7 @@ def show_preflight_window(
                 force=True,
                 voice_override=sel_voice_id,
                 interrupt=True,
+                volume_override=sel_vol_pct,
             )
         elif choice == "Voice: 1m Warning":
             speak_async(
@@ -41683,6 +47001,7 @@ def show_preflight_window(
                 force=True,
                 voice_override=sel_voice_id,
                 interrupt=True,
+                volume_override=sel_vol_pct,
             )
         elif choice == "Voice: 30s Warning":
             speak_async(
@@ -41690,10 +47009,14 @@ def show_preflight_window(
                 force=True,
                 voice_override=sel_voice_id,
                 interrupt=True,
+                volume_override=sel_vol_pct,
             )
         elif choice == "Unlock Chime (3-Tone)":
             threading.Thread(
-                target=lambda: play_unlock_chimes(force=True), daemon=True
+                target=lambda v_ov=sel_vol_pct: play_unlock_chimes(
+                    force=True, volume_override=v_ov
+                ),
+                daemon=True,
             ).start()
         elif choice == "Full 10s Dry-Run Lockout":
             if dry_run_lock_active or cooldown_active:
@@ -41712,6 +47035,7 @@ def show_preflight_window(
                 "SESSION",
                 "User triggered 10-second Dry-Run OS Lockout test from Pre-Flight.",
             )
+            dry_vol_pct = _clamp_alarm_volume_pct(var_alarm_volume.get())
 
             def _dry_run_seq():
                 global dry_run_lock_active
@@ -41745,7 +47069,11 @@ def show_preflight_window(
                     )
                     overlay.open()
                     for _ in range(4):
-                        winsound.Beep(2600, 180)
+                        play_wav_tone_sync(
+                            "warning_pulse",
+                            force=True,
+                            volume_override=dry_vol_pct,
+                        )
                         time.sleep(0.04)
                     overlay.mark_flat_confirmed(broker_name=sim_broker)
                     speak_async(
@@ -41754,6 +47082,7 @@ def show_preflight_window(
                         force=True,
                         voice_override=sel_voice_id,
                         interrupt=True,
+                        volume_override=dry_vol_pct,
                     )
                     was_bypassed = overlay.wait_out_briefing_or_bypass(
                         briefing_sec=10.0
@@ -41772,6 +47101,7 @@ def show_preflight_window(
                         force=True,
                         voice_override=sel_voice_id,
                         interrupt=True,
+                        volume_override=dry_vol_pct,
                     )
                     lock_started_ts = time.time()
                     end_t = lock_started_ts + 10.0
@@ -41808,15 +47138,17 @@ def show_preflight_window(
                                     force=True,
                                     voice_override=sel_voice_id,
                                     interrupt=True,
+                                    volume_override=dry_vol_pct,
                                 )
                         time.sleep(0.20)
                     stop_active_tts()
-                    play_unlock_chimes(force=True)
+                    play_unlock_chimes(force=True, volume_override=dry_vol_pct)
                     speak_async(
                         "Dry run lockout complete. You may unlock your screen.",
                         force=True,
                         voice_override=sel_voice_id,
                         interrupt=True,
+                        volume_override=dry_vol_pct,
                     )
                     log_event(
                         "SESSION",
@@ -41906,6 +47238,11 @@ def show_preflight_window(
             except Exception:
                 pass
 
+        pending_prefs_spot = tuple(
+            pf_timer_state.get("pending_prefs_spotlight", ()) or ()
+        )
+        pf_timer_state["pending_prefs_spotlight"] = ()
+
         try:
             initial_poll_str = str(max(1, int(float(str(var_poll.get()).strip()))))
         except Exception:
@@ -41920,7 +47257,7 @@ def show_preflight_window(
                 pass
         apply_dark_title_bar(dlg)
         dlg.title("PnL Enforcer — Preferences & Audio")
-        dlg.config(bg="#0d1117", padx=20, pady=16)
+        dlg.config(bg="#0d1117", padx=20, pady=12)
         dlg.resizable(False, False)
         dlg.attributes("-topmost", True)
         dlg.transient(pf)
@@ -41933,7 +47270,7 @@ def show_preflight_window(
             fg="#5dade2",
             bg="#0d1117",
             anchor="w",
-        ).pack(fill="x", pady=(0, 8))
+        ).pack(fill="x", pady=(0, 6))
 
         def _make_prefs_section(sec_title, bar_col):
             outer = tk.Frame(
@@ -41943,11 +47280,11 @@ def show_preflight_window(
                 highlightthickness=1,
                 highlightbackground="#243040",
             )
-            outer.pack(fill="x", pady=(0, 10))
+            outer.pack(fill="x", pady=(0, 8))
             NeonBarCanvas(
                 outer, core_color=bar_col, card_bg="#131922", glow_on=True
             ).pack(side="left", fill="y")
-            body = tk.Frame(outer, bg="#131922", padx=14, pady=10)
+            body = tk.Frame(outer, bg="#131922", padx=14, pady=8)
             body.pack(side="left", fill="both", expand=True)
             hdr_r = tk.Frame(body, bg="#131922")
             hdr_r.pack(fill="x", pady=(0, 4))
@@ -41992,7 +47329,7 @@ def show_preflight_window(
             bg="#131922",
             anchor="w",
         )
-        lbl_reset925_hint.pack(fill="x", padx=(22, 0), pady=(0, 6))
+        lbl_reset925_hint.pack(fill="x", padx=(22, 0), pady=(0, 4))
         r925_tip = (
             "Session Ratchet Reset at 9:30 AM & 4:00 PM ET (Recommended — Default ON):\n"
             "• Why It Exists: Card 4 (Extended Hours) and Card 5 (Regular Hours) each track realized\n"
@@ -42028,10 +47365,44 @@ def show_preflight_window(
             bg="#131922",
             anchor="w",
         )
-        lbl_ig_hint.pack(fill="x", padx=(22, 0), pady=(0, 2))
+        lbl_ig_hint.pack(fill="x", padx=(22, 0), pady=(0, 4))
         attach_tooltip(cb_ignore_prepos, prepos_tip)
         attach_tooltip(lbl_ig_hint, prepos_tip)
         _prefs_modal_refs["cb_ignore_prepos"] = cb_ignore_prepos
+
+        cb_confirm_quit_lockout = make_glass_checkbutton(
+            sec1,
+            text="Confirm Before Closing App After a Lockout",
+            variable=var_confirm_quit_lockout,
+            font=("Arial", 10, "bold"),
+            fg="#dce4ee",
+            bg="#131922",
+            anchor="w",
+        )
+        cb_confirm_quit_lockout.pack(fill="x", pady=(2, 0))
+        lbl_qchk_hint = tk.Label(
+            sec1,
+            text="└─ Calm 3-second check before closing Enforcer while a stop, streak, pacing gate, or Commit lock is active.",
+            font=("Arial", 8),
+            fg="#8b9bb0",
+            bg="#131922",
+            anchor="w",
+        )
+        lbl_qchk_hint.pack(fill="x", padx=(22, 0), pady=(0, 2))
+        qchk_tip = (
+            "Post-Lockout Quit Check (Recommended — Default ON):\n"
+            "• Why It Exists: Gives you a calm 3-second pause if you click '✕' to quit PnL Enforcer during\n"
+            "  market hours (4:00 AM – 8:00 PM ET) while a Daily Breach Lockout, Tilt Streak, Session Pacing\n"
+            "  cutoff/cap, or '🔒 Commit Today' rulebook lock is active.\n"
+            "• Zero Evening or Green Walk-Away Nagging: Never prompts after 8:00 PM ET (5:00 PM early closes),\n"
+            "  on weekends/holidays, in pure Demo Simulator play, when closing '⚙ SETTINGS' with the HUD open,\n"
+            "  or on voluntary green 'Done for Today' walk-aways (unless Commit Today is also armed).\n"
+            "• Locked Against Mid-Tilt Disabling: Cannot be unchecked while Commit Today, an active Tilt Streak,\n"
+            "  or a Daily Breach / Penalty Box lockout is active."
+        )
+        attach_tooltip(cb_confirm_quit_lockout, qchk_tip)
+        attach_tooltip(lbl_qchk_hint, qchk_tip)
+        _prefs_modal_refs["cb_confirm_quit_lockout"] = cb_confirm_quit_lockout
 
         # Tucked-away Baseline Revert row (visible ONLY when today's session was Re-Zeroed)
         _cur_s_key_prefs = (
@@ -42507,6 +47878,182 @@ def show_preflight_window(
         attach_tooltip(lbl_mute_hint, mute_all_tip)
         _prefs_modal_refs["cb_mute_all"] = cb_mute_all
 
+        r_vol_slider = tk.Frame(sec2, bg="#131922")
+        r_vol_slider.pack(fill="x", pady=(0, 6))
+        lbl_master_vol = tk.Label(
+            r_vol_slider,
+            text="Master Alarm Volume:",
+            font=("Arial", 9, "bold"),
+            fg="#cbd5e1",
+            bg="#131922",
+            anchor="w",
+        )
+        lbl_master_vol.pack(side="left", padx=(0, 8))
+
+        _vol_slider_w = 228
+        _vol_slider_h = 22
+        _vol_pad_x = 10
+        _vol_span_px = _vol_slider_w - (2 * _vol_pad_x)
+        _vol_ui_state = {"hover": False, "pulse": False}
+
+        cv_vol_slider = tk.Canvas(
+            r_vol_slider,
+            width=_vol_slider_w,
+            height=_vol_slider_h,
+            bg="#131922",
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2",
+            takefocus=1,
+        )
+        cv_vol_slider.pack(side="left", padx=(0, 8))
+
+        lbl_vol_readout = tk.Label(
+            r_vol_slider,
+            text="75%",
+            font=("Arial", 9, "bold"),
+            fg="#6ee7b7",
+            bg="#131922",
+            width=12,
+            anchor="w",
+        )
+        lbl_vol_readout.pack(side="left")
+
+        def _redraw_master_vol_slider(*_):
+            if not cv_vol_slider.winfo_exists():
+                return
+            v_i = _clamp_alarm_volume_pct(var_alarm_volume.get())
+            muted_now = bool(var_mute_all_audio.get())
+            pulsing_vol = bool(_vol_ui_state.get("pulse"))
+            cy = _vol_slider_h // 2
+            x0 = _vol_pad_x
+            x1 = _vol_slider_w - _vol_pad_x
+            tx = int(round(x0 + (_vol_span_px * (v_i / 100.0))))
+
+            if muted_now:
+                fill_col = "#475569"
+                rim_col = "#fbbf24"
+                txt_val = f"{v_i}% (Muted)"
+                txt_fg = "#fbbf24"
+            elif v_i <= 0:
+                fill_col = "#b45309"
+                rim_col = "#fbbf24"
+                txt_val = "0% (Silent)"
+                txt_fg = "#fbbf24"
+            elif v_i <= 15:
+                fill_col = "#d97706"
+                rim_col = "#fbbf24"
+                txt_val = f"{v_i}% (Low)"
+                txt_fg = "#fbbf24"
+            else:
+                fill_col = "#10b981"
+                rim_col = "#34d399" if _vol_ui_state["hover"] else "#10b981"
+                txt_val = f"{v_i}%"
+                txt_fg = "#6ee7b7"
+
+            if pulsing_vol:
+                fill_col = "#0284c7"
+                rim_col = "#67e8f9"
+                txt_fg = "#7dd3fc"
+                track_rim = "#67e8f9"
+                lbl_master_vol.config(fg="#67e8f9")
+            else:
+                track_rim = "#2e3746"
+                lbl_master_vol.config(fg="#cbd5e1")
+
+            cv_vol_slider.delete("all")
+            cv_vol_slider.create_rectangle(
+                x0,
+                cy - 3,
+                x1,
+                cy + 3,
+                fill="#18202c",
+                outline=track_rim,
+                width=1,
+            )
+            for tick_p in (25, 50, 75):
+                tk_x = int(round(x0 + (_vol_span_px * (tick_p / 100.0))))
+                cv_vol_slider.create_line(
+                    tk_x, cy - 5, tk_x, cy - 3, fill="#334155", width=1
+                )
+            if tx > x0:
+                cv_vol_slider.create_rectangle(
+                    x0,
+                    cy - 3,
+                    tx,
+                    cy + 3,
+                    fill=fill_col,
+                    outline=fill_col,
+                    width=1,
+                )
+            r_th = 7 if _vol_ui_state["hover"] else 6
+            cv_vol_slider.create_oval(
+                tx - r_th,
+                cy - r_th,
+                tx + r_th,
+                cy + r_th,
+                fill="#f8fafc",
+                outline=rim_col,
+                width=2,
+            )
+            lbl_vol_readout.config(text=txt_val, fg=txt_fg)
+
+        def _set_vol_from_x(ev_x):
+            rel = (float(ev_x) - float(_vol_pad_x)) / float(max(1, _vol_span_px))
+            new_pct = max(0, min(100, int(round(rel * 100.0))))
+            if new_pct != _clamp_alarm_volume_pct(var_alarm_volume.get()):
+                var_alarm_volume.set(str(new_pct))
+
+        def _on_vol_click(ev):
+            cv_vol_slider.focus_set()
+            _set_vol_from_x(ev.x)
+
+        def _on_vol_drag(ev):
+            _set_vol_from_x(ev.x)
+
+        def _on_vol_release(_ev):
+            prebake_alarm_tones_for_volume(
+                _clamp_alarm_volume_pct(var_alarm_volume.get()), pin=False
+            )
+
+        def _nudge_vol(delta):
+            nxt = max(
+                0, min(100, _clamp_alarm_volume_pct(var_alarm_volume.get()) + int(delta))
+            )
+            if nxt != _clamp_alarm_volume_pct(var_alarm_volume.get()):
+                var_alarm_volume.set(str(nxt))
+                prebake_alarm_tones_for_volume(nxt, pin=False)
+
+        cv_vol_slider.bind("<Button-1>", _on_vol_click)
+        cv_vol_slider.bind("<B1-Motion>", _on_vol_drag)
+        cv_vol_slider.bind("<ButtonRelease-1>", _on_vol_release)
+        cv_vol_slider.bind(
+            "<Enter>",
+            lambda _e: (_vol_ui_state.update(hover=True), _redraw_master_vol_slider()),
+            add="+",
+        )
+        cv_vol_slider.bind(
+            "<Leave>",
+            lambda _e: (_vol_ui_state.update(hover=False), _redraw_master_vol_slider()),
+            add="+",
+        )
+        cv_vol_slider.bind("<Left>", lambda _e: _nudge_vol(-5))
+        cv_vol_slider.bind("<Right>", lambda _e: _nudge_vol(5))
+        _prefs_modal_refs["refresh_vol_slider_fn"] = _redraw_master_vol_slider
+        _redraw_master_vol_slider()
+
+        vol_slider_tip = (
+            "Master Alarm & Voice Volume (0% – 100% · Default 75%):\n"
+            "• Scales Warning Sirens, Manual-Action Sirens, Upside/Unlock Chimes, Disconnect Tones,\n"
+            "  and Windows Speech Voice Callouts together on the same perceptual loudness curve.\n"
+            "• Default 75% sits at a balanced level out of the box (headroom up to 100%, softer down toward 0%).\n"
+            "• Click '🔊 Test' below to preview your selected level right away (even while Silent Mode is ON).\n"
+            "• Click 'SAVE & LAUNCH / SAVE CHANGES' on the main screen to save to disk ('↺ Undo Edits' supported)."
+        )
+        attach_tooltip(lbl_master_vol, vol_slider_tip)
+        attach_tooltip(cv_vol_slider, vol_slider_tip)
+        attach_tooltip(lbl_vol_readout, vol_slider_tip)
+
         r_audio = tk.Frame(sec2, bg="#131922")
         r_audio.pack(fill="x", pady=2)
         cb_voice = make_glass_checkbutton(
@@ -42676,7 +48223,7 @@ def show_preflight_window(
 
         btn_sim_hud_breach = make_stadium_button(
             r_ui_preview,
-            text="🚨 HUD Breach Mode: OFF",
+            text="🚨 HUD Breach Mode",
             font=("Arial", 9, "bold"),
             fill_color="#141820",
             fill_top_color="#1c212b",
@@ -42688,8 +48235,11 @@ def show_preflight_window(
             canvas_bg="#131922",
             width=238,
             height=26,
-            pad_x=14,
-            auto_width=False,
+            pad_x=18,
+            auto_width=True,
+            reserve_texts=("🚨 HUD Breach Mode: ON", "🚨 HUD Breach Mode"),
+            toggle_state=False,
+            toggle_on_hex="#ef4444",
         )
         btn_sim_hud_breach.pack(side="left", padx=(0, 6))
 
@@ -42698,7 +48248,8 @@ def show_preflight_window(
                 return
             if breach_visual_sim_active:
                 btn_sim_hud_breach.config(
-                    text="🚨 HUD Breach Mode: ACTIVE (ON)",
+                    text="🚨 HUD Breach Mode: ON",
+                    toggle_state=True,
                     fill_color="#7f1d1d",
                     fill_top_color="#991b1b",
                     border_color="#ef4444",
@@ -42709,7 +48260,8 @@ def show_preflight_window(
                 )
             else:
                 btn_sim_hud_breach.config(
-                    text="🚨 HUD Breach Mode: OFF",
+                    text="🚨 HUD Breach Mode",
+                    toggle_state=False,
                     fill_color="#141820",
                     fill_top_color="#1c212b",
                     border_color="#2e3746",
@@ -42756,7 +48308,7 @@ def show_preflight_window(
             "Preview the Post-Breach Return-to-Settings popup window without triggering a real breach.",
         )
 
-        # Compact experimental row tucked quietly inside Audio & Alerts
+        # Compact mobile push row tucked quietly inside Audio & Alerts
         r_mob_push = tk.Frame(sec2, bg="#131922")
         r_mob_push.pack(fill="x", pady=(6, 0))
         tk.Label(
@@ -42771,10 +48323,10 @@ def show_preflight_window(
         def _fmt_mobile_btn_txt():
             if is_mobile_push_configured(config):
                 pv = str(config.get("mobile_push_provider", "ntfy") or "ntfy").lower()
-                return f"🔔 Mobile Push Alerts (BETA): ON ({pv})"
+                return f"🔔 Mobile Push Alerts: ON ({pv})"
             if _has_legacy_short_ntfy_topic(config):
-                return "🔔 Mobile Push (BETA): TOPIC <10 CHARS"
-            return "🔔 Mobile Push Alerts (BETA): OFF"
+                return "🔔 Mobile Push: TOPIC <10 CHARS"
+            return "🔔 Mobile Push Alerts: OFF"
 
         _mob_on0 = is_mobile_push_configured(config)
         _mob_short0 = (not _mob_on0) and _has_legacy_short_ntfy_topic(config)
@@ -42795,7 +48347,7 @@ def show_preflight_window(
             pad_x=14,
             auto_width=False,
         )
-        btn_mobile_push.pack(side="left", padx=(0, 8))
+        btn_mobile_push.pack(side="left")
         _prefs_modal_refs["btn_mobile_push"] = btn_mobile_push
 
         def _refresh_mobile_push_btn():
@@ -42836,7 +48388,7 @@ def show_preflight_window(
                 except Exception:
                     pass
             apply_dark_title_bar(mdlg)
-            mdlg.title("PnL Enforcer — Mobile Push Alerts (Experimental BETA)")
+            mdlg.title("PnL Enforcer — Mobile Push Alerts")
             mdlg.config(bg="#0d1117", padx=22, pady=18)
             mdlg.resizable(False, False)
             mdlg.transient(dlg)
@@ -42853,15 +48405,6 @@ def show_preflight_window(
                 bg="#0d1117",
                 anchor="w",
             ).pack(side="left")
-            tk.Label(
-                m_hdr,
-                text="🧪 EXPERIMENTAL BETA",
-                font=("Arial", 8, "bold"),
-                fg="#fde68a",
-                bg="#3b2106",
-                padx=8,
-                pady=3,
-            ).pack(side="right", padx=(12, 0))
 
             tk.Label(
                 mdlg,
@@ -42904,7 +48447,7 @@ def show_preflight_window(
 
             make_glass_checkbutton(
                 m_body,
-                text="Enable 1-Way Mobile Push Alerts (BETA · Zero account balances ever sent)",
+                text="Enable 1-Way Mobile Push Alerts (Zero account balances ever sent)",
                 variable=var_m_en,
                 font=("Arial", 10, "bold"),
                 fg="#e2e8f0",
@@ -43297,7 +48840,7 @@ def show_preflight_window(
                 prov_lbl = draft["mobile_push_provider"]
                 log_event(
                     "CONFIG",
-                    f"Updated Mobile Push Alerts (BETA): {'ON (' + prov_lbl + ')' if is_mobile_push_configured(config) else 'OFF'}",
+                    f"Updated Mobile Push Alerts: {'ON (' + prov_lbl + ')' if is_mobile_push_configured(config) else 'OFF'}",
                 )
                 _refresh_mobile_push_btn()
                 _close_mdlg()
@@ -43361,18 +48904,9 @@ def show_preflight_window(
             dlg.wait_window(mdlg)
 
         btn_mobile_push.config(command=_open_mobile_alerts_dialog)
-        tk.Label(
-            r_mob_push,
-            text="🧪 EXPERIMENTAL BETA",
-            font=("Arial", 8, "bold"),
-            fg="#fde68a",
-            bg="#2b1b08",
-            padx=7,
-            pady=2,
-        ).pack(side="left")
         attach_tooltip(
             btn_mobile_push,
-            "1-Way Mobile Push Alerts (Experimental BETA — OFF by default):\n"
+            "1-Way Mobile Push Alerts (Optional — OFF by default):\n"
             "• Receive push notifications on your phone via ntfy (free, zero signup) or Pushover.\n"
             "• Sends event alerts only (Stops/Flattens, Urgent Manual-Exit notices, Trade-Closed-Flat recaps\n"
             "  with remaining room to Daily Stop, Warnings, and Disconnects) with zero account balances.\n"
@@ -43479,11 +49013,11 @@ def show_preflight_window(
         _ver_cnt_ch = "beta" if _is_beta_channel_build() else "main"
         attach_tooltip(
             cb_ver_cnt,
-            "Daily Active Version Totals (Zero-ID · Enabled by Default):\n"
-            f"• Sends ONLY {{\"version\":\"{APP_VERSION}\",\"channel\":\"{_ver_cnt_ch}\"}} once per ET day\n"
+            "Daily Active Version Totals (Zero-ID · Off by Default / Opt-In):\n"
+            f"• Off by default. If checked, sends ONLY {{\"version\":\"{APP_VERSION}\",\"channel\":\"{_ver_cnt_ch}\"}} once per ET day\n"
             "  starting the day after your first launch (1-day initial grace period).\n"
             "• No ID sent, no account data, nothing per-request stored — increments a single aggregate counter.\n"
-            "• Uncheck anytime to opt out persistently across future updates and Default resets."
+            "• Leave unchecked to stay opted out, or check anytime if you'd like your install counted."
         )
 
         _wb_dlg_st = read_windows_startup_status()
@@ -43715,12 +49249,198 @@ def show_preflight_window(
         trace_a_id = var_audio_test.trace_add(
             "write", lambda *_: audio_menu.config(text=var_audio_test.get())
         )
+        trace_vol_id = var_alarm_volume.trace_add(
+            "write", lambda *_: _sync_prefs_modal_state()
+        )
 
         _prefs_cleaned = {"done": False}
+        _prefs_from_destroy = {"flag": False}
+        _prefs_pulse_state = {"after_id": None, "active": False}
+        _prefs_def_hint_txt = (
+            "Click 'SAVE & LAUNCH / SAVE CHANGES' on main screen to apply to disk."
+        )
+        lbl_prefs_footer_hint = None
+        _is_beta_ch_static = _is_beta_channel_build()
+
+        def _apply_prefs_off_step(active_p_keys):
+            _vol_ui_state["pulse"] = False
+            if "master_volume" in active_p_keys:
+                _redraw_master_vol_slider()
+            if "voice_menu" in active_p_keys and voice_menu.winfo_exists():
+                voice_menu._hovered = False
+                voice_menu.config(
+                    fill_color="#141820",
+                    fill_top_color="#1c212b",
+                    border_color="#2e3746",
+                    fg="#cbd5e1",
+                )
+            if "btn_mobile_push" in active_p_keys and btn_mobile_push.winfo_exists():
+                btn_mobile_push._hovered = False
+                _refresh_mobile_push_btn()
+            if "btn_switch_channel" in active_p_keys:
+                if btn_switch_channel.winfo_exists():
+                    btn_switch_channel._hovered = False
+                    btn_switch_channel.config(
+                        fill_color="#141820",
+                        fill_top_color="#1c212b",
+                        border_color="#2e3746",
+                        fg="#7dd3fc",
+                    )
+                if lbl_rel_ch_badge.winfo_exists():
+                    lbl_rel_ch_badge.config(
+                        fg="#7dd3fc" if _is_beta_ch_static else "#cbd5e1",
+                        bg="#1a2636",
+                    )
+            if "cb_zero_id_checkin" in active_p_keys and cb_ver_cnt.winfo_exists():
+                cb_ver_cnt.config(fg="#94a3b8")
+            if "cb_win_boot" in active_p_keys and cb_win_boot.winfo_exists():
+                cb_win_boot.config(fg="#cbd5e1")
+            if (
+                "cb_confirm_quit_lockout" in active_p_keys
+                and cb_confirm_quit_lockout.winfo_exists()
+            ):
+                cb_confirm_quit_lockout.config(fg="#dce4ee")
+            _sync_prefs_modal_state()
+
+        def _stop_prefs_pulse(from_destroy=False):
+            aid_p = _prefs_pulse_state.get("after_id")
+            if aid_p is not None:
+                _prefs_pulse_state["after_id"] = None
+                try:
+                    dlg.after_cancel(aid_p)
+                except Exception:
+                    pass
+            was_act = bool(_prefs_pulse_state.get("active"))
+            _prefs_pulse_state["active"] = False
+            _vol_ui_state["pulse"] = False
+            if not was_act or from_destroy or _prefs_cleaned["done"]:
+                return
+            try:
+                if dlg.winfo_exists():
+                    _apply_prefs_off_step(pending_prefs_spot)
+                    if (
+                        lbl_prefs_footer_hint is not None
+                        and lbl_prefs_footer_hint.winfo_exists()
+                    ):
+                        lbl_prefs_footer_hint.config(
+                            text=_prefs_def_hint_txt,
+                            fg="#64748b",
+                            font=("Arial", 8),
+                        )
+            except Exception:
+                pass
+
+        def _start_prefs_spotlight(p_keys):
+            if not p_keys or _prefs_cleaned["done"] or not dlg.winfo_exists():
+                return
+            p_sched = build_tour_pulse_schedule()
+            p_theme = {
+                "border": "#67e8f9",
+                "fill": "#075985",
+                "fill_top": "#0284c7",
+                "fg": "#ffffff",
+            }
+            _prefs_pulse_state["active"] = True
+            if (
+                lbl_prefs_footer_hint is not None
+                and lbl_prefs_footer_hint.winfo_exists()
+            ):
+                lbl_prefs_footer_hint.config(
+                    text="✦ Spotlighting new Preferences & Audio settings — click anywhere to finish",
+                    fg="#7dd3fc",
+                    font=("Arial", 8, "bold"),
+                )
+
+            def _step_p_pulse(idx=0):
+                _prefs_pulse_state["after_id"] = None
+                try:
+                    if (
+                        not _prefs_pulse_state["active"]
+                        or _prefs_cleaned["done"]
+                        or not dlg.winfo_exists()
+                    ):
+                        return
+                    if idx >= len(p_sched):
+                        _stop_prefs_pulse(from_destroy=False)
+                        return
+                    is_on, dur_ms = p_sched[idx]
+                    if not is_on:
+                        _apply_prefs_off_step(p_keys)
+                    else:
+                        if "master_volume" in p_keys:
+                            _vol_ui_state["pulse"] = True
+                            _redraw_master_vol_slider()
+                        if "voice_menu" in p_keys and voice_menu.winfo_exists():
+                            if getattr(voice_menu, "_state", "normal") == "normal":
+                                voice_menu.config(
+                                    fill_color=p_theme["fill"],
+                                    fill_top_color=p_theme["fill_top"],
+                                    border_color=p_theme["border"],
+                                    fg=p_theme["fg"],
+                                )
+                        if (
+                            "btn_mobile_push" in p_keys
+                            and btn_mobile_push.winfo_exists()
+                            and getattr(btn_mobile_push, "_state", "normal") == "normal"
+                        ):
+                            btn_mobile_push.config(
+                                fill_color=p_theme["fill"],
+                                fill_top_color=p_theme["fill_top"],
+                                border_color=p_theme["border"],
+                                fg=p_theme["fg"],
+                            )
+                        if "btn_switch_channel" in p_keys:
+                            if (
+                                btn_switch_channel.winfo_exists()
+                                and getattr(btn_switch_channel, "_state", "normal")
+                                == "normal"
+                            ):
+                                btn_switch_channel.config(
+                                    fill_color=p_theme["fill"],
+                                    fill_top_color=p_theme["fill_top"],
+                                    border_color=p_theme["border"],
+                                    fg=p_theme["fg"],
+                                )
+                            elif lbl_rel_ch_badge.winfo_exists():
+                                lbl_rel_ch_badge.config(
+                                    fg="#ffffff",
+                                    bg="#0284c7",
+                                )
+                        if (
+                            "cb_zero_id_checkin" in p_keys
+                            and cb_ver_cnt.winfo_exists()
+                        ):
+                            cb_ver_cnt.config(fg="#67e8f9")
+                        if "cb_win_boot" in p_keys and cb_win_boot.winfo_exists():
+                            cb_win_boot.config(fg="#67e8f9")
+                        if (
+                            "cb_confirm_quit_lockout" in p_keys
+                            and cb_confirm_quit_lockout.winfo_exists()
+                        ):
+                            cb_confirm_quit_lockout.config(
+                                fg="#67e8f9", disabledforeground="#67e8f9"
+                            )
+                    _prefs_pulse_state["after_id"] = dlg.after(
+                        int(dur_ms), lambda: _step_p_pulse(idx + 1)
+                    )
+                except Exception:
+                    _stop_prefs_pulse(from_destroy=False)
+
+            _step_p_pulse(0)
+
+        voice_menu.bind(
+            "<Button-1>", lambda _e: _stop_prefs_pulse(from_destroy=False), add="+"
+        )
+        dlg.bind(
+            "<Button-1>", lambda _e: _stop_prefs_pulse(from_destroy=False), add="+"
+        )
+        dlg._prefs_pulse_state = _prefs_pulse_state
+        dlg._stop_prefs_pulse_fn = _stop_prefs_pulse
 
         def _cleanup_prefs_modal(restore_invalid_poll=True):
             if _prefs_cleaned["done"]:
                 return
+            _stop_prefs_pulse(from_destroy=_prefs_from_destroy["flag"])
             _prefs_cleaned["done"] = True
             mob_d = _prefs_modal_refs.get("mobile_dlg")
             if mob_d is not None:
@@ -43745,6 +49465,7 @@ def show_preflight_window(
             for _var_obj, _tid in (
                 (var_tts_voice, trace_v_id),
                 (var_audio_test, trace_a_id),
+                (var_alarm_volume, trace_vol_id),
             ):
                 try:
                     _var_obj.trace_remove("write", _tid)
@@ -43753,6 +49474,7 @@ def show_preflight_window(
             for k in list(_prefs_modal_refs.keys()):
                 _prefs_modal_refs[k] = None
             _restore_pf_modal_focus(dlg)
+            _refresh_undo_edits_btn()
 
         _prefs_modal_refs["cleanup_fn"] = lambda: _cleanup_prefs_modal(
             restore_invalid_poll=True
@@ -43797,20 +49519,22 @@ def show_preflight_window(
 
         def _on_dlg_destroy(event):
             if event.widget is dlg and not _prefs_cleaned["done"]:
+                _prefs_from_destroy["flag"] = True
                 _cleanup_prefs_modal(restore_invalid_poll=True)
 
         dlg.bind("<Destroy>", _on_dlg_destroy)
 
         b_row = tk.Frame(dlg, bg="#0d1117")
         b_row.pack(fill="x", pady=(2, 0))
-        tk.Label(
+        lbl_prefs_footer_hint = tk.Label(
             b_row,
-            text="Click 'SAVE & LAUNCH / SAVE CHANGES' on main screen to apply to disk.",
+            text=_prefs_def_hint_txt,
             font=("Arial", 8),
             fg="#64748b",
             bg="#0d1117",
             anchor="w",
-        ).pack(side="left", padx=(0, 14))
+        )
+        lbl_prefs_footer_hint.pack(side="left", padx=(0, 14))
         btn_done = make_stadium_button(
             b_row,
             text="Done ✓",
@@ -43838,6 +49562,8 @@ def show_preflight_window(
         center_dialog_over_parent(dlg, parent=pf)
         dlg.grab_set()
         dlg.focus_set()
+        if pending_prefs_spot:
+            dlg.after(40, lambda ks=pending_prefs_spot: _start_prefs_spotlight(ks))
         pf.wait_window(dlg)
 
     prefs_sum_font = tkfont.Font(root=pf, family="Arial", size=9, weight="bold")
@@ -43868,7 +49594,14 @@ def show_preflight_window(
             fg=(
                 "#f87171"
                 if breach_visual_sim_active
-                else ("#fbbf24" if var_mute_all_audio.get() else "#94a3b8")
+                else (
+                    "#fbbf24"
+                    if (
+                        var_mute_all_audio.get()
+                        or _clamp_alarm_volume_pct(var_alarm_volume.get()) <= 0
+                    )
+                    else "#94a3b8"
+                )
             )
         ),
     )
@@ -43892,10 +49625,26 @@ def show_preflight_window(
             return
         sw_txt = "Reset" if var_reset925.get() else "Carry"
         pos_txt = "Ignored" if var_ignore_preexisting.get() else "Tracked"
+        vol_p_now = _clamp_alarm_volume_pct(var_alarm_volume.get())
+        eff_sil_ui = bool(var_mute_all_audio.get() or vol_p_now <= 0)
         if var_mute_all_audio.get():
             audio_txt = "🔇 Audio: MUTED"
+            audio_short = "🔇 MUTED"
+        elif vol_p_now <= 0:
+            audio_txt = "🔇 Vol: 0%"
+            audio_short = "🔇 Vol 0%"
         else:
-            audio_txt = f"Voice: {'ON' if var_voice_cues.get() else 'OFF'}"
+            v_sfx = (
+                f"Vol {vol_p_now}% · "
+                if vol_p_now != DEFAULT_ALARM_VOLUME_PCT
+                else ""
+            )
+            audio_txt = f"{v_sfx}Voice: {'ON' if var_voice_cues.get() else 'OFF'}"
+            audio_short = (
+                f"Vol {vol_p_now}%"
+                if vol_p_now != DEFAULT_ALARM_VOLUME_PCT
+                else f"Voice: {'ON' if var_voice_cues.get() else 'OFF'}"
+            )
         raw_p = str(var_poll.get()).strip()
         try:
             p_sec = max(1, int(float(raw_p))) if raw_p else "?"
@@ -43906,7 +49655,6 @@ def show_preflight_window(
         sim_sfx = " · 🚨 Breach Sim: ON" if breach_visual_sim_active else ""
         wb_short = " · Boot: ON" if var_start_with_windows.get() else ""
         sim_short = " · 🚨 Breach Sim" if breach_visual_sim_active else ""
-        audio_short = "🔇 MUTED" if var_mute_all_audio.get() else audio_txt
 
         tier0 = (
             f"9:30/{format_rth_close_short_label()} Ratchets: {sw_txt} · Swings: {pos_txt} · "
@@ -43945,7 +49693,7 @@ def show_preflight_window(
                 fg=(
                     "#f87171"
                     if breach_visual_sim_active
-                    else ("#fbbf24" if var_mute_all_audio.get() else "#94a3b8")
+                    else ("#fbbf24" if eff_sil_ui else "#94a3b8")
                 ),
             )
         except Exception:
@@ -43968,6 +49716,7 @@ def show_preflight_window(
         var_reset925,
         var_ignore_preexisting,
         var_mute_all_audio,
+        var_alarm_volume,
         var_voice_cues,
         var_upside_chime,
         var_poll,
@@ -44001,7 +49750,7 @@ def show_preflight_window(
         pad_x=10,
         reserve_texts=(
             "Positions (0)",
-            "🛡️ Ignored (9) ▸",
+            "Ignored (9) ▸",
             "⚡ Tracked (9) ▸",
         ),
         command=lambda: show_preexisting_positions_dialog(from_launch=False),
@@ -44681,6 +50430,18 @@ def show_preflight_window(
                     fg="#fde68a",
                     width=158,
                 )
+            elif _clamp_alarm_volume_pct(var_alarm_volume.get()) <= 0:
+                btn_prefs_card3.config(
+                    text="🔇 Vol 0% · Prefs...",
+                    fill_color="#291d0e",
+                    fill_top_color="#382813",
+                    border_color="#b45309",
+                    hover_fill="#362612",
+                    hover_fill_top="#473218",
+                    hover_border="#f59e0b",
+                    fg="#fde68a",
+                    width=158,
+                )
             else:
                 btn_prefs_card3.config(
                     text="⚙ Preferences & Audio...",
@@ -44697,12 +50458,13 @@ def show_preflight_window(
             pass
 
     var_mute_all_audio.trace_add("write", _refresh_prefs_card3_btn_style)
+    var_alarm_volume.trace_add("write", _refresh_prefs_card3_btn_style)
     _refresh_prefs_card3_btn_style()
     _refresh_done_today_pill()
     attach_tooltip(
         btn_prefs_card3,
         "Open Preferences & Audio Settings:\n"
-        "• Session Behavior: Reset Profit Ratchets at 9:30 AM & 4:00 PM Switch & Swing Filter\n"
+        "• Session Behavior: 9:30 AM & 4:00 PM Ratchet Reset, Swing Filter & Post-Lockout Quit Check\n"
         "• Audio & Voice Cues: Silent Mode (Mute All), Voice Cues, Upside Chime & Sound/Dry-Run Tester\n"
         "• System & Telemetry: API Poll Interval (s), Debug Terminal, Startup Update Check, Version Totals, Windows Startup, Release Channel & Safe Logs"
     )
@@ -44850,8 +50612,6 @@ def show_preflight_window(
         return_parts=True
     )
 
-    _pf_sched_state = {"sig": None, "date": "", "last_idle_txt": ""}
-
     def _compute_pf_idle_status(now_et_arg):
         if is_in_trade_tamper_locked():
             return (
@@ -44938,8 +50698,31 @@ def show_preflight_window(
                 ):
                     default_status_lbl.config(text=_idle_t_rh, fg=_idle_fg_rh)
                     _pf_sched_state["last_idle_txt"] = _idle_t_rh
+                    _pf_sched_state["notice"] = None
                 _pf_sched_state["sig"] = _sig_rh
                 _pf_sched_state["date"] = _d_rh
+            if (
+                _pf_sched_state.get("notice") is not None
+                and default_status_lbl is not None
+                and default_status_lbl.winfo_exists()
+            ):
+                _cur_lbl_txt = str(default_status_lbl.cget("text"))
+                _do_rev, _do_clr = should_revert_pf_status_notice(
+                    _pf_sched_state.get("notice"),
+                    _cur_lbl_txt,
+                    adapter_connected=(active_adapter is not None),
+                    now_mono=time.monotonic(),
+                    ok_ttl_sec=12.0,
+                    spotlight_active=(
+                        pf_timer_state.get("pulse_stop_fn") is not None
+                    ),
+                )
+                if _do_rev:
+                    default_status_lbl.config(text=_idle_t_rh, fg=_idle_fg_rh)
+                    _pf_sched_state["last_idle_txt"] = _idle_t_rh
+                    _pf_sched_state["notice"] = None
+                elif _do_clr:
+                    _pf_sched_state["notice"] = None
         except Exception as _rh_ex:
             try:
                 log_event(
@@ -45224,6 +51007,7 @@ def show_preflight_window(
         )
         rp_frame.pack(fill="x", pady=(4, 0))
         rp_frame.pack_propagate(False)
+        _rp_refs["frame"] = rp_frame
 
         cv_ratchet_prev = tk.Canvas(
             rp_frame,
@@ -46061,10 +51845,12 @@ def show_preflight_window(
         if ao_on_btn:
             btn_alarms_only.config(
                 text=(
-                    "🔒 🔔 Alarms Only: ON"
+                    "🔒 Alarms Only"
                     if ao_locked_btn
-                    else "🔔 Alarms Only: ON"
+                    else "Alarms Only"
                 ),
+                toggle_state=True,
+                toggle_on_hex="#f59e0b",
                 fill_color="#78350f",
                 fill_top_color="#92400e",
                 border_color="#f59e0b",
@@ -46078,10 +51864,12 @@ def show_preflight_window(
         else:
             btn_alarms_only.config(
                 text=(
-                    "🔒 🔔 Alarms Only: OFF"
+                    "🔒 Alarms Only"
                     if ao_locked_btn
-                    else "🔔 Alarms Only: OFF"
+                    else "Alarms Only"
                 ),
+                toggle_state=False,
+                toggle_on_hex="#f59e0b",
                 fill_color="#141820",
                 fill_top_color="#1c212b",
                 border_color="#475569",
@@ -46164,6 +51952,75 @@ def show_preflight_window(
                 disabledforeground="#526070",
             )
 
+    def _refresh_session_pacing_btn_style(in_trade_locked=None):
+        if btn_session_pacing is None or not btn_session_pacing.winfo_exists():
+            return
+        if in_trade_locked is None:
+            in_trade_locked = is_in_trade_tamper_locked()
+        ao_on = bool(var_alarms_only.get())
+        p_any = bool(var_tw_enable.get() or var_mt_enable.get())
+        if in_trade_locked:
+            p_on = (not ao_on) and p_any
+            if lbl_session_pacing is not None:
+                lbl_session_pacing.config(fg="#fbbf24" if p_on else "#526070")
+            if p_on:
+                btn_session_pacing.config(
+                    state="normal",
+                    fill_color="#2a1f10",
+                    fill_top_color="#382814",
+                    border_color="#b45309",
+                    hover_fill="#332512",
+                    hover_fill_top="#443016",
+                    hover_border="#f59e0b",
+                    fg="#fde68a",
+                )
+            else:
+                btn_session_pacing.config(
+                    state="disabled",
+                    fill_color="#11161e",
+                    fill_top_color="#161c26",
+                    border_color="#222d3d",
+                    fg="#526070",
+                    disabledforeground="#526070",
+                )
+        elif ao_on:
+            if lbl_session_pacing is not None:
+                lbl_session_pacing.config(fg="#526070")
+            btn_session_pacing.config(
+                state="disabled",
+                fill_color="#11161e",
+                fill_top_color="#161c26",
+                border_color="#222d3d",
+                fg="#526070",
+                disabledforeground="#526070",
+            )
+        elif p_any:
+            if lbl_session_pacing is not None:
+                lbl_session_pacing.config(fg="#dce4ee")
+            btn_session_pacing.config(
+                state="normal",
+                fill_color="#0f2537",
+                fill_top_color="#16354d",
+                border_color="#38bdf8",
+                hover_fill="#133047",
+                hover_fill_top="#1c4361",
+                hover_border="#7dd3fc",
+                fg="#e0f2fe",
+            )
+        else:
+            if lbl_session_pacing is not None:
+                lbl_session_pacing.config(fg="#97a7b9")
+            btn_session_pacing.config(
+                state="normal",
+                fill_color="#141820",
+                fill_top_color="#1c212b",
+                border_color="#2e3746",
+                hover_fill="#181e28",
+                hover_fill_top="#232a36",
+                hover_border="#38bdf8",
+                fg="#94a3b8",
+            )
+
     def refresh_smart_dimming(*_):
         if _tamper_sync_guard["busy"]:
             return
@@ -46197,6 +52054,28 @@ def show_preflight_window(
                 )
                 var_open_cd.set(bool(config.get("enable_open_cooldown", False)))
                 var_cd_mins.set(f"{config.get('open_cooldown_mins', 1.0):g}")
+                _, _, lk_tw_s, lk_tw_e = normalize_trading_window_pair(
+                    config.get("trading_window_start", "09:30"),
+                    config.get("trading_window_end", "11:30"),
+                )
+                var_tw_enable.set(
+                    bool(config.get("enable_trading_window", False))
+                )
+                var_tw_start.set(lk_tw_s)
+                var_tw_end.set(lk_tw_e)
+                var_tw_flat_end.set(
+                    bool(config.get("trading_window_flatten_at_end", False))
+                )
+                var_mt_enable.set(
+                    bool(config.get("enable_max_trades_per_day", False))
+                )
+                var_mt_max.set(
+                    str(
+                        _clamp_max_trades_per_day(
+                            config.get("max_trades_per_day", 5)
+                        )
+                    )
+                )
                 var_flatten.set(bool(config.get("enable_auto_flatten", False)))
                 _opt_waiver_guard["suppress"] = True
                 try:
@@ -46293,10 +52172,14 @@ def show_preflight_window(
         broker_acct_capsule.configure(
             cursor="arrow" if in_trade_locked else "hand2"
         )
-        btn_full_risk.config(state="disabled" if in_trade_locked else "normal")
-        btn_half_risk.config(state="disabled" if in_trade_locked else "normal")
+        if btn_preset_menu is not None:
+            btn_preset_menu.config(
+                state="disabled" if in_trade_locked else "normal"
+            )
+        refresh_preset_buttons_highlight()
         _refresh_reanchor_pill()
         _refresh_tilt_filter_pill()
+        _refresh_session_pacing_pill()
         _sync_prefs_modal_state()
         if btn_restore_def is not None:
             btn_restore_def.config(
@@ -46437,6 +52320,7 @@ def show_preflight_window(
             )
             _style_locked_entry(ent_cd_mins, cd_armed)
             lbl_cd_mins.config(fg="#fbbf24" if cd_armed else "#526070")
+            _refresh_session_pacing_btn_style(in_trade_locked=True)
 
             cb_day_flat.config(
                 state="disabled",
@@ -46629,6 +52513,7 @@ def show_preflight_window(
             cb_open_cd.config(state="disabled")
             ent_cd_mins.config(state="disabled")
             lbl_cd_mins.config(fg="#526070")
+            _refresh_session_pacing_btn_style(in_trade_locked=False)
 
             cb_day_flat.config(state="disabled")
             cb_opt_flat.config(state="disabled")
@@ -46732,6 +52617,7 @@ def show_preflight_window(
                     cb_open_cd.config(state="disabled")
                     ent_cd_mins.config(state="disabled")
                     lbl_cd_mins.config(fg="#526070")
+            _refresh_session_pacing_btn_style(in_trade_locked=False)
 
             cb_day_flat.config(state="normal")
             if var_open_flat.get() or var_tilt_cd.get() or var_flatten.get():
@@ -46817,6 +52703,9 @@ def show_preflight_window(
     var_lock_os.trace_add("write", _on_toggle_lock_os)
     for trace_var in (
         var_alarms_only,
+        var_tw_enable,
+        var_tw_flat_end,
+        var_mt_enable,
         var_pm_w1_on, var_pm_w2_on, var_pm_lock_on,
         var_t1_w1_on, var_t1_w2_on, var_t2_on, var_t3_on, var_t4_on
     ):
@@ -46825,8 +52714,12 @@ def show_preflight_window(
         var_tilt_count,
         var_tilt_window,
         var_cd_mins,
+        var_tw_start,
+        var_tw_end,
+        var_mt_max,
         var_daily_lock_mins,
         var_poll,
+        var_alarm_volume,
         var_tts_voice,
         var_reanchor,
         var_voice_cues,
@@ -46838,6 +52731,46 @@ def show_preflight_window(
         var_flatten_options,
     ):
         _uv_tr.trace_add("write", _schedule_undo_btn_refresh)
+    for _pr_tr in (
+        var_alarms_only,
+        var_open_flat,
+        var_tilt_cd,
+        var_tilt_count,
+        var_tilt_window,
+        var_open_cd,
+        var_cd_mins,
+        var_tw_enable,
+        var_tw_start,
+        var_tw_end,
+        var_tw_flat_end,
+        var_mt_enable,
+        var_mt_max,
+        var_flatten,
+        var_kill_tos,
+        var_kill_wb,
+        var_lock_os,
+        var_daily_lock_mins,
+        var_reset925,
+        var_ignore_preexisting,
+        var_pm_w1_on,
+        var_pm_w2_on,
+        var_pm_lock_on,
+        var_t1_w1_on,
+        var_t1_w2_on,
+        var_t2_on,
+        var_t3_on,
+        var_t4_on,
+    ):
+        _pr_tr.trace_add("write", refresh_preset_buttons_highlight)
+    for _sp_tr in (
+        var_tw_enable,
+        var_tw_start,
+        var_tw_end,
+        var_tw_flat_end,
+        var_mt_enable,
+        var_mt_max,
+    ):
+        _sp_tr.trace_add("write", _refresh_session_pacing_pill)
     refresh_smart_dimming()
 
     _pf_streak_prev_locked = {
@@ -46960,6 +52893,7 @@ def show_preflight_window(
             "committed_today": bool(is_committed_for_today()),
             "alarms_only_mode": bool(var_alarms_only.get()),
             "mute_all_audio": bool(var_mute_all_audio.get()),
+            "alarm_volume_pct": _clamp_alarm_volume_pct(var_alarm_volume.get()),
             "is_rth_now": rth_live_fp,
             "et_mins": et_mins_fp,
             "market_closed_day": mkt_closed_fp,
@@ -46971,6 +52905,14 @@ def show_preflight_window(
             "enable_consec_loss_cooldown": bool(var_tilt_cd.get()),
             "consec_loss_count": var_tilt_count.get(),
             "consec_loss_window_mins": var_tilt_window.get(),
+            "enable_trading_window": bool(var_tw_enable.get()),
+            "trading_window_start": var_tw_start.get(),
+            "trading_window_end": var_tw_end.get(),
+            "trading_window_flatten_at_end": bool(var_tw_flat_end.get()),
+            "enable_max_trades_per_day": bool(var_mt_enable.get()),
+            "max_trades_per_day": var_mt_max.get(),
+            "win_trades": int(win_trades),
+            "loss_trades": int(loss_trades),
             "enable_auto_flatten": bool(var_flatten.get()),
             "enable_flatten_options": bool(var_flatten_options.get()),
             "options_waiver_verified": bool(is_options_waiver_verified(config)),
@@ -47183,9 +53125,16 @@ def show_preflight_window(
     for _fp_tv in (
         var_broker,
         var_mute_all_audio,
+        var_alarm_volume,
         var_tilt_count,
         var_tilt_window,
         var_cd_mins,
+        var_tw_enable,
+        var_tw_start,
+        var_tw_end,
+        var_tw_flat_end,
+        var_mt_enable,
+        var_mt_max,
         var_daily_lock_mins,
         var_reset925,
         var_ignore_preexisting,
@@ -47321,8 +53270,8 @@ def show_preflight_window(
 
     btn_alarms_only = make_stadium_button(
         btn_frame,
-        text="🔔 Alarms Only: OFF",
-        font=("Arial", 10, "bold"),
+        text="Alarms Only",
+        font=("Arial", 9, "bold"),
         fill_color="#141820",
         fill_top_color="#1c212b",
         border_color="#475569",
@@ -47335,6 +53284,8 @@ def show_preflight_window(
         height=38,
         pad_x=22,
         auto_width=False,
+        toggle_state=False,
+        toggle_on_hex="#f59e0b",
         command=_on_toggle_alarms_only,
     )
     btn_alarms_only.pack(side="right", padx=(0, 12))
@@ -47440,6 +53391,15 @@ def show_preflight_window(
     refresh_smart_dimming()
     _capture_pf_undo_snapshot()
     _refresh_undo_edits_btn()
+    pf._pf_preset_actions = {
+        "standard": apply_standard_full_preset,
+        "half": apply_half_risk_preset,
+        "load_profile": apply_named_rule_profile,
+        "open_manager": open_rule_profiles_dialog,
+        "open_pacing": open_session_pacing_dialog,
+        "rebuild_menu": rebuild_preset_dropdown,
+        "detect_state": _detect_active_preset_state,
+    }
 
     tk.Label(
         ver_frame,
@@ -47451,9 +53411,10 @@ def show_preflight_window(
 
     def pulse_relocated_controls(mode="all"):
         """Pulses the border and surface glow of key or newly added Pre-Flight
-        controls using build_tour_pulse_schedule() (~9.3s calm sky-blue cadence,
-        starting immediately ON for 1.0s). Stops automatically on any click."""
+        controls using build_tour_pulse_schedule() (~6.1s calm sky-blue cadence,
+        starting immediately ON for 480ms). Stops automatically on any click."""
         _stop_control_pulse()
+        pf_timer_state["pending_prefs_spotlight"] = ()
         if not pf.winfo_exists() or pf_timer_state.get("closing"):
             return
 
@@ -47466,36 +53427,198 @@ def show_preflight_window(
         pulse_sched = build_tour_pulse_schedule()
         is_new_only = str(mode or "all").lower() == "new"
 
-        if is_new_only:
-            target_btns = [
-                btn_logs_menu,
-                btn_report_bug,
-                btn_commit_today_pill,
-                btn_done_today_pill,
-            ]
-            c3_keys = ("recheck_trade_perm", "open_demo_pad")
-        else:
-            target_btns = [
-                btn_logs_menu,
-                btn_report_bug,
-                btn_privacy_mode,
-                btn_tilt_filter,
-                btn_commit_today_pill,
-                btn_done_today_pill,
-                btn_prefs_card3,
-                btn_alarms_only,
-            ]
-            c3_keys = ("edit_api_keys", "recheck_trade_perm", "open_demo_pad")
+        def _pulse_stadium(btn_w, fallback_fn=None):
+            if btn_w is None or not btn_w.winfo_exists():
+                if callable(fallback_fn):
+                    fallback_fn()
+                return
+            if (
+                bool(btn_w.winfo_manager())
+                and getattr(btn_w, "_state", "normal") == "normal"
+            ):
+                btn_w.config(
+                    fill_color=spotlight_theme["fill"],
+                    fill_top_color=spotlight_theme["fill_top"],
+                    border_color=spotlight_theme["border"],
+                    fg=spotlight_theme["fg"],
+                )
+            elif callable(fallback_fn):
+                fallback_fn()
+            else:
+                btn_w.config(border_color=spotlight_theme["border"])
 
-        static_btn_snapshots = {}
-        for sb_w in (btn_report_bug,):
-            if sb_w is not None and sb_w.winfo_exists():
-                static_btn_snapshots[sb_w] = {
-                    "fill_color": getattr(sb_w, "_fill", "#141820"),
-                    "fill_top_color": getattr(sb_w, "_fill_top", "#1c212b"),
-                    "border_color": getattr(sb_w, "_border", "#2e3746"),
-                    "fg": getattr(sb_w, "_fg", "#cbd5e1"),
-                }
+        def _clear_hover(btn_w):
+            if btn_w is not None and btn_w.winfo_exists():
+                btn_w._hovered = False
+
+        def _restore_preset_btn():
+            _clear_hover(btn_preset_menu)
+            refresh_preset_buttons_highlight()
+            if btn_preset_menu is not None and btn_preset_menu.winfo_exists():
+                btn_preset_menu.config(
+                    state="disabled" if is_in_trade_tamper_locked() else "normal"
+                )
+
+        def _restore_pacing_btn():
+            _clear_hover(btn_session_pacing)
+            _refresh_session_pacing_btn_style()
+
+        def _on_pacing_fallback():
+            if lbl_session_pacing is not None and lbl_session_pacing.winfo_exists():
+                lbl_session_pacing.config(fg="#67e8f9")
+            if btn_session_pacing is not None and btn_session_pacing.winfo_exists():
+                btn_session_pacing.config(border_color=spotlight_theme["border"])
+
+        def _on_preset_fallback():
+            if btn_preset_menu is not None and btn_preset_menu.winfo_exists():
+                btn_preset_menu.config(
+                    fill_color=spotlight_theme["fill"],
+                    fill_top_color=spotlight_theme["fill_top"],
+                    border_color=spotlight_theme["border"],
+                )
+
+        def _on_undo_fallback():
+            if btn_save_def is not None and btn_save_def.winfo_exists():
+                btn_save_def.config(border_color=spotlight_theme["border"])
+
+        def _restore_undo_btn():
+            _clear_hover(btn_undo_edits)
+            _refresh_undo_edits_btn()
+            if btn_save_def is not None and btn_save_def.winfo_exists():
+                btn_save_def._hovered = False
+                btn_save_def.config(
+                    border_color="#222d3d"
+                    if getattr(btn_save_def, "_state", "normal") != "normal"
+                    else "#2e3746"
+                )
+
+        def _on_ratchet_box():
+            rp_fr = _rp_refs.get("frame")
+            if rp_fr is not None and rp_fr.winfo_exists():
+                rp_fr.config(highlightbackground=spotlight_theme["border"])
+
+        def _off_ratchet_box():
+            rp_fr = _rp_refs.get("frame")
+            if rp_fr is not None and rp_fr.winfo_exists():
+                rp_fr.config(highlightbackground="#243040")
+
+        def _on_flight_plan_box():
+            fr_fp = _fp_refs.get("frame")
+            cv_fp = _fp_refs.get("canvas")
+            if fr_fp is not None and fr_fp.winfo_exists():
+                fr_fp.config(
+                    bg=spotlight_theme["fill"],
+                    highlightbackground=spotlight_theme["border"],
+                )
+            if cv_fp is not None and cv_fp.winfo_exists():
+                cv_fp.config(bg=spotlight_theme["fill"])
+
+        def _on_capsule():
+            _capsule_state["pulse_border"] = spotlight_theme["border"]
+            if not is_in_trade_tamper_locked():
+                _capsule_state["pulse_fill"] = spotlight_theme["fill"]
+                _capsule_state["pulse_fill_top"] = spotlight_theme["fill_top"]
+            _redraw_broker_acct_capsule()
+
+        def _off_capsule():
+            _capsule_state["pulse_border"] = None
+            _capsule_state["pulse_fill"] = None
+            _capsule_state["pulse_fill_top"] = None
+            _redraw_broker_acct_capsule()
+
+        def _restore_report_bug():
+            _clear_hover(btn_report_bug)
+            if btn_report_bug is not None and btn_report_bug.winfo_exists():
+                btn_report_bug.config(
+                    fill_color="#141820",
+                    fill_top_color="#1c212b",
+                    border_color="#2e3746",
+                    fg="#cbd5e1",
+                )
+
+        pf_target_registry = {
+            "btn_session_pacing": (
+                lambda: _pulse_stadium(btn_session_pacing, _on_pacing_fallback),
+                _restore_pacing_btn,
+            ),
+            "btn_preset_menu": (
+                lambda: _pulse_stadium(btn_preset_menu, _on_preset_fallback),
+                _restore_preset_btn,
+            ),
+            "btn_prefs_card3": (
+                lambda: _pulse_stadium(btn_prefs_card3),
+                lambda: (_clear_hover(btn_prefs_card3), _refresh_prefs_card3_btn_style()),
+            ),
+            "btn_review_ignored": (
+                lambda: _pulse_stadium(btn_review_ignored),
+                lambda: (_clear_hover(btn_review_ignored), _refresh_ignored_positions_pill()),
+            ),
+            "ratchet_pills": (_on_ratchet_box, _off_ratchet_box),
+            "fp_full_plan": (_on_flight_plan_box, _refresh_flight_plan_bar),
+            "btn_undo_edits": (
+                lambda: _pulse_stadium(btn_undo_edits, _on_undo_fallback),
+                _restore_undo_btn,
+            ),
+            "btn_done_today_pill": (
+                lambda: _pulse_stadium(btn_done_today_pill),
+                lambda: (_clear_hover(btn_done_today_pill), _refresh_done_today_pill()),
+            ),
+            "btn_commit_today_pill": (
+                lambda: _pulse_stadium(btn_commit_today_pill),
+                lambda: (_clear_hover(btn_commit_today_pill), _refresh_commit_today_pill()),
+            ),
+            "btn_logs_menu": (
+                lambda: _pulse_stadium(btn_logs_menu),
+                lambda: (_clear_hover(btn_logs_menu), _refresh_logs_menu_btn_style()),
+            ),
+            "btn_report_bug": (
+                lambda: _pulse_stadium(btn_report_bug),
+                _restore_report_bug,
+            ),
+            "btn_privacy_mode": (
+                lambda: _pulse_stadium(btn_privacy_mode),
+                lambda: (_clear_hover(btn_privacy_mode), _refresh_privacy_mode_ui()),
+            ),
+            "btn_tilt_filter": (
+                lambda: _pulse_stadium(btn_tilt_filter),
+                lambda: (_clear_hover(btn_tilt_filter), _refresh_tilt_filter_btn_style()),
+            ),
+            "btn_alarms_only": (
+                lambda: _pulse_stadium(btn_alarms_only),
+                lambda: (_clear_hover(btn_alarms_only), _refresh_alarms_only_btn_style()),
+            ),
+            "capsule_broker": (_on_capsule, _off_capsule),
+        }
+
+        if is_new_only:
+            sel_spot = resolve_spotlight_selection(config)
+            active_keys = tuple(sel_spot["pf_targets"])
+            pf_timer_state["pending_prefs_spotlight"] = tuple(
+                sel_spot["prefs_targets"]
+            )
+        else:
+            active_keys = (
+                "capsule_broker",
+                "btn_logs_menu",
+                "btn_report_bug",
+                "btn_privacy_mode",
+                "btn_preset_menu",
+                "btn_tilt_filter",
+                "btn_session_pacing",
+                "btn_review_ignored",
+                "btn_commit_today_pill",
+                "btn_done_today_pill",
+                "btn_prefs_card3",
+                "btn_alarms_only",
+                "c3:edit_api_keys",
+                "c3:recheck_trade_perm",
+                "c3:open_demo_pad",
+            )
+
+        c3_keys = tuple(
+            k.split(":", 1)[1] for k in active_keys if str(k).startswith("c3:")
+        )
+        reg_keys = tuple(k for k in active_keys if k in pf_target_registry)
 
         prev_status_txt = None
         prev_status_fg = None
@@ -47504,36 +53627,31 @@ def show_preflight_window(
             prev_status_fg = str(default_status_lbl.cget("fg"))
 
         tamper_lk_start = is_in_trade_tamper_locked()
-        hint_txt = (
-            "✦ Spotlighting available controls (locked stops paused while In Trade / Committed) — click anywhere to finish"
-            if tamper_lk_start
-            else (
-                "✦ Spotlighting new controls — click anywhere to finish early"
-                if is_new_only
-                else "✦ Spotlighting controls — click anywhere to finish early"
+        has_prefs_handoff = bool(pf_timer_state.get("pending_prefs_spotlight"))
+        if tamper_lk_start:
+            hint_txt = (
+                "✦ Spotlighting new controls (locked stops paused) — click '⚙ Preferences & Audio...' to spotlight new settings inside"
+                if (is_new_only and has_prefs_handoff)
+                else "✦ Spotlighting available controls (locked stops paused while In Trade / Committed) — click anywhere to finish"
             )
-        )
+        elif is_new_only:
+            hint_txt = (
+                "✦ Spotlighting new controls — click '⚙ Preferences & Audio...' to spotlight new settings inside"
+                if has_prefs_handoff
+                else "✦ Spotlighting new controls — click anywhere to finish early"
+            )
+        else:
+            hint_txt = "✦ Spotlighting controls — click anywhere to finish early"
+
         if default_status_lbl is not None and default_status_lbl.winfo_exists():
             default_status_lbl.config(text=hint_txt, fg="#7dd3fc")
 
         def _apply_off_step():
-            _capsule_state["pulse_border"] = None
-            _capsule_state["pulse_fill"] = None
-            _capsule_state["pulse_fill_top"] = None
-            pf_timer_state["card3_pulse_keys"] = ()
-            _redraw_broker_acct_capsule()
-            for sb_w, snap_kw in static_btn_snapshots.items():
-                if sb_w in target_btns and sb_w.winfo_exists():
-                    sb_w.config(**snap_kw)
-            if not is_new_only:
-                _refresh_privacy_mode_ui()
-                _refresh_tilt_filter_btn_style()
-                _refresh_alarms_only_btn_style()
-                _refresh_prefs_card3_btn_style()
-            _refresh_logs_menu_btn_style()
-            _refresh_commit_today_pill()
-            _refresh_done_today_pill()
-            _render_card3_telemetry_live(force=True)
+            for rk in reg_keys:
+                pf_target_registry[rk][1]()
+            if c3_keys or pf_timer_state.get("card3_pulse_keys"):
+                pf_timer_state["card3_pulse_keys"] = ()
+                _render_card3_telemetry_live(force=True)
 
         def _stop_pulse():
             aid = pf_timer_state.get("pulse_after_id")
@@ -47544,11 +53662,7 @@ def show_preflight_window(
                 except Exception:
                     pass
             pf_timer_state["pulse_stop_fn"] = None
-            pf_timer_state["card3_pulse_keys"] = ()
             if pf.winfo_exists() and not pf_timer_state.get("closing"):
-                for b_w in target_btns:
-                    if b_w is not None and b_w.winfo_exists():
-                        b_w._hovered = False
                 _apply_off_step()
                 if (
                     default_status_lbl is not None
@@ -47559,6 +53673,8 @@ def show_preflight_window(
                     default_status_lbl.config(
                         text=prev_status_txt, fg=prev_status_fg
                     )
+            else:
+                pf_timer_state["card3_pulse_keys"] = ()
 
         pf_timer_state["pulse_stop_fn"] = _stop_pulse
 
@@ -47576,25 +53692,11 @@ def show_preflight_window(
                 if not is_on:
                     _apply_off_step()
                 else:
-                    if not is_in_trade_tamper_locked():
-                        _capsule_state["pulse_border"] = spotlight_theme["border"]
-                        _capsule_state["pulse_fill"] = spotlight_theme["fill"]
-                        _capsule_state["pulse_fill_top"] = spotlight_theme["fill_top"]
-                        _redraw_broker_acct_capsule()
-                    for b_w in target_btns:
-                        if (
-                            b_w is not None
-                            and b_w.winfo_exists()
-                            and getattr(b_w, "_state", "normal") == "normal"
-                        ):
-                            b_w.config(
-                                fill_color=spotlight_theme["fill"],
-                                fill_top_color=spotlight_theme["fill_top"],
-                                border_color=spotlight_theme["border"],
-                                fg=spotlight_theme["fg"],
-                            )
-                    pf_timer_state["card3_pulse_keys"] = c3_keys
-                    _render_card3_telemetry_live(force=True)
+                    for rk in reg_keys:
+                        pf_target_registry[rk][0]()
+                    if c3_keys:
+                        pf_timer_state["card3_pulse_keys"] = c3_keys
+                        _render_card3_telemetry_live(force=True)
                 pf_timer_state["pulse_after_id"] = pf.after(
                     int(dur_ms), lambda: _step_pulse(idx + 1)
                 )
@@ -47606,7 +53708,7 @@ def show_preflight_window(
     def show_layout_tour_dialog(initial_mode=None):
         """Displays a cohesive 4-tab Quick Start & What's New Guide covering recent
         upgrades (default for existing users), how PnL Enforcer's rules work, where
-        every control lives, and first-run/HUD tips, with a ~9.3s spotlight pulse."""
+        every control lives, and first-run/HUD tips, with a ~6.1s spotlight pulse."""
         hide_all_tooltips()
         _stop_control_pulse()
         if not pf.winfo_exists():
@@ -47640,8 +53742,17 @@ def show_preflight_window(
         dlg.transient(pf)
 
         def _mark_tour_seen():
+            dirty_seen = False
             if config.get("seen_layout_tour_version") != LAYOUT_TOUR_VERSION:
                 config["seen_layout_tour_version"] = LAYOUT_TOUR_VERSION
+                dirty_seen = True
+            if (
+                config.get("whats_new_ack_version")
+                != LATEST_CATALOG_UI_VERSION
+            ):
+                config["whats_new_ack_version"] = LATEST_CATALOG_UI_VERSION
+                dirty_seen = True
+            if dirty_seen:
                 save_config(config)
 
         def on_close_plain():
@@ -47807,9 +53918,13 @@ def show_preflight_window(
             "amber": ("#f59e0b", "#fcd34d", "#3d311e"),
         }
 
-        def _populate_tour_cards(cards_spec):
+        def _populate_tour_cards(cards_spec, footer_note=None):
             for ch in cards_holder.winfo_children():
                 ch.destroy()
+            for _ri in range(6):
+                cards_holder.rowconfigure(_ri, weight=0)
+            n_cards = len(cards_spec)
+            stretch_rows = n_cards >= 5 and not footer_note
             for idx_c, card_item in enumerate(cards_spec):
                 if len(card_item) >= 4:
                     c_title, c_badge, c_desc, c_tone = card_item[:4]
@@ -47819,9 +53934,10 @@ def show_preflight_window(
                 bar_col, title_col, bdr_col = _TOUR_TONES.get(
                     c_tone, _TOUR_TONES["sky"]
                 )
+                is_odd_last = (n_cards % 2 == 1) and (idx_c == n_cards - 1)
                 r_i = idx_c // 2
-                c_i = idx_c % 2
-                cards_holder.rowconfigure(r_i, weight=1)
+                c_i = 0 if is_odd_last else (idx_c % 2)
+                cards_holder.rowconfigure(r_i, weight=(1 if stretch_rows else 0))
                 tile_outer = tk.Frame(
                     cards_holder,
                     bg="#151e2b",
@@ -47832,7 +53948,8 @@ def show_preflight_window(
                 tile_outer.grid(
                     row=r_i,
                     column=c_i,
-                    padx=(0, 7) if c_i == 0 else (7, 0),
+                    columnspan=(2 if is_odd_last else 1),
+                    padx=(0 if is_odd_last else ((0, 7) if c_i == 0 else (7, 0))),
                     pady=6,
                     sticky="nsew",
                 )
@@ -47871,8 +53988,31 @@ def show_preflight_window(
                     bg="#151e2b",
                     justify="left",
                     anchor="nw",
-                    wraplength=378,
+                    wraplength=(776 if is_odd_last else 378),
                 ).pack(fill="both", expand=True)
+
+            if footer_note or not stretch_rows:
+                next_row = (n_cards + 1) // 2
+                cards_holder.rowconfigure(
+                    next_row, weight=(0 if stretch_rows else 1)
+                )
+                note_fr = tk.Frame(cards_holder, bg="#0d1117")
+                note_fr.grid(
+                    row=next_row,
+                    column=0,
+                    columnspan=2,
+                    pady=(4, 0),
+                    sticky="nsew",
+                )
+                if footer_note:
+                    tk.Label(
+                        note_fr,
+                        text=footer_note,
+                        font=("Segoe UI", 9),
+                        fg="#94a3b8",
+                        bg="#0d1117",
+                        anchor="w",
+                    ).pack(side="bottom" if stretch_rows else "top", fill="x", pady=(6, 0))
 
         def _render_tour_tab(tab_override=None):
             active_tab = (
@@ -47909,57 +54049,47 @@ def show_preflight_window(
             )
 
             if active_tab == "whats_new":
+                sel_wn = resolve_spotlight_selection(config)
                 hdr_title_lbl.config(
-                    text=f"✦ What's New in v{LAYOUT_TOUR_VERSION} — Built for Real Trading Days",
+                    text="✦ What's New — Built for Real Trading Days",
                     fg="#7dd3fc",
                 )
                 hdr_badge_lbl.config(
-                    text=f"UPGRADES SINCE v0.9.59",
+                    text=sel_wn["badge_text"],
                     fg="#6ee7b7",
                     bg="#132a22",
                 )
                 sub_lbl.config(
-                    text="Built by a trader, for traders — click '✦ Spotlight New Controls' below to flash where each one lives:"
+                    text=(
+                        "Click '✦ Spotlight New Controls' below to flash each one (and click Preferences & Audio to spotlight inside):"
+                        if sel_wn["prefs_targets"]
+                        else "Built by a trader, for traders — click '✦ Spotlight New Controls' below to flash where each one lives:"
+                    )
                 )
                 cards = [
                     (
-                        "Walk Away Green",
-                        "Done Today · Card 3",
-                        "Flattens open daytrades right now and auto-flattens any impulse re-entry until Midnight ET.",
-                        "green",
-                    ),
-                    (
-                        "Freeze Your Rules",
-                        "Commit Today · Card 3",
-                        "Locks your stops, presets, and broker switching until Midnight ET so tilt can't move the goalposts.",
-                        "sky",
-                    ),
-                    (
-                        "$25K Paper Sandbox",
-                        "BROKER: -> DEMO",
-                        "Practice Open PnL stops, Profit Ratchets, halts, and lockouts anytime with zero real risk.",
-                        "sky",
-                    ),
-                    (
-                        "Post-Breach & 2s Bailout",
-                        "HOLD 2s: FLATTEN",
-                        "Revenge trades auto-flatten after a Daily Stop hit, plus a 2-second panic exit button on the HUD.",
-                        "amber",
-                    ),
-                    (
-                        "Trade API Check & Revert",
-                        "Trade API · Logs",
-                        "Verify live exit permissions in Card 3, or click 'Revert to Previous Version' anytime under Logs.",
-                        "green",
-                    ),
-                    (
-                        "Smart Halts & Safe Logs",
-                        "Report Bug · Safe Logs",
-                        "Halted exits wait until flat before locking Windows. Spot a quirk? Hit Report Bug or turn on Safe Logs!",
-                        "amber",
-                    ),
+                        it["title"],
+                        it["badge"],
+                        it["desc"],
+                        it["tone"],
+                    )
+                    for it in sel_wn["displayed"]
                 ]
-                _populate_tour_cards(cards)
+                wn_note = None
+                if sel_wn["overflow_count"] > 0:
+                    n_ov = sel_wn["overflow_count"]
+                    wn_note = (
+                        f"+{n_ov} earlier upgrade{'s' if n_ov != 1 else ''} since v{sel_wn['since_version']} "
+                        f"— click 'View Release Notes ↗' below for the full changelog."
+                    )
+                elif len(cards) < 5:
+                    scope_str = (
+                        f"since v{sel_wn['since_version']}"
+                        if sel_wn["since_version"]
+                        else "in this build"
+                    )
+                    wn_note = f"That's everything new {scope_str} — tabs 1–3 above cover the full layout."
+                _populate_tour_cards(cards, footer_note=wn_note)
 
             elif active_tab == "overview":
                 hdr_title_lbl.config(
@@ -48157,6 +54287,29 @@ def show_preflight_window(
                 )
 
     _ver_rb_info = get_rollback_backup_info()
+    _wm_sync = compute_updated_spotlight_watermarks(
+        config,
+        rollback_prev_ver=str(_ver_rb_info.get("prev_version") or ""),
+        is_existing_user=bool(
+            _is_existing_user_install
+            or config.get("account_sessions")
+            or config.get("user_defaults")
+        ),
+        is_git_checkout=_is_git_repo_checkout(),
+    )
+    config["last_seen_ui_version"] = _wm_sync["last_seen_ui_version"]
+    config["spotlight_since_version"] = _wm_sync["spotlight_since_version"]
+    if _IS_MAIN_PROCESS and _wm_sync["changed"]:
+        save_config(config)
+        if _wm_sync["log_msg"]:
+            log_event("SPOTLIGHT", _wm_sync["log_msg"])
+
+    pf._pf_tour_actions = {
+        "pulse": pulse_relocated_controls,
+        "open_prefs": open_preferences_audio_dialog,
+        "open_tour": show_layout_tour_dialog,
+        "timer_state": pf_timer_state,
+    }
     if _ver_rb_info.get("available"):
         rollback_ver_lbl = tk.Label(
             ver_frame,
@@ -48437,7 +54590,7 @@ def show_preflight_window(
             anchor="w",
         ).pack(side="left")
 
-        tk.Label(
+        _make_emoji_header_label(
             hdr_row,
             text=(
                 "🚨 NEW TRADES AUTO-FLATTENED"
@@ -48462,7 +54615,7 @@ def show_preflight_window(
                 pady=12,
             )
             warn_banner.pack(fill="x", pady=(4, 12))
-            tk.Label(
+            _make_emoji_header_label(
                 warn_banner,
                 text="🚨 ANY NEW POSITIONS WILL BE IMMEDIATELY FORCE-FLATTENED!",
                 font=("Arial", 12, "bold"),
@@ -48903,6 +55056,7 @@ def show_preflight_window(
                         _enqueue_postlaunch_preflight_auth(*bg_p)
 
                 snap = None
+                bg_has_fills_today = None
                 bg_prefetched_fills = None
                 bg_prefetched_closing = None
                 bg_prefetched_win = None
@@ -48919,6 +55073,7 @@ def show_preflight_window(
                     and get_adapter_epoch() == _bg_sync_epoch
                 ):
                     _max_s_tries = 6 if eff_startup_boot else 1
+                    bg_has_fills_today = None
                     for _s_try in range(_max_s_tries):
                         if _bg_sync_abort():
                             _flush_bg_auth_if_launched()
@@ -48934,10 +55089,13 @@ def show_preflight_window(
                                 and snap[0] > 0
                                 and get_adapter_epoch() == _bg_sync_epoch
                             ):
+                                bg_has_fills_today = None
                                 if _is_untouched_fee_drift_candidate(
                                     snap[0], snap[1], adapter_override=ad
                                 ) and hasattr(ad, "has_any_filled_orders_today"):
-                                    ad.has_any_filled_orders_today()
+                                    bg_has_fills_today = bool(
+                                        ad.has_any_filled_orders_today()
+                                    )
                                 if _bg_sync_abort():
                                     _flush_bg_auth_if_launched()
                                     return
@@ -48998,6 +55156,7 @@ def show_preflight_window(
                                 break
                         except Exception:
                             snap = None
+                            bg_has_fills_today = None
                             bg_prefetched_fills = None
                             bg_prefetched_closing = None
                             bg_prefetched_win = None
@@ -49077,7 +55236,10 @@ def show_preflight_window(
                         if eq_now is not None and eq_now > 0:
                             if is_fl_now:
                                 if not _maybe_absorb_untouched_flat_fee_drift(
-                                    eq_now, is_fl_now
+                                    eq_now,
+                                    is_fl_now,
+                                    prefetched_has_fills=bg_has_fills_today,
+                                    allow_network=False,
                                 ):
                                     _reconcile_off_session_activity(
                                         eq_now,
@@ -49154,13 +55316,9 @@ def show_preflight_window(
         elif eff_startup_boot and active_adapter is None:
             def_auth_boot_msg = str(_last_boot_deferred_auth_msg or "").strip()
             if def_auth_boot_msg:
-                if default_status_lbl is not None:
-                    try:
-                        default_status_lbl.config(
-                            text=f"🔑 {def_auth_boot_msg}", fg="#fbbf24"
-                        )
-                    except Exception:
-                        pass
+                _set_pf_status_notice(
+                    f"🔑 {def_auth_boot_msg}", "#fbbf24", kind="conn_pending"
+                )
             else:
                 boot_rc_b = str(
                     var_broker.get() or config.get("active_broker", "SCHWAB")
@@ -49171,14 +55329,11 @@ def show_preflight_window(
                     and boot_rc_cfg.get("app_key")
                     and boot_rc_cfg.get("app_secret")
                 ):
-                    if default_status_lbl is not None:
-                        try:
-                            default_status_lbl.config(
-                                text=f"⏳ Waiting for network to connect {boot_rc_b}...",
-                                fg="#7dd3fc",
-                            )
-                        except Exception:
-                            pass
+                    _set_pf_status_notice(
+                        f"⏳ Waiting for network to connect {boot_rc_b}...",
+                        "#7dd3fc",
+                        kind="conn_pending",
+                    )
                     _boot_rc_ep = get_adapter_epoch()
                     _boot_rc_watch = {"broker": boot_rc_b}
 
@@ -49202,6 +55357,28 @@ def show_preflight_window(
                             expected_broker=boot_rc_b,
                         )
 
+                    def _post_boot_rc_ui(callback_fn):
+                        def _run():
+                            if _boot_rc_abort() or active_adapter is not None:
+                                return
+                            try:
+                                if not pf.winfo_exists():
+                                    return
+                            except Exception:
+                                return
+                            if broker_reconfig_in_progress:
+                                try:
+                                    pf.after(400, _run)
+                                except Exception:
+                                    pass
+                                return
+                            callback_fn()
+
+                        try:
+                            pf.after(0, _run)
+                        except Exception:
+                            pass
+
                     def _bg_startup_reconnect_worker():
                         for _rc_i in range(22):
                             wait_s = 3.0 if _rc_i == 0 else 4.0
@@ -49209,6 +55386,11 @@ def show_preflight_window(
                                 return
                             if active_adapter is not None:
                                 return
+                            while broker_reconfig_in_progress:
+                                if sleep_with_startup_abort(1.0, _boot_rc_abort):
+                                    return
+                                if active_adapter is not None:
+                                    return
                             new_rc_ad = connect_broker_adapter(
                                 boot_rc_b,
                                 parent=None,
@@ -49217,27 +55399,22 @@ def show_preflight_window(
                                 suppress_error_modal=True,
                                 allow_interactive_oauth=False,
                             )
-                            if _boot_rc_abort():
+                            if _boot_rc_abort() or active_adapter is not None:
                                 return
+                            if new_rc_ad is None and broker_reconfig_in_progress:
+                                continue
                             def_msg_rc = str(
                                 _last_boot_deferred_auth_msg or ""
                             ).strip()
                             if new_rc_ad is None and def_msg_rc:
                                 def _show_def_rc_on_ui(msg_t=def_msg_rc):
-                                    if _boot_rc_abort() or active_adapter is not None:
-                                        return
-                                    if default_status_lbl is not None:
-                                        try:
-                                            default_status_lbl.config(
-                                                text=f"🔑 {msg_t}", fg="#fbbf24"
-                                            )
-                                        except Exception:
-                                            pass
+                                    _set_pf_status_notice(
+                                        f"🔑 {msg_t}",
+                                        "#fbbf24",
+                                        kind="conn_pending",
+                                    )
 
-                                try:
-                                    pf.after(0, _show_def_rc_on_ui)
-                                except Exception:
-                                    pass
+                                _post_boot_rc_ui(_show_def_rc_on_ui)
                                 return
                             if new_rc_ad is not None:
                                 def _finish_boot_reconnect_on_ui(ad_res=new_rc_ad):
@@ -49263,41 +55440,27 @@ def show_preflight_window(
                                         refresh_baseline_preview(force_restore=True)
                                     _sync_broker_acct_pills()
                                     _fp_hooks["schedule"]()
-                                    if default_status_lbl is not None:
-                                        try:
-                                            default_status_lbl.config(
-                                                text=f"✓ Connected {boot_rc_b} automatically once network came online.",
-                                                fg="#34d399",
-                                            )
-                                        except Exception:
-                                            pass
+                                    _set_pf_status_notice(
+                                        f"✓ Connected {boot_rc_b} automatically once network came online.",
+                                        "#34d399",
+                                        kind="conn_ok",
+                                    )
                                     if _IS_MAIN_PROCESS:
                                         start_background_update_check(
                                             pf, cancel_pf_fn=_cancel_pf_timers
                                         )
 
-                                try:
-                                    pf.after(0, _finish_boot_reconnect_on_ui)
-                                except Exception:
-                                    pass
+                                _post_boot_rc_ui(_finish_boot_reconnect_on_ui)
                                 return
 
                         def _show_offline_rc_on_ui():
-                            if _boot_rc_abort() or active_adapter is not None:
-                                return
-                            if default_status_lbl is not None:
-                                try:
-                                    default_status_lbl.config(
-                                        text=f"⚠️ Still offline — could not reach {boot_rc_b} at startup. Click API Keys or retry when online.",
-                                        fg="#fbbf24",
-                                    )
-                                except Exception:
-                                    pass
+                            _set_pf_status_notice(
+                                f"⚠️ Still offline — could not reach {boot_rc_b} at startup. Open BROKER ▾ → API Keys or retry when online.",
+                                "#fbbf24",
+                                kind="conn_pending",
+                            )
 
-                        try:
-                            pf.after(0, _show_offline_rc_on_ui)
-                        except Exception:
-                            pass
+                        _post_boot_rc_ui(_show_offline_rc_on_ui)
 
                     threading.Thread(
                         target=_bg_startup_reconnect_worker, daemon=True
@@ -49331,14 +55494,39 @@ def show_preflight_window(
                     and not pf_timer_state.get("closing")
                     and not launched["status"]
                     and pf.winfo_exists()
-                    and config.get("seen_layout_tour_version")
-                    != LAYOUT_TOUR_VERSION
+                    and should_auto_open_layout_tour(
+                        config,
+                        parent_present=(parent is not None),
+                        eff_startup_boot=eff_startup_boot,
+                        in_trade_or_committed=is_in_trade_tamper_locked(),
+                        lockout_active=bool(
+                            cooldown_active
+                            or dry_run_lock_active
+                            or is_locked_down
+                        ),
+                        is_main_process=_IS_MAIN_PROCESS,
+                    )
                 ):
                     pf.after(
                         150,
                         lambda: (
                             show_layout_tour_dialog()
-                            if (pf.winfo_exists() and pf.grab_current() is None)
+                            if (
+                                pf.winfo_exists()
+                                and pf.grab_current() is None
+                                and should_auto_open_layout_tour(
+                                    config,
+                                    parent_present=(parent is not None),
+                                    eff_startup_boot=eff_startup_boot,
+                                    in_trade_or_committed=is_in_trade_tamper_locked(),
+                                    lockout_active=bool(
+                                        cooldown_active
+                                        or dry_run_lock_active
+                                        or is_locked_down
+                                    ),
+                                    is_main_process=_IS_MAIN_PROCESS,
+                                )
+                            )
                             else None
                         ),
                     )
@@ -49348,15 +55536,36 @@ def show_preflight_window(
                 pass
 
         pf.after(150, _auto_offer_desktop_tidy)
-    elif (
-        parent is None
-        and config.get("seen_layout_tour_version") != LAYOUT_TOUR_VERSION
+    elif should_auto_open_layout_tour(
+        config,
+        parent_present=(parent is not None),
+        eff_startup_boot=eff_startup_boot,
+        in_trade_or_committed=is_in_trade_tamper_locked(),
+        lockout_active=bool(
+            cooldown_active or dry_run_lock_active or is_locked_down
+        ),
+        is_main_process=_IS_MAIN_PROCESS,
     ):
         pf.after(
             180,
             lambda: (
                 show_layout_tour_dialog()
-                if (pf.winfo_exists() and pf.grab_current() is None)
+                if (
+                    pf.winfo_exists()
+                    and pf.grab_current() is None
+                    and should_auto_open_layout_tour(
+                        config,
+                        parent_present=(parent is not None),
+                        eff_startup_boot=eff_startup_boot,
+                        in_trade_or_committed=is_in_trade_tamper_locked(),
+                        lockout_active=bool(
+                            cooldown_active
+                            or dry_run_lock_active
+                            or is_locked_down
+                        ),
+                        is_main_process=_IS_MAIN_PROCESS,
+                    )
+                )
                 else None
             ),
         )
@@ -49771,7 +55980,7 @@ def _sync_hud_breach_banner(is_flat_now=None):
 
 def _get_hud_settings_idle_style(cfg=None):
     c = cfg if isinstance(cfg, dict) else config
-    if c.get("mute_all_audio", False):
+    if is_audio_effectively_silent(c):
         return {
             "text": "🔇 SETTINGS",
             "fill_color": "#241b10",
@@ -49797,7 +56006,7 @@ def _get_hud_settings_idle_style(cfg=None):
 def _sync_hud_settings_btn_state(btn_widget=None, is_flat_now=None):
     """Applies the active HUD Settings button label & palette across all states
     (Cooldown Lock, Demo/Live In-Trade, Done Today, Breach Raise Limits, or Idle),
-    surfacing a subtle warm-amber '🔇' indicator whenever Silent/Mute Mode is ON."""
+    surfacing a subtle warm-amber '🔇' indicator whenever Silent Mode or 0% Volume is ON."""
     target = btn_widget if btn_widget is not None else hud_settings_btn
     if target is None:
         return
@@ -49809,7 +56018,7 @@ def _sync_hud_settings_btn_state(btn_widget=None, is_flat_now=None):
             return
     fl_now = current_is_flat if is_flat_now is None else bool(is_flat_now)
     compact_set = is_compact_hud(config)
-    s_ico = "🔇" if config.get("mute_all_audio", False) else "⚙"
+    s_ico = "🔇" if is_audio_effectively_silent(config) else "⚙"
 
     if cooldown_active and not is_demo_mode_active():
         _apply_stadium_btn_memo(
@@ -50835,7 +57044,7 @@ def rebuild_hud_columns():
     b_title_txt, b_title_fnt, b_sub_txt, b_sub_fnt = _get_hud_breach_banner_text(
         len(active_cols)
     )
-    hud_breach_banner_title_lbl = tk.Label(
+    hud_breach_banner_title_lbl = AlignedEmojiLabel(
         hud_breach_banner_frame,
         text=b_title_txt,
         font=b_title_fnt,
@@ -51460,6 +57669,19 @@ def attach_hud_mute_tooltip(widget, hud_win):
                     justify="left",
                     anchor="w",
                 ).pack(fill="x", pady=(0, 5))
+            elif is_audio_effectively_silent(config):
+                tk.Label(
+                    inner,
+                    text=(
+                        "ALARM VOLUME AT 0%: Sirens, chimes & voice callouts are at 0% volume "
+                        "(visual HUD alerts & auto-flatten stay 100% active)."
+                    ),
+                    font=("Segoe UI", 10, "bold"),
+                    fg="#fde68a",
+                    bg="#0f1722",
+                    justify="left",
+                    anchor="w",
+                ).pack(fill="x", pady=(0, 5))
 
             tk.Label(
                 inner,
@@ -51751,6 +57973,7 @@ def reset_demo_sandbox_state(on_done=None):
         first_poll_of_launch = False
         _launch_live_sync_deferred = False
         _launch_grace_pending = False
+        _reset_session_pacing_runtime_state(arm_launch_seed=False)
         _off_session_peak_reconstructed = False
         current_upside_tier = compute_upside_tier(is_rth(), 0.0, config)
         start_equity = 25000.0
@@ -53308,26 +59531,71 @@ def start_gui():
     hud_do_move_fn = do_move
     hud_end_move_fn = end_move
 
-    def close_app(event=None):
+    def close_app(event=None, force=False):
         global alarm_active, current_is_flat
-        if dry_run_lock_active or (
-            cooldown_active and not is_demo_mode_active()
-        ):
+        hb_pre = _get_close_hard_block_reason(from_hud=True) if not force else ""
+        if hb_pre == "cooldown":
             log_event(
                 "GUARDRAIL",
                 "BLOCKED: Attempted to close HUD during an active lockout cooldown!",
             )
             return "break"
-        if (
-            not current_is_flat
-            and not is_demo_mode_active()
-            and not (consecutive_api_failures >= 2 or api_disconnect_alerted)
-        ):
+        if hb_pre == "in_position":
             log_event(
                 "GUARDRAIL",
                 "BLOCKED: Attempted to close HUD while in a position!"
             )
             return "break"
+        if not force:
+            q_ev_hud = evaluate_lockout_quit_check(
+                config,
+                from_preflight=False,
+                hud_running=True,
+                force=False,
+            )
+            if q_ev_hud["should_prompt"]:
+                q_act_hud = prompt_lockout_quit_check_dialog(
+                    root,
+                    from_hud=True,
+                    quit_eval=q_ev_hud,
+                )
+                if q_act_hud == "keep":
+                    return "break"
+                hb_post = _get_close_hard_block_reason(from_hud=True)
+                if hb_post == "cooldown":
+                    log_event(
+                        "GUARDRAIL",
+                        "BLOCKED: Attempted to close HUD during an active lockout cooldown!",
+                    )
+                    return "break"
+                if hb_post == "in_position":
+                    log_event(
+                        "GUARDRAIL",
+                        "BLOCKED: Attempted to close HUD while in a position!",
+                    )
+                    return "break"
+                if q_act_hud == "never_ask":
+                    config["confirm_quit_during_lockout"] = False
+                    if callable(_sync_pf_confirm_quit_var_fn):
+                        try:
+                            _sync_pf_confirm_quit_var_fn(False)
+                        except Exception:
+                            pass
+                    save_config(config)
+                    log_event(
+                        "GUARDRAIL",
+                        "User confirmed app exit during active session lock (never ask again — confirm_quit_during_lockout=False).",
+                    )
+                elif "commit_today" in (q_ev_hud.get("reasons") or ()):
+                    log_event(
+                        "GUARDRAIL",
+                        "User confirmed app exit during COMMITTED session (10s Commit Today check acknowledged).",
+                    )
+                else:
+                    log_event(
+                        "GUARDRAIL",
+                        "User confirmed app exit during active session lock (this time).",
+                    )
         if settings_win_open and callable(active_preflight_close_fn):
             try:
                 active_preflight_close_fn()
@@ -53351,6 +59619,7 @@ def start_gui():
         root.destroy()
         sys.exit(0)
 
+    root._close_app_fn = close_app
     root.protocol("WM_DELETE_WINDOW", close_app)
     root.bind("<Alt-F4>", close_app)
 
@@ -53481,7 +59750,7 @@ def start_gui():
         root,
         "Open Pre-Flight & Risk Rulebook Settings:\n"
         "• Review or adjust risk stops, HUD columns, and audio preferences.\n"
-        "• Shows '🔇 SETTINGS' in warm amber whenever Silent Mode (Mute All Audio) is active.",
+        "• Shows '🔇 SETTINGS' in warm amber whenever Silent Mode is active or Master Alarm Volume is 0%.",
     )
 
     panic_idle_lbl = (
@@ -54011,6 +60280,21 @@ def _insert_formatted_changelog(
         background="#142e24",
     )
     txt_box.tag_configure(
+        "ver_hdr_unrel",
+        font=(bold_fam, 11, "bold"),
+        foreground="#7dd3fc",
+        background="#102536",
+        tabs=(ver_tab_px,),
+        spacing1=12,
+        spacing3=8,
+    )
+    txt_box.tag_configure(
+        "ver_hdr_unrel_hint",
+        font=(bold_fam, 9, "bold"),
+        foreground="#bae6fd",
+        background="#102536",
+    )
+    txt_box.tag_configure(
         "qsum_hdr",
         font=(bold_fam, 10, "bold"),
         foreground="#fbbf24",
@@ -54188,6 +60472,7 @@ def _insert_formatted_changelog(
             in_quick_summary = False
             in_detailed_breakdown = False
             ver_txt = stripped[3:].strip().replace("[", "").replace("]", "")
+            is_unrel = ver_txt.upper().startswith("UNRELEASED")
             v_idx = len(versions)
             curr_ver_idx = v_idx
             mark_name = f"ver_mark_{v_idx}"
@@ -54197,17 +60482,24 @@ def _insert_formatted_changelog(
             txt_box.mark_set(mark_name, "end-1c")
             txt_box.mark_gravity(mark_name, "left")
             main_part, hint_part = _format_ver_hdr_line(ver_txt, False)
-            txt_box.insert("end", main_part, ("ver_hdr", hdr_tag))
-            txt_box.insert("end", hint_part, ("ver_hdr", "ver_hdr_hint", hdr_tag))
+            base_vh_tag = "ver_hdr_unrel" if is_unrel else "ver_hdr"
+            base_vh_hint = "ver_hdr_unrel_hint" if is_unrel else "ver_hdr_hint"
+            txt_box.insert("end", main_part, (base_vh_tag, hdr_tag))
+            txt_box.insert("end", hint_part, (base_vh_tag, base_vh_hint, hdr_tag))
             short_m = re.match(
                 r"^(v?\d+\.\d+(?:\.\d+)*(?:\s*(?:[&,–-]\s*v?\d+\.\d+(?:\.\d+)*)+)?)",
                 ver_txt,
             )
-            short_ver = short_m.group(1) if short_m else ver_txt[:12]
+            short_ver = (
+                "Unreleased"
+                if is_unrel
+                else (short_m.group(1) if short_m else ver_txt[:12])
+            )
             versions.append({
                 "idx": v_idx,
                 "label": ver_txt,
                 "short": short_ver,
+                "unreleased": is_unrel,
                 "mark": mark_name,
                 "hdr_tag": hdr_tag,
                 "body_tag": body_tag,
@@ -54265,6 +60557,7 @@ def _insert_formatted_changelog(
         else:
             _insert_rich_spans(stripped, "body_line")
 
+    _lift_text_widget_emojis(txt_box)
     for _vi in versions:
         if _vi["details_collapsed"]:
             txt_box.tag_configure(_vi["det_tag"], elide=True)
@@ -54289,12 +60582,17 @@ def _insert_formatted_changelog(
             end_pos = ranges[-1]
             txt_box.delete(start_pos, end_pos)
             m_part, h_part = _format_ver_hdr_line(v_info["label"], v_info["collapsed"])
-            txt_box.insert(start_pos, m_part, ("ver_hdr", hdr_tag))
+            b_vh = "ver_hdr_unrel" if v_info.get("unreleased") else "ver_hdr"
+            b_vh_h = "ver_hdr_unrel_hint" if v_info.get("unreleased") else "ver_hdr_hint"
+            txt_box.insert(start_pos, m_part, (b_vh, hdr_tag))
             txt_box.insert(
                 f"{start_pos} + {len(m_part)}c",
                 h_part,
-                ("ver_hdr", "ver_hdr_hint", hdr_tag),
+                (b_vh, b_vh_h, hdr_tag),
             )
+            new_r = txt_box.tag_ranges(hdr_tag)
+            if len(new_r) >= 2:
+                _lift_text_widget_emojis(txt_box, str(new_r[0]), str(new_r[-1]))
             txt_box.config(state=prev_state)
         txt_box.tag_configure(v_info["body_tag"], elide=bool(v_info["collapsed"]))
         if v_info["collapsed"]:
@@ -54327,6 +60625,9 @@ def _insert_formatted_changelog(
                 h_part,
                 ("sec_hdr", "sec_hdr_hint", d_hdr_tag) + scope_t,
             )
+            new_dr = txt_box.tag_ranges(d_hdr_tag)
+            if len(new_dr) >= 2:
+                _lift_text_widget_emojis(txt_box, str(new_dr[0]), str(new_dr[-1]))
             txt_box.config(state=prev_state)
         if not v_info["collapsed"]:
             txt_box.tag_configure(
@@ -54845,7 +61146,7 @@ def show_update_available_dialog(
         hdr_row = tk.Frame(win, bg="#0d1117")
         hdr_row.pack(fill="x")
 
-        tk.Label(
+        _make_emoji_header_label(
             hdr_row,
             text=f"🚀 UPDATE AVAILABLE:  v{curr_ver}  ➔  v{new_ver}",
             font=("Arial", 13, "bold"),
@@ -55253,6 +61554,8 @@ def execute_version_rollback(
             except Exception:
                 pass
     if spawn_relaunch:
+        global _programmatic_exit_in_progress
+        _programmatic_exit_in_progress = True
         _release_single_instance_mutex()
         _spawn_updated_enforcer(os.path.join(SCRIPT_DIR, "enforcer.py"))
     return True, prev_ver
@@ -56065,7 +62368,7 @@ def relocate_desktop_install(
     existing equal-or-newer destination install without downgrading, creating an
     optional Desktop .lnk shortcut BEFORE removing any Desktop files, and
     relaunching cleanly into dest_dir\\enforcer.py."""
-    global _desktop_tidy_in_progress
+    global _desktop_tidy_in_progress, _programmatic_exit_in_progress
     if not _IS_MAIN_PROCESS and user_home is None:
         if (create_shortcut and shortcut_fn is None) or (
             spawn_relaunch and spawn_fn is None
@@ -56513,6 +62816,7 @@ def relocate_desktop_install(
         )
 
         if spawn_relaunch:
+            _programmatic_exit_in_progress = True
             if callable(cancel_pf_fn):
                 try:
                     cancel_pf_fn()
@@ -56862,19 +63166,16 @@ def show_release_notes_dialog(
     win.withdraw()
     if not is_standalone:
         win.transient(parent)
-        try:
-            win.grab_set()
-        except Exception:
-            pass
 
-    def _close_rn_win():
-        try:
-            win.destroy()
-        except Exception:
-            pass
-        if prev_rn_grab is not None:
+    _rn_closed = {"done": False}
+
+    def _restore_parent_after_rn():
+        if prev_rn_grab is not None and prev_rn_grab is not win:
             try:
-                if prev_rn_grab.winfo_exists():
+                if (
+                    prev_rn_grab.winfo_exists()
+                    and str(prev_rn_grab.winfo_toplevel().state()) == "normal"
+                ):
                     prev_rn_grab.grab_set()
             except Exception:
                 pass
@@ -56886,7 +63187,64 @@ def show_release_notes_dialog(
             except Exception:
                 pass
 
+    def _close_rn_win(_event=None):
+        if _rn_closed["done"]:
+            return
+        _rn_closed["done"] = True
+        try:
+            win.grab_release()
+        except Exception:
+            pass
+        try:
+            if win.winfo_exists():
+                win.destroy()
+        except Exception:
+            pass
+        _restore_parent_after_rn()
+
+    def _on_rn_unmap(ev=None):
+        if (
+            is_standalone
+            or _rn_closed["done"]
+            or (ev is not None and getattr(ev, "widget", None) is not win)
+        ):
+            return
+        try:
+            if not win.winfo_exists() or str(win.state()) in ("iconic", "withdrawn"):
+                win.grab_release()
+        except Exception:
+            pass
+
+    def _on_rn_map(ev=None):
+        if (
+            is_standalone
+            or _rn_closed["done"]
+            or (ev is not None and getattr(ev, "widget", None) is not win)
+        ):
+            return
+        try:
+            if win.winfo_exists() and str(win.state()) == "normal":
+                win.grab_set()
+        except Exception:
+            pass
+
+    def _on_rn_destroy(ev=None):
+        if ev is not None and getattr(ev, "widget", None) is not win:
+            return
+        if not _rn_closed["done"]:
+            _rn_closed["done"] = True
+            try:
+                win.grab_release()
+            except Exception:
+                pass
+            _restore_parent_after_rn()
+
+    win._close_rn_win_fn = _close_rn_win
     win.protocol("WM_DELETE_WINDOW", _close_rn_win)
+    win.bind("<Escape>", _close_rn_win)
+    win.bind("<Unmap>", _on_rn_unmap, add="+")
+    win.bind("<Map>", _on_rn_map, add="+")
+    win.bind("<Destroy>", _on_rn_destroy, add="+")
     if os.path.exists(ICON_PATH):
         try:
             win.iconbitmap(ICON_PATH)
@@ -56910,9 +63268,17 @@ def show_release_notes_dialog(
     hdr_row = tk.Frame(win, bg="#0d1117")
     hdr_row.pack(fill="x", pady=(0, 10))
 
-    tk.Label(
+    _has_unrel_wip = bool(
+        re.search(r"(?im)^##\s*\[?unreleased\b", str(cl_text or ""))
+    )
+    _rn_ver_badge = (
+        f"Current: v{APP_VERSION} + Local WIP"
+        if _has_unrel_wip
+        else f"Current: v{APP_VERSION}"
+    )
+    _make_emoji_header_label(
         hdr_row,
-        text=f"▶ 📋 RELEASE NOTES & CHANGELOG  (Current: v{APP_VERSION})",
+        text=f"▶ 📋 RELEASE NOTES & CHANGELOG  ({_rn_ver_badge})",
         font=("Arial", 12, "bold"),
         fg="#38bdf8",
         bg="#0d1117",
@@ -57078,10 +63444,21 @@ def show_release_notes_dialog(
     txt_box.config(state="disabled")
 
     center_dialog_over_parent(win, parent=parent, width=w, height=h)
+    if not is_standalone:
+        try:
+            win.grab_set()
+        except Exception:
+            pass
     win.lift()
     win.focus_force()
     if is_standalone:
         win.mainloop()
+    elif parent is not None:
+        try:
+            if parent.winfo_exists():
+                parent.wait_window(win)
+        except Exception:
+            pass
 
 
 UPDATE_CHECK_STAMP_PATH = os.path.join(USER_HOME, ".enforcer_update_check_ts")
@@ -57128,7 +63505,7 @@ def _is_version_checkin_enabled(cfg=None):
     if st.get("opt_out") is True:
         return False
     c_src = cfg if isinstance(cfg, dict) else (config if isinstance(config, dict) else {})
-    return bool(c_src.get("share_anonymous_version_count", True))
+    return bool(c_src.get("share_anonymous_version_count", False))
 
 
 def _build_version_checkin_payload(channel_override=None):
@@ -57774,7 +64151,7 @@ def show_channel_switch_preview_dialog(
 
     hdr_row = tk.Frame(win, bg="#0d1117")
     hdr_row.pack(fill="x")
-    tk.Label(
+    _make_emoji_header_label(
         hdr_row,
         text=(
             f"🔄 CHANNEL SWITCH PREVIEW:  v{curr_ver}  ➔  {ch_title} v{target_ver}"
@@ -58537,6 +64914,8 @@ def _configure_console_window(hide_unless_debug=True):
 def _spawn_updated_enforcer(target_py):
     """Launches the newly updated enforcer.py process without a visible console
     window (unless '--console' was passed or show_debug_console is enabled)."""
+    global _programmatic_exit_in_progress
+    _programmatic_exit_in_progress = True
     want_con = _peek_saved_debug_console_pref()
     extra_args = [fl for fl in ("--console", "--startup") if fl in sys.argv]
     if not want_con:
@@ -58557,6 +64936,9 @@ def _spawn_updated_enforcer(target_py):
 
 if __name__ == "__main__":
     _IS_MAIN_PROCESS = True
+    if "--version" in sys.argv:
+        print(f"PnL Enforcer v{APP_VERSION}")
+        sys.exit(0)
     if "--preview-update-dialog" in sys.argv:
         cl_local = ""
         cl_path = os.path.join(SCRIPT_DIR, "CHANGELOG.md")
