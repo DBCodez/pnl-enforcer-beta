@@ -5,7 +5,7 @@ Not financial advice; no guarantee of loss prevention; not affiliated with Schwa
 See LICENSE.txt for full terms, limitation of liability, and indemnification.
 """
 
-APP_VERSION = "0.9.94"
+APP_VERSION = "0.9.95"
 
 import os
 import io
@@ -2949,6 +2949,11 @@ def make_stadium_button(parent, text="", **kwargs):
 
 SCHWAB_TOKEN_PATH = os.path.join(USER_HOME, "schwab_token.json")
 CONFIG_PATH = os.path.join(USER_HOME, "enforcer_config.json")
+DAILY_LEDGER_PATH = os.path.join(USER_HOME, "enforcer_daily_ledger.json")
+DAILY_LEDGER_SCHEMA_VERSION = 1
+DAILY_LEDGER_CURVE_RETENTION_DAYS = 90
+DAILY_LEDGER_MAX_RETENTION_DAYS = 1100
+DAILY_LEDGER_MAX_CURVE_POINTS = 64
 LOG_PATH = os.path.join(USER_HOME, "enforcer_log.txt")
 SANITIZED_LOG_PATH = os.path.join(USER_HOME, "enforcer_log_sanitized.txt")
 LOG_ARCHIVE_DIR = os.path.join(USER_HOME, "enforcer_logs")
@@ -3029,6 +3034,7 @@ SPOTLIGHT_PRE_WATERMARK_BASELINE = "0.9.90"
 SPOTLIGHT_PF_TARGET_KEYS = frozenset(
     {
         "btn_session_pacing",
+        "btn_weekly_limit",
         "btn_preset_menu",
         "btn_prefs_card3",
         "btn_review_ignored",
@@ -3419,6 +3425,8 @@ DEFAULT_CONFIG = {
     "check_updates_on_startup": True,
     "start_with_windows": False,
     "desktop_tidy_dismissed": False,
+    # Opt-in: auto-fill Schwab redirect URL from clipboard on login window focus (default: False = manual paste only)
+    "schwab_oauth_auto_clipboard": False,
     "enable_mobile_push": False,
     "mobile_push_provider": "ntfy",
     "mobile_ntfy_server": "https://ntfy.sh",
@@ -3448,6 +3456,7 @@ DEFAULT_CONFIG = {
         }
     },
     "account_sessions": {},
+    "weekly_guard": {},
     "user_defaults": {},
     "rule_profiles": {},
     "privacy_mode": False,
@@ -3458,6 +3467,11 @@ DEFAULT_CONFIG = {
     "enable_kill_webull": False,
     "enable_lock_os": False,
     "daily_lock_mins": 15.0,
+    "enable_weekly_loss_limit": False,
+    "weekly_loss_mode": "net",
+    "weekly_max_loss": 3000.0,
+    "enable_weekly_warn": True,
+    "weekly_warn_loss": 2000.0,
     "enable_open_flatten": False,
     "open_max_loss": 500.0,
     "enable_consec_loss_cooldown": False,
@@ -3566,6 +3580,11 @@ PROFILE_RULE_KEYS = (
     "enable_kill_webull",
     "enable_lock_os",
     "daily_lock_mins",
+    "enable_weekly_loss_limit",
+    "weekly_loss_mode",
+    "weekly_max_loss",
+    "enable_weekly_warn",
+    "weekly_warn_loss",
     "reset_at_925",
     "ignore_preexisting_positions",
     "enable_pm_warn_1",
@@ -3684,6 +3703,27 @@ def normalize_trading_window_pair(start_raw, end_raw, log_warn=False):
     return s_m, e_m, format_minutes_as_hhmm(s_m), format_minutes_as_hhmm(e_m)
 
 
+def _normalize_weekly_loss_mode(raw_val):
+    """Normalizes `weekly_loss_mode` to `'net'` or `'trailing'`."""
+    if str(raw_val or "").strip().lower() == "trailing":
+        return "trailing"
+    return "net"
+
+
+def _clamp_weekly_dollar(val, default=3000.0):
+    """Clamps weekly dollar loss thresholds safely to a finite float >= $10.00."""
+    if val is None or isinstance(val, bool):
+        return float(default)
+    try:
+        raw = str(val).strip() if isinstance(val, str) else val
+        fv = float(raw)
+        if not math.isfinite(fv):
+            return float(default)
+        return round(max(10.0, abs(fv)), 2)
+    except Exception:
+        return float(default)
+
+
 def sanitize_rule_profile_dict(raw_prof, migrate_unsigned_tiers=False):
     """Sanitizes a saved Named Rule Profile dict so only `PROFILE_RULE_KEYS`
     are retained (never `enable_flatten_options`, credentials, or baselines)."""
@@ -3694,6 +3734,10 @@ def sanitize_rule_profile_dict(raw_prof, migrate_unsigned_tiers=False):
         val = raw_prof.get(k, DEFAULT_CONFIG[k])
         if isinstance(DEFAULT_CONFIG[k], bool):
             out[k] = bool(val)
+        elif k == "weekly_loss_mode":
+            out[k] = _normalize_weekly_loss_mode(val)
+        elif k in ("weekly_max_loss", "weekly_warn_loss"):
+            out[k] = _clamp_weekly_dollar(val, DEFAULT_CONFIG[k])
         elif k == "consec_loss_count":
             try:
                 out[k] = max(2, int(round(abs(float(val)))))
@@ -3844,6 +3888,7 @@ HUD_COLUMN_CATALOG = [
     ("realized_pnl", "REALIZED PnL", "Closed (flat) PnL for the day"),
     ("open_pnl", "OPEN PnL", "Live unrealized PnL on open positions"),
     ("net_pnl", "NET PnL", "Total daily PnL (Realized + Open)"),
+    ("weekly_pnl", "WEEKLY PnL", "Week-to-Date True Net PnL (resets Monday 12:00 AM ET, across Re-Zeros)"),
     ("pnl_sparkline", "PnL CURVE", "Live intraday Net PnL curve with Daily Stop & Session High"),
     ("terminate_lvl", "DAILY STOP", "Active Rulebook stop (Starting Max Loss, Ratcheted Tier, or Trailing Profit Lock)"),
     ("dist_to_term", "$ TO STOP", "Remaining dollar cushion before hitting your active Daily Stop"),
@@ -3875,6 +3920,8 @@ GIVEBACK_ALERT_RATIO = 1.0 / 3.0
 HALF_RISK_DOLLARS = {
     "open_max_loss": 250.0,
     "consec_loss_min_dollars": 12.5,
+    "weekly_max_loss": 1500.0,
+    "weekly_warn_loss": 1000.0,
     "pm_warn_1": 250.0,
     "pm_warn_2": 500.0,
     "pm_max_loss": 750.0,
@@ -3920,6 +3967,16 @@ _baseline_archive = None
 _pending_reanchor_curve_seed = None
 pending_baseline_revert = None
 pending_baseline_revert_done_today = False
+active_seg_id = ""
+seg_flat_realized_high_pnl = 0.0
+net_at_rth_open = None
+net_at_rth_close = None
+pending_weekly_carry_entry = None
+_pre_rezero_seg_snap = None
+_seg_seq_counter = 0
+_ledger_io_lock = threading.RLock()
+_daily_ledger_cache = None
+_weekly_tamper_logged_keys = set()
 current_is_flat = True
 first_poll_of_launch = True
 _launch_grace_pending = False
@@ -3948,7 +4005,11 @@ SCHWAB_ORDERS_DEFAULT_MAX_RESULTS = 3000
 WEBULL_ORDER_HISTORY_CASCADE_BUDGET_SEC = 2.0
 ORDERS_FETCH_LOCK_WAIT_SEC = SCHWAB_ORDERS_58D_READ_TIMEOUT_SEC + 1.0
 ORDERS_WINDOW_FAIL_COOLDOWN_SEC = 2.0
+SCHWAB_58D_TIMEOUT_COOLDOWN_SEC = 25.0
+SCHWAB_FILLED_TODAY_FAIL_MEMO_SEC = 60.0
 OFF_SESSION_DEFER_MAX_RETRIES = 5
+OFF_SESSION_DEFER_MAX_WALL_SEC = 90.0
+_off_session_reject_logged_keys = set()
 _cold_launch_ignored_qty_mutated = False
 _last_live_hud_snapshot = None
 _pending_postlaunch_auth = None
@@ -3970,6 +4031,9 @@ _manual_flatten_state_lock = threading.Lock()
 PANIC_FLATTEN_HOLD_SEC = 2.0
 _last_real_broker = "SCHWAB"
 _demo_memory_session = {}
+_demo_memory_ledger = {}
+_demo_memory_weekly_guard = {}
+_pending_seg_flat_high_cand = None
 consecutive_api_failures = 0
 api_disconnect_alerted = False
 _consecutive_auth_failures = 0
@@ -4016,6 +4080,7 @@ loss_trades = 0
 prev_flat_realized_pnl = 0.0
 _last_round_trip_close_ts = 0.0
 _pending_subpoll_consec_reason = None
+_last_flat_rt_score_ctx = None
 settled_realized_pnl = None
 flat_desync_streak = 0
 in_trade_desync_streak = 0
@@ -4058,8 +4123,32 @@ LOCKOUT_QUIT_COUNTDOWN_SEC = 3.0
 COMMIT_QUIT_COUNTDOWN_SEC = 10.0
 log_lock = threading.Lock()
 prev_pos_snapshot = {}
+_open_wave_realized = {}
+_open_wave_cursor = None
+_open_wave_last_reducers = {}
+_open_wave_acted_syms = set()
+_pending_closed_open_wave = None
+_last_unacted_closed_wave = None
+_last_acted_wave_close_ts = 0.0
+_wave_cold_launch_pending = True
 ignored_positions = {}
 active_adapter = None
+
+
+def _reset_open_wave_state(cold_launch=True):
+    """Resets per-symbol active-trade realized wave accumulators on true session,
+    baseline, or account boundaries (NOT across 09:30 / 16:00 ET rulebook switches)."""
+    global _open_wave_realized, _open_wave_cursor, _open_wave_last_reducers
+    global _open_wave_acted_syms, _pending_closed_open_wave
+    global _last_unacted_closed_wave, _last_acted_wave_close_ts, _wave_cold_launch_pending
+    _open_wave_realized.clear()
+    _open_wave_cursor = None
+    _open_wave_last_reducers.clear()
+    _open_wave_acted_syms.clear()
+    _pending_closed_open_wave = None
+    _last_unacted_closed_wave = None
+    _last_acted_wave_close_ts = 0.0
+    _wave_cold_launch_pending = bool(cold_launch)
 
 
 def mark_uncloseable_fractional_sym(account_id, symbol, qty=None):
@@ -4132,6 +4221,69 @@ def get_eastern_now():
 
 def get_today_str():
     return get_eastern_now().strftime("%Y-%m-%d")
+
+
+def get_week_start_str(date_or_dt=None):
+    """Returns the Monday `'YYYY-MM-DD'` Eastern calendar date anchoring the week
+    for `date_or_dt` (accepting `'YYYY-MM-DD'`, `datetime`, `date`, or `None` for
+    `get_eastern_now()`), resetting cleanly at Monday `00:00:00 ET`."""
+    try:
+        if date_or_dt is None:
+            d_obj = get_eastern_now().date()
+        elif isinstance(date_or_dt, datetime):
+            d_obj = date_or_dt.date()
+        elif hasattr(date_or_dt, "weekday") and hasattr(date_or_dt, "strftime"):
+            d_obj = date_or_dt
+        else:
+            s = str(date_or_dt or "").strip()[:10]
+            d_obj = datetime.strptime(s, "%Y-%m-%d").date()
+        monday_d = d_obj - timedelta(days=int(d_obj.weekday()))
+        return monday_d.strftime("%Y-%m-%d")
+    except Exception:
+        dt_fb = get_eastern_now().date()
+        return (dt_fb - timedelta(days=int(dt_fb.weekday()))).strftime("%Y-%m-%d")
+
+
+def get_next_monday_unlock_info(now_et=None):
+    """Computes dict `{next_monday_dt, rem_seconds, remaining_str, monday_label, label_str}`
+    for Monday `12:00 AM ET` (`00:00:00 ET`) from `now_et`."""
+    if isinstance(now_et, datetime):
+        dt_now = (
+            _utc_to_eastern_naive(now_et)
+            if now_et.tzinfo is not None
+            else now_et
+        )
+    else:
+        dt_now = get_eastern_now()
+    days_ahead = 7 - int(dt_now.weekday())
+    next_mon_d = dt_now.date() + timedelta(days=days_ahead)
+    next_mon_dt = datetime(next_mon_d.year, next_mon_d.month, next_mon_d.day, 0, 0, 0)
+    rem_sec = max(1, int((next_mon_dt - dt_now).total_seconds()))
+    rem_d, rem_r = divmod(rem_sec, 86400)
+    rem_h, rem_r2 = divmod(rem_r, 3600)
+    rem_m = max(0, rem_r2 // 60)
+    parts = []
+    if rem_d > 0:
+        parts.append(f"{rem_d}d")
+    if rem_h > 0 or rem_d > 0:
+        parts.append(f"{rem_h}h")
+    parts.append(f"{rem_m}m")
+    dur_str = " ".join(parts)
+    lbl_str = next_mon_dt.strftime("Mon, %b ") + str(next_mon_dt.day) + " at 12:00 AM ET"
+    return {
+        "next_monday_dt": next_mon_dt,
+        "rem_seconds": rem_sec,
+        "remaining_str": dur_str,
+        "monday_label": lbl_str,
+        "label_str": lbl_str,
+    }
+
+
+def _generate_segment_id():
+    """Generates a unique, monotonic segment identifier for intraday baseline segments."""
+    global _seg_seq_counter
+    _seg_seq_counter += 1
+    return f"{int(time.time() * 1000)}_{_seg_seq_counter}"
 
 
 def get_session_key(broker_name, account_id):
@@ -4746,19 +4898,72 @@ def _get_effective_rth_tier_stops(t1_max, t2_on, t2_max, t3_on, t3_max):
     return base_t1_stop, eff_t2, eff_t3
 
 
-def describe_active_floor(cfg=None, rth_mode=None, start_eq=None, hwm_eq=None):
+def describe_active_floor(
+    cfg=None,
+    rth_mode=None,
+    start_eq=None,
+    hwm_eq=None,
+    s_key=None,
+    exclude_seg_ids=None,
+    include_weekly=True,
+):
     """Returns (floor_equity, stop_pnl, hud_hdr_tag, tier_short_label,
-    tier_full_desc, setting_field_hint) for the currently active Daily Stop
-    tier (or a counterfactual `(start_eq, hwm_eq)` pair without mutating globals)
+    tier_full_desc, setting_field_hint) for the currently active Daily/Weekly Stop
+    (or a counterfactual `(start_eq, hwm_eq)` pair without mutating globals)
     so the HUD, Post-Breach Review dialog, revert previews, and audit logs
     always state explicitly WHICH rulebook & tier controls the active floor."""
     c = cfg or config
     rth_now = is_rth() if rth_mode is None else bool(rth_mode)
     eff_start = start_equity if start_eq is None else float(start_eq)
+
+    def _maybe_clamp_weekly(d_fl_eq, d_st_pnl, d_tag, d_short, d_desc, d_hint):
+        if not include_weekly:
+            return (d_fl_eq, d_st_pnl, d_tag, d_short, d_desc, d_hint)
+        wk_snap = get_live_weekly_status_snapshot(
+            cfg=c,
+            s_key=s_key,
+            start_eq=eff_start,
+            exclude_seg_ids=exclude_seg_ids,
+        )
+        if not wk_snap["enabled"]:
+            return (d_fl_eq, d_st_pnl, d_tag, d_short, d_desc, d_hint)
+        w_st_pnl = float(wk_snap["allowed_seg_stop_pnl"])
+        w_fl_eq = wk_snap["weekly_floor_eq"]
+        wk_tighter = (
+            (w_st_pnl > float(d_st_pnl) + 1e-6)
+            or (
+                bool(wk_snap["weekly_breached_latched"])
+                and w_st_pnl >= float(d_st_pnl) - 1e-6
+            )
+        )
+        if not wk_tighter:
+            return (d_fl_eq, d_st_pnl, d_tag, d_short, d_desc, d_hint)
+        if wk_snap["mode"] == "trailing":
+            w_desc = (
+                f"Weekly Trailing Cap (Banked Peak {format_dollar(wk_snap['banked_wtd_peak'])} "
+                f"- ${wk_snap['max_loss']:,.0f} = {format_dollar(wk_snap['stop_wtd_pnl'])} WTD)"
+            )
+        else:
+            prior_comb = _round_cents(
+                wk_snap["prior_wtd_realized"] + wk_snap["today_closed_offset"]
+            )
+            w_desc = (
+                f"Weekly Max Loss Cap (-${wk_snap['max_loss']:,.0f} WTD; "
+                f"Prior/Closed {format_dollar(prior_comb)})"
+            )
+        return (
+            w_fl_eq if d_fl_eq is not None else None,
+            w_st_pnl,
+            "WK CAP",
+            "Weekly Loss Cap",
+            w_desc,
+            "Card 2 'Weekly Loss Limit'",
+        )
+
     if eff_start is None or eff_start <= 0.0:
         if not rth_now:
             pm_max = float(c.get("pm_max_loss", 1500.0))
-            return (
+            return _maybe_clamp_weekly(
                 None,
                 -pm_max,
                 "EXT",
@@ -4767,7 +4972,7 @@ def describe_active_floor(cfg=None, rth_mode=None, start_eq=None, hwm_eq=None):
                 "Card 4 'Starting Max Loss ($)'",
             )
         t1_max = float(c.get("t1_max_loss", 2000.0))
-        return (
+        return _maybe_clamp_weekly(
             None,
             -t1_max,
             "T1",
@@ -4790,7 +4995,7 @@ def describe_active_floor(cfg=None, rth_mode=None, start_eq=None, hwm_eq=None):
         if pm_lock_on and max_realized_profit >= pm_trig:
             fl_eq = max(eff_start - pm_max, eff_hwm - pm_trail)
             st_pnl = round(fl_eq - eff_start, 2)
-            return (
+            return _maybe_clamp_weekly(
                 fl_eq,
                 st_pnl,
                 "EXT LOCK",
@@ -4799,7 +5004,7 @@ def describe_active_floor(cfg=None, rth_mode=None, start_eq=None, hwm_eq=None):
                 "Card 4 'Trail Peak By ($)' (or uncheck 'Profit Lock Trigger')",
             )
         fl_eq = eff_start - pm_max
-        return (
+        return _maybe_clamp_weekly(
             fl_eq,
             round(fl_eq - eff_start, 2),
             "EXT",
@@ -4833,7 +5038,7 @@ def describe_active_floor(cfg=None, rth_mode=None, start_eq=None, hwm_eq=None):
         )
         fl_eq = max(eff_start + prior_stop_pnl, eff_hwm - t4_trail)
         st_pnl = round(fl_eq - eff_start, 2)
-        return (
+        return _maybe_clamp_weekly(
             fl_eq,
             st_pnl,
             "T4",
@@ -4844,7 +5049,7 @@ def describe_active_floor(cfg=None, rth_mode=None, start_eq=None, hwm_eq=None):
     if t3_on and max_realized_profit >= t3_trig:
         fl_eq = eff_start + eff_t3_max
         st_pnl = round(fl_eq - eff_start, 2)
-        return (
+        return _maybe_clamp_weekly(
             fl_eq,
             st_pnl,
             "T3",
@@ -4855,7 +5060,7 @@ def describe_active_floor(cfg=None, rth_mode=None, start_eq=None, hwm_eq=None):
     if t2_on and max_realized_profit >= t2_trig:
         fl_eq = eff_start + eff_t2_max
         st_pnl = round(fl_eq - eff_start, 2)
-        return (
+        return _maybe_clamp_weekly(
             fl_eq,
             st_pnl,
             "T2",
@@ -4864,7 +5069,7 @@ def describe_active_floor(cfg=None, rth_mode=None, start_eq=None, hwm_eq=None):
             "Card 5 'Tier 2 — Stop Level ($)' (or uncheck Tier 2)",
         )
     fl_eq = eff_start - t1_max
-    return (
+    return _maybe_clamp_weekly(
         fl_eq,
         round(fl_eq - eff_start, 2),
         "T1",
@@ -5477,6 +5682,10 @@ _EXPORT_ACCT_LAST4_PATTERNS = (
         flags=re.IGNORECASE,
     ),
     re.compile(
+        r"(\b(?:Schwab|Webull)\s*\()\.\.\.([A-Za-z0-9]{4})(\))",
+        flags=re.IGNORECASE,
+    ),
+    re.compile(
         r"(/accounts/)\.\.\.([A-Za-z0-9]{4})\b",
         flags=re.IGNORECASE,
     ),
@@ -5539,11 +5748,42 @@ def sanitize_log_for_export(raw_log_text, redact_tester_id=False):
     out_lines = []
     inserted_notice = False
     acct_alias_map = {}
+    acct_pair_map = {}
+    acct_seq = [0]
+    try:
+        ad_accts = list(getattr(active_adapter, "accounts", None) or [])
+        cfg_bk = config.get("brokers", {}) if isinstance(config, dict) else {}
+        all_acct_dicts = list(ad_accts)
+        if isinstance(cfg_bk, dict):
+            for bk_v in cfg_bk.values():
+                if isinstance(bk_v, dict):
+                    all_acct_dicts.extend(bk_v.get("cached_accounts") or [])
+        for ac_d in all_acct_dicts:
+            if not isinstance(ac_d, dict):
+                continue
+            raw_id = str(ac_d.get("id") or "").strip()
+            raw_lbl = str(ac_d.get("label") or "").strip()
+            id_l4 = _mask_last4(raw_id)[-4:].upper() if len(raw_id) >= 4 else ""
+            m_lbl = re.search(r"\.\.\.([A-Za-z0-9]{4})\b", raw_lbl)
+            lbl_l4 = m_lbl.group(1).upper() if m_lbl else ""
+            if len(id_l4) == 4 and len(lbl_l4) == 4 and id_l4 != lbl_l4:
+                acct_pair_map.setdefault(id_l4, lbl_l4)
+                acct_pair_map.setdefault(lbl_l4, id_l4)
+    except Exception:
+        pass
 
     def _alias_acct_token(tok):
         k = str(tok or "").upper()
         if k not in acct_alias_map:
-            acct_alias_map[k] = f"[Acct-{len(acct_alias_map) + 1}]"
+            peer_k = acct_pair_map.get(k)
+            if peer_k and peer_k in acct_alias_map:
+                acct_alias_map[k] = acct_alias_map[peer_k]
+            else:
+                acct_seq[0] += 1
+                alias_v = f"[Acct-{acct_seq[0]}]"
+                acct_alias_map[k] = alias_v
+                if peer_k:
+                    acct_alias_map[peer_k] = alias_v
         return acct_alias_map[k]
 
     notice_line = (
@@ -6709,11 +6949,25 @@ def _get_os_env_summary():
     return f"OS={os_str} | Py={py_ver}"
 
 
+def _get_local_utc_offset_tag():
+    try:
+        off = datetime.now().astimezone().utcoffset()
+        if off is None:
+            return "UTC+00:00"
+        tot_min = int(round(off.total_seconds() / 60.0))
+        sgn = "+" if tot_min >= 0 else "-"
+        abs_m = abs(tot_min)
+        return f"UTC{sgn}{abs_m // 60:02d}:{abs_m % 60:02d}"
+    except Exception:
+        return "UTC"
+
+
 def init_daily_log():
     today_str = get_today_str()
     env_info = _get_os_env_summary()
+    tz_tag = _get_local_utc_offset_tag()
     header_line = (
-        f"=== ENFORCER SESSION LOG | v{APP_VERSION} | DATE: {today_str} | {env_info} ===\n"
+        f"=== ENFORCER SESSION LOG | v{APP_VERSION} | DATE: {today_str} | TZ={tz_tag} | {env_info} ===\n"
     )
     needs_wipe = True
 
@@ -7865,6 +8119,19 @@ def build_flight_plan_summary(fp_state):
     mt_on_fp = bool(st_d.get("enable_max_trades_per_day", False))
     mt_cap_fp = _clamp_max_trades_per_day(st_d.get("max_trades_per_day", 5))
     pacing_en_fp = bool((not st_ao) and (tw_on_fp or mt_on_fp))
+    wk_on_fp = bool(st_d.get("enable_weekly_loss_limit", False))
+    wk_mode_fp = _normalize_weekly_loss_mode(st_d.get("weekly_loss_mode", "net"))
+    wk_max_fp = abs(_fp_safe_num(st_d.get("weekly_max_loss", 3000.0), 3000.0))
+    wk_warn_on_fp = bool(st_d.get("enable_weekly_warn", True))
+    wk_warn_fp = abs(_fp_safe_num(st_d.get("weekly_warn_loss", 2000.0), 2000.0))
+    wk_comm_fp = bool(wk_on_fp and st_d.get("weekly_committed", False))
+    wk_breach_fp = bool(wk_on_fp and st_d.get("weekly_breached", False))
+    wk_wtd_fp = _fp_safe_num(st_d.get("wtd_net_pnl", 0.0), 0.0)
+    wk_stop_wtd_fp = (
+        _fp_safe_num(st_d.get("weekly_stop_wtd_pnl", -wk_max_fp), -wk_max_fp)
+        if "weekly_stop_wtd_pnl" in st_d
+        else (-wk_max_fp)
+    )
 
     if rth_live:
         w1_on = bool(st_d.get("enable_t1_warn_1", True))
@@ -7972,7 +8239,7 @@ def build_flight_plan_summary(fp_state):
         style_mode = "alarms_only"
     elif (not actions) and (not open_flat_on) and (not tilt_cd_on) and (not pacing_en_fp):
         style_mode = "passive_warn"
-    elif st_comm:
+    elif st_comm or wk_comm_fp:
         style_mode = "committed"
     else:
         style_mode = "normal"
@@ -8015,6 +8282,8 @@ def build_flight_plan_summary(fp_state):
         badge = f"FLIGHT PLAN (ALARMS ONLY · {sess_tag})"
     elif st_comm:
         badge = f"FLIGHT PLAN (COMMITTED · {sess_tag})"
+    elif wk_comm_fp:
+        badge = f"FLIGHT PLAN (WK LOCKED · {sess_tag})"
     else:
         badge = f"FLIGHT PLAN ({sess_tag})"
 
@@ -8043,6 +8312,17 @@ def build_flight_plan_summary(fp_state):
         if mt_on_fp:
             p_hl_parts.append(f"Max {mt_cap_fp} trade{'s' if mt_cap_fp != 1 else ''}")
         hl_segments.append(" · ".join(p_hl_parts))
+    if wk_on_fp and not st_done:
+        if wk_breach_fp:
+            hl_segments.append(
+                f"Weekly BREACHED ({_fp_fmt_signed(wk_wtd_fp)} vs {_fp_fmt_signed(wk_stop_wtd_fp)})"
+            )
+        else:
+            _wk_lk_p = "🔒 " if wk_comm_fp else ""
+            _wk_m_s = " trail" if wk_mode_fp == "trailing" else ""
+            hl_segments.append(
+                f"{_wk_lk_p}Weekly cap {_fp_fmt_signed(wk_stop_wtd_fp)}{_wk_m_s}"
+            )
     headline = " · ".join(hl_segments)
 
     # Full Rich Hover Tooltip (clean grouped 2-column Key | Value layout)
@@ -8088,6 +8368,27 @@ def build_flight_plan_summary(fp_state):
     if flat_on and (not rth_live or (et_mins_v < 570)) and (not st_done):
         stop_detail += f" (outside 9:30–{close_short_today} ET, stocks close via marketable limit orders)"
     tt_lines.append(f"• Daily Stop | {stop_detail}")
+    if wk_on_fp and not st_done:
+        if wk_mode_fp == "trailing":
+            wk_tt_s = (
+                f"{_fp_fmt_signed(wk_stop_wtd_fp)} WTD floor "
+                f"(trails flat banked peak by {_fp_fmt_dollar_unsigned(wk_max_fp)}; "
+                f"WTD now {_fp_fmt_signed(wk_wtd_fp)})"
+            )
+            if wk_warn_on_fp:
+                wk_tt_s += f" · warn {_fp_fmt_dollar_unsigned(wk_warn_fp)} from peak"
+        else:
+            wk_tt_s = (
+                f"{_fp_fmt_loss(wk_max_fp)} WTD floor from Mon $0 "
+                f"(WTD now {_fp_fmt_signed(wk_wtd_fp)})"
+            )
+            if wk_warn_on_fp:
+                wk_tt_s += f" · warn {_fp_fmt_loss(wk_warn_fp)}"
+        if wk_comm_fp:
+            wk_tt_s += " · LOCKED until Mon 12:00 AM ET"
+        if wk_breach_fp and flat_on:
+            wk_tt_s += " · !BREACHED (Force-Flatten on save)"
+        tt_lines.append(f"• Weekly Cap | {wk_tt_s}")
 
     opt_val_s = (
         opt_clause[9:].strip() if opt_clause.startswith("Options: ") else opt_clause
@@ -8247,6 +8548,27 @@ def format_config_summary(cfg):
             f"MaxTrades={_clamp_max_trades_per_day(cfg.get('max_trades_per_day', 5))}"
         )
     pacing_str = "+".join(pacing_parts_cfg) if pacing_parts_cfg else "OFF"
+    if cfg.get("enable_weekly_loss_limit", False):
+        _wk_m_cfg = _normalize_weekly_loss_mode(cfg.get("weekly_loss_mode", "net"))
+        _wk_c_cfg = is_weekly_limit_committed(cfg=cfg)
+        _wk_w_cfg = (
+            f",Warn=-${abs(float(cfg.get('weekly_warn_loss', 2000))):,.0f}"
+            if cfg.get("enable_weekly_warn", True)
+            else ",Warn=OFF"
+        )
+        wk_cfg_str = (
+            f"ON(-${abs(float(cfg.get('weekly_max_loss', 3000))):,.0f},"
+            f"{_wk_m_cfg}{_wk_w_cfg}{',LockedMon' if _wk_c_cfg else ''})"
+        )
+    else:
+        wk_cfg_str = "OFF"
+    _acct_cfg_id = (
+        cfg.get("brokers", {}).get(broker, {}).get("selected_account_id", "")
+        if isinstance(cfg.get("brokers"), dict)
+        and isinstance(cfg.get("brokers", {}).get(broker), dict)
+        else ""
+    )
+    _acct_cfg_sfx = _format_session_acct_suffix(broker, _acct_cfg_id)
     return (
         f"Broker={broker} | Cols={len(get_active_hud_columns(cfg))} | "
         f"Poll={cfg.get('poll_interval')}s | "
@@ -8260,6 +8582,7 @@ def format_config_summary(cfg):
         f"KillTOS={'ON' if cfg.get('enable_kill_tos') else 'OFF'} | "
         f"KillWB={'ON' if cfg.get('enable_kill_webull') else 'OFF'} | "
         f"LockOS={dl_str} | "
+        f"Weekly={wk_cfg_str} | "
         f"SilentMode={'ON' if cfg.get('mute_all_audio', False) else 'OFF'} | "
         f"Vol={_clamp_alarm_volume_pct(cfg.get('alarm_volume_pct', DEFAULT_ALARM_VOLUME_PCT))}% | "
         f"Voice={'ON' if cfg.get('enable_voice_cues', True) else 'OFF'} | "
@@ -8271,7 +8594,7 @@ def format_config_summary(cfg):
         f"EH_Lock={eh_lock_str} | "
         f"T1_Max=-${cfg.get('t1_max_loss', 0):,.0f} | "
         f"T2={t2_str} | T3={t3_str} | T4={t4_str} | "
-        f"WinBoot={'ON' if cfg.get('start_with_windows', False) else 'OFF'}"
+        f"WinBoot={'ON' if cfg.get('start_with_windows', False) else 'OFF'}{_acct_cfg_sfx}"
     )
 
 
@@ -8531,6 +8854,3086 @@ def compute_sparkline_scale(
     return (c_min - 0.16 * raw_span, c_max + 0.14 * raw_span, False)
 
 
+# ==========================================
+# DAILY LEDGER & WEEKLY LOSS LIMIT ENGINE
+# ==========================================
+def _split_session_key(s_key):
+    raw = str(s_key or "").strip()
+    if "_" not in raw:
+        return raw.upper(), ""
+    b_p, a_p = raw.split("_", 1)
+    return b_p.upper(), a_p
+
+
+def _is_demo_session_key(s_key):
+    s_up = str(s_key or "").strip().upper()
+    return (not s_up) or s_up == "DEMO" or s_up.startswith("DEMO_")
+
+
+def _format_acct_mask_for_log(s_key_or_broker, account_id=None):
+    """Formats an account reference safely for `[WEEKLY]` / `[GUARDRAIL]` logs
+    using strictly `BROKER (...XXXX)` so full account numbers or raw `s_key`s
+    never appear in logs and `rev3` export aliases `...XXXX` to `[Acct-1]`."""
+    if account_id is None:
+        b_up, acct_s = _split_session_key(s_key_or_broker)
+    else:
+        b_up = str(s_key_or_broker or "").strip().upper()
+        acct_s = str(account_id or "").strip()
+    if not b_up:
+        b_up = str(config.get("active_broker", "SCHWAB") or "SCHWAB").upper()
+    if b_up == "DEMO" or str(acct_s).upper().startswith("DEMO"):
+        return "DEMO"
+    masked = _mask_last4(acct_s) if acct_s else "...0000"
+    return f"{b_up} ({masked})"
+
+
+def _format_session_acct_suffix(broker_name, account_id=None):
+    """Returns `' | Account=...XXXX'` for `[SESSION]` baseline logs when a real
+    account ID (>4 chars) is known, matching `_EXPORT_ACCT_LAST4_PATTERNS[0]` so
+    `rev3` Safe Log exports deterministically alias `...XXXX` to `[Acct-1]`."""
+    b_up = str(broker_name or "").strip().upper()
+    if not b_up or b_up == "DEMO":
+        return ""
+    acct_s = str(account_id or "").strip()
+    if not acct_s and active_adapter is not None:
+        if str(getattr(active_adapter, "name", "") or "").strip().upper() == b_up:
+            acct_s = str(getattr(active_adapter, "account_id", "") or "").strip()
+    if not acct_s:
+        try:
+            acct_s = str(
+                config.get("brokers", {}).get(b_up, {}).get("selected_account_id", "")
+                or ""
+            ).strip()
+        except Exception:
+            acct_s = ""
+    if (
+        len(acct_s) <= 4
+        or acct_s.upper().startswith("DEMO")
+        or acct_s == DemoBrokerAdapter.DEMO_ACCOUNT_ID
+    ):
+        return ""
+    masked = _mask_last4(acct_s)
+    if not (masked.startswith("...") and len(masked) == 7 and masked[3:].isalnum()):
+        return ""
+    return f" | Account={masked}"
+
+
+def resolve_friendly_account_display(
+    s_key_or_broker, account_id=None, cfg=None, privacy_mode=False
+):
+    """Resolves `(friendly_ui_label, valid_last4_set)` for `s_key` so UI modals
+    show the user-recognizable selector name (e.g. `'Schwab Account ...4647'`
+    instead of Schwab's internal `accountHash` tail `'...A35A'`, honoring
+    `privacy_mode`), while log matchers accept BOTH hash and display last-4s."""
+    if account_id is None:
+        b_up, acct_s = _split_session_key(s_key_or_broker)
+    else:
+        b_up = str(s_key_or_broker or "").strip().upper()
+        acct_s = str(account_id or "").strip()
+    if not b_up or b_up == "DEMO" or str(acct_s).upper().startswith("DEMO"):
+        return ("Demo Simulator", set())
+
+    c = cfg if isinstance(cfg, dict) else config
+    cand_lists = []
+    if (
+        active_adapter is not None
+        and str(getattr(active_adapter, "name", "") or "").strip().upper() == b_up
+        and isinstance(getattr(active_adapter, "accounts", None), list)
+    ):
+        cand_lists.append(active_adapter.accounts)
+    try:
+        bk_cached = c.get("brokers", {}).get(b_up, {}).get("cached_accounts")
+        if isinstance(bk_cached, list):
+            cand_lists.append(bk_cached)
+    except Exception:
+        pass
+
+    matched_lbl = ""
+    matched_idx = 0
+    total_n = 0
+    for ac_list in cand_lists:
+        if not ac_list:
+            continue
+        for idx_a, ac_item in enumerate(ac_list):
+            if not isinstance(ac_item, dict):
+                continue
+            if str(ac_item.get("id") or "").strip() == acct_s:
+                matched_lbl = str(ac_item.get("label") or "").strip()
+                matched_idx = idx_a
+                total_n = len(ac_list)
+                break
+        if matched_lbl:
+            break
+
+    valid_l4 = set()
+    if len(acct_s) >= 4:
+        h_l4 = _mask_last4(acct_s)[-4:].upper()
+        if len(h_l4) == 4 and h_l4.isalnum():
+            valid_l4.add(h_l4)
+    if matched_lbl:
+        lbl_l4 = _extract_acct_last4_from_log_line(matched_lbl)
+        if len(lbl_l4) == 4 and lbl_l4.isalnum():
+            valid_l4.add(lbl_l4)
+
+    if privacy_mode:
+        priv_sfx = f" (#{matched_idx + 1})" if total_n > 1 else ""
+        return (f"{b_up} · ****************{priv_sfx}", valid_l4)
+    if matched_lbl:
+        return (matched_lbl, valid_l4)
+    return (_format_acct_mask_for_log(b_up, acct_s), valid_l4)
+
+
+def _decimate_compact_ledger_curve(raw_pts, max_pts=DAILY_LEDGER_MAX_CURVE_POINTS):
+    """Compacts stitched `[sec_et, true_net_pnl]` points to `<= max_pts` while
+    preserving start, end, high, and low extrema for future EOD Recaps & Calendar popups."""
+    clean = []
+    last_t = None
+    for item in raw_pts or ():
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        try:
+            tv = int(round(float(item[0])))
+            pv = round(float(item[1]), 2)
+            if not math.isfinite(pv):
+                continue
+        except Exception:
+            continue
+        if last_t is not None and tv <= last_t:
+            if tv == last_t and clean:
+                clean[-1][1] = pv
+            continue
+        clean.append([tv, pv])
+        last_t = tv
+    if len(clean) <= max_pts:
+        return clean
+    tuples_3 = [(float(pt[0]), float(pt[1]), False) for pt in clean]
+    tuples_3 = _compact_flat_pnl_curve_pts(tuples_3)
+    if len(tuples_3) > max_pts:
+        tuples_3 = _decimate_pnl_curve_pts(tuples_3, max_pts)
+    return [[int(round(t)), round(p, 2)] for t, p, _ in tuples_3]
+
+
+def _default_ledger_discipline_dict():
+    return {
+        "committed_rulebook": False,
+        "committed_week": False,
+        "done_for_today": False,
+        "walked_away_green": False,
+        "daily_stop_breached": False,
+        "weekly_stop_breached": False,
+        "open_stop_triggered_count": 0,
+        "tilt_cooldown_triggered_count": 0,
+        "pacing_gate_triggered_count": 0,
+        "highest_tier_unlocked": 1,
+    }
+
+
+def _load_daily_ledger_unlocked():
+    """Loads or returns cached `enforcer_daily_ledger.json` under `_ledger_io_lock`
+    (strictly a leaf lock; never calls `log_event` inside `_ledger_io_lock`)."""
+    global _daily_ledger_cache
+    pending_logs = []
+    if isinstance(_daily_ledger_cache, dict):
+        return _daily_ledger_cache, pending_logs
+
+    bak_path = DAILY_LEDGER_PATH + ".bak"
+    loaded = None
+    recovered_bak = False
+    if os.path.exists(DAILY_LEDGER_PATH):
+        try:
+            loaded = _load_json_dict_from_file(DAILY_LEDGER_PATH)
+        except Exception as e_ld:
+            corrupt_dest = f"{DAILY_LEDGER_PATH}.corrupt_{int(time.time())}"
+            try:
+                os.replace(DAILY_LEDGER_PATH, corrupt_dest)
+                pending_logs.append(
+                    (
+                        "WARN",
+                        f"Daily ledger file was corrupted ({type(e_ld).__name__}) and quarantined to {os.path.basename(corrupt_dest)}.",
+                    )
+                )
+            except Exception:
+                pass
+            if os.path.exists(bak_path):
+                try:
+                    loaded = _load_json_dict_from_file(bak_path)
+                    recovered_bak = True
+                except Exception:
+                    loaded = None
+    elif os.path.exists(bak_path):
+        try:
+            loaded = _load_json_dict_from_file(bak_path)
+            recovered_bak = True
+        except Exception:
+            loaded = None
+
+    if not isinstance(loaded, dict):
+        loaded = {
+            "schema_version": DAILY_LEDGER_SCHEMA_VERSION,
+            "updated_at_epoch": round(time.time(), 2),
+            "accounts": {},
+        }
+    else:
+        loaded.setdefault("schema_version", DAILY_LEDGER_SCHEMA_VERSION)
+        if not isinstance(loaded.get("accounts"), dict):
+            loaded["accounts"] = {}
+        for k_rm in [k for k in list(loaded["accounts"].keys()) if _is_demo_session_key(k)]:
+            loaded["accounts"].pop(k_rm, None)
+
+    _daily_ledger_cache = loaded
+    if recovered_bak:
+        _save_daily_ledger_to_disk_unlocked(loaded)
+        pending_logs.append(
+            ("WARN", "Restored enforcer_daily_ledger.json from valid .bak backup.")
+        )
+    return _daily_ledger_cache, pending_logs
+
+
+def _prune_ledger_accounts_unlocked(ledger_root, ref_today_str=None):
+    """Strips `DEMO*` keys, compacts `pnl_curve_compact` older than 90 days,
+    and prunes summary records older than 1,100 days while preserving unknown keys."""
+    accts = ledger_root.get("accounts")
+    if not isinstance(accts, dict):
+        ledger_root["accounts"] = {}
+        return
+    try:
+        ref_d = datetime.strptime(
+            str(ref_today_str or get_today_str())[:10], "%Y-%m-%d"
+        ).date()
+    except Exception:
+        ref_d = get_eastern_now().date()
+    curve_cut = (ref_d - timedelta(days=DAILY_LEDGER_CURVE_RETENTION_DAYS)).strftime("%Y-%m-%d")
+    max_cut = (ref_d - timedelta(days=DAILY_LEDGER_MAX_RETENTION_DAYS)).strftime("%Y-%m-%d")
+
+    for ak in list(accts.keys()):
+        if _is_demo_session_key(ak):
+            accts.pop(ak, None)
+            continue
+        av = accts.get(ak)
+        if not isinstance(av, dict):
+            accts.pop(ak, None)
+            continue
+        days_d = av.get("days")
+        if not isinstance(days_d, dict):
+            continue
+        for dk in list(days_d.keys()):
+            d_str = str(dk)[:10]
+            if len(d_str) == 10 and d_str < max_cut:
+                days_d.pop(dk, None)
+                continue
+            dv = days_d.get(dk)
+            if isinstance(dv, dict) and len(d_str) == 10 and d_str < curve_cut:
+                dv.pop("pnl_curve_compact", None)
+
+
+def _save_daily_ledger_to_disk_unlocked(ledger_root, ref_today_str=None):
+    """Atomically persists `ledger_root` to `DAILY_LEDGER_PATH` + `.bak` with
+    Windows `PermissionError` retry resilience and hard `DEMO*` rejection."""
+    if not isinstance(ledger_root, dict):
+        return False
+    _prune_ledger_accounts_unlocked(ledger_root, ref_today_str=ref_today_str)
+    ledger_root["schema_version"] = int(
+        ledger_root.get("schema_version") or DAILY_LEDGER_SCHEMA_VERSION
+    )
+    ledger_root["updated_at_epoch"] = round(time.time(), 2)
+    disk_obj = json.loads(json.dumps(ledger_root))
+    if isinstance(disk_obj.get("accounts"), dict):
+        for k_rm in [
+            k for k in list(disk_obj["accounts"].keys()) if _is_demo_session_key(k)
+        ]:
+            disk_obj["accounts"].pop(k_rm, None)
+    raw_json = json.dumps(disk_obj, indent=2)
+    tmp_path = f"{DAILY_LEDGER_PATH}.{threading.get_ident()}.tmp"
+    bak_path = DAILY_LEDGER_PATH + ".bak"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(raw_json)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
+        replaced = False
+        last_perm_err = None
+        for _att in range(5):
+            try:
+                os.replace(tmp_path, DAILY_LEDGER_PATH)
+                replaced = True
+                break
+            except PermissionError as pe:
+                last_perm_err = pe
+                time.sleep(0.03 * (_att + 1))
+            except OSError as oe:
+                last_perm_err = oe
+                time.sleep(0.03 * (_att + 1))
+        if not replaced:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except Exception:
+                pass
+            if last_perm_err is not None:
+                raise last_perm_err
+        try:
+            with open(bak_path, "w", encoding="utf-8") as bf:
+                bf.write(raw_json)
+        except Exception:
+            pass
+        return True
+    except Exception as e_sv:
+        print(f"Error saving daily ledger file: {e_sv}")
+        return False
+
+
+def _flush_pending_ledger_logs(pending_logs):
+    for cat, msg in pending_logs or ():
+        try:
+            log_event(cat, msg)
+        except Exception:
+            pass
+
+
+def _get_ledger_acct_days_unlocked(s_key, create=False):
+    """Returns `(acct_days_dict_or_None, is_demo, pending_logs)` under `_ledger_io_lock`."""
+    if not s_key:
+        return None, False, []
+    if _is_demo_session_key(s_key):
+        if create:
+            acct_obj = _demo_memory_ledger.setdefault(
+                str(s_key),
+                {"broker": "DEMO", "account_mask": "DEMO", "days": {}},
+            )
+            return acct_obj.setdefault("days", {}), True, []
+        acct_obj = _demo_memory_ledger.get(str(s_key))
+        return (acct_obj.get("days") if isinstance(acct_obj, dict) else None), True, []
+
+    root, p_logs = _load_daily_ledger_unlocked()
+    accts = root.setdefault("accounts", {})
+    b_up, a_id = _split_session_key(s_key)
+    if create:
+        acct_obj = accts.get(str(s_key))
+        if not isinstance(acct_obj, dict):
+            acct_obj = {
+                "broker": b_up,
+                "account_mask": _mask_last4(a_id) if a_id else "...0000",
+                "days": {},
+            }
+            accts[str(s_key)] = acct_obj
+        else:
+            acct_obj.setdefault("broker", b_up)
+            acct_obj["account_mask"] = _mask_last4(a_id) if a_id else "...0000"
+            if not isinstance(acct_obj.get("days"), dict):
+                acct_obj["days"] = {}
+        return acct_obj["days"], False, p_logs
+    acct_obj = accts.get(str(s_key))
+    if not isinstance(acct_obj, dict) or not isinstance(acct_obj.get("days"), dict):
+        return None, False, p_logs
+    return acct_obj["days"], False, p_logs
+
+
+def _ensure_day_record_unlocked(days_map, date_str):
+    """Returns or initializes a balance-free daily ledger record for `date_str`."""
+    d_key = str(date_str)[:10]
+    rec = days_map.get(d_key)
+    now_et_s = get_eastern_now().strftime("%H:%M:%S")
+    if not isinstance(rec, dict):
+        rec = {
+            "date": d_key,
+            "week_start": get_week_start_str(d_key),
+            "true_net_pnl": 0.0,
+            "true_realized_pnl": 0.0,
+            "last_open_pnl": 0.0,
+            "closed_flat": True,
+            "true_high_pnl": 0.0,
+            "true_low_pnl": 0.0,
+            "flat_realized_high_pnl": 0.0,
+            "max_giveback_pnl": 0.0,
+            "net_at_rth_open": None,
+            "net_at_rth_close": None,
+            "win_trades": 0,
+            "loss_trades": 0,
+            "live_seg_id": "",
+            "closed_segments": [],
+            "discipline": _default_ledger_discipline_dict(),
+            "pnl_curve_compact": [],
+            "notes": "",
+            "tags": [],
+            "first_seen_et": now_et_s,
+            "last_updated_et": now_et_s,
+            "last_updated_epoch": round(time.time(), 2),
+        }
+        days_map[d_key] = rec
+    else:
+        rec["date"] = d_key
+        rec["week_start"] = get_week_start_str(d_key)
+        if not isinstance(rec.get("closed_segments"), list):
+            rec["closed_segments"] = []
+        disc = rec.get("discipline")
+        def_disc = _default_ledger_discipline_dict()
+        if not isinstance(disc, dict):
+            rec["discipline"] = def_disc
+        else:
+            for dk_i, dv_i in def_disc.items():
+                disc.setdefault(dk_i, dv_i)
+        if not isinstance(rec.get("notes"), str):
+            rec["notes"] = str(rec.get("notes") or "")
+        if not isinstance(rec.get("tags"), list):
+            rec["tags"] = []
+        rec.setdefault("first_seen_et", now_et_s)
+    return rec
+
+
+def get_account_ledger_days_snapshot(s_key):
+    """Returns a thread-safe deep copy of `{date_str: day_rec}` for `s_key`."""
+    p_logs = []
+    with _ledger_io_lock:
+        days_d, _, p_logs = _get_ledger_acct_days_unlocked(s_key, create=False)
+        snap = json.loads(json.dumps(days_d)) if isinstance(days_d, dict) else {}
+    _flush_pending_ledger_logs(p_logs)
+    return snap
+
+
+def _walk_unmerged_segments_list(seg_list, exclude_seg_ids=None):
+    """Pure chronological fold across `closed_segments` (`not merged_by_revert`),
+    returning `(closed_offset, closed_wins, closed_losses, banked_high, day_high, day_low, active_segs)`."""
+    excl = set(str(x) for x in (exclude_seg_ids or ()) if x)
+    running_off = 0.0
+    tot_w = 0
+    tot_l = 0
+    banked_hi = 0.0
+    day_hi = 0.0
+    day_lo = 0.0
+    active_segs = []
+    for seg in seg_list or ():
+        if not isinstance(seg, dict) or bool(seg.get("merged_by_revert", False)):
+            continue
+        sid = str(seg.get("seg_id") or "")
+        if sid and sid in excl:
+            continue
+        s_real = _round_cents(float(seg.get("realized_pnl", 0.0) or 0.0))
+        s_fhi = max(
+            0.0,
+            _round_cents(float(seg.get("flat_realized_high_pnl", 0.0) or 0.0)),
+            s_real,
+        )
+        s_hi = max(
+            s_fhi,
+            _round_cents(float(seg.get("high_pnl", s_fhi) or s_fhi)),
+        )
+        s_lo = min(
+            0.0,
+            s_real,
+            _round_cents(float(seg.get("low_pnl", 0.0) or 0.0)),
+        )
+        banked_hi = max(banked_hi, _round_cents(running_off + s_fhi))
+        day_hi = max(day_hi, _round_cents(running_off + s_hi))
+        day_lo = min(day_lo, _round_cents(running_off + s_lo))
+        running_off = _round_cents(running_off + s_real)
+        banked_hi = max(banked_hi, running_off)
+        day_hi = max(day_hi, running_off)
+        day_lo = min(day_lo, running_off)
+        tot_w += max(0, int(seg.get("win_trades", 0) or 0))
+        tot_l += max(0, int(seg.get("loss_trades", 0) or 0))
+        active_segs.append(dict(seg))
+    return running_off, tot_w, tot_l, banked_hi, day_hi, day_lo, active_segs
+
+
+def get_today_unmerged_segments_summary(
+    s_key, today_str=None, exclude_seg_ids=None
+):
+    """Returns `(closed_offset, closed_wins, closed_losses, pre_live_banked_high, active_seg_count, active_segs)`
+    for `(s_key, today_str)` without mutating state."""
+    eff_today = str(today_str or active_session_date or get_today_str())[:10]
+    p_logs = []
+    with _ledger_io_lock:
+        days_d, _, p_logs = _get_ledger_acct_days_unlocked(s_key, create=False)
+        seg_list = []
+        if isinstance(days_d, dict) and isinstance(days_d.get(eff_today), dict):
+            seg_list = json.loads(
+                json.dumps(days_d[eff_today].get("closed_segments") or [])
+            )
+    _flush_pending_ledger_logs(p_logs)
+    off_v, w_v, l_v, bhi_v, _dhi_v, _dlo_v, act_s = _walk_unmerged_segments_list(
+        seg_list, exclude_seg_ids=exclude_seg_ids
+    )
+    return off_v, w_v, l_v, bhi_v, len(act_s), act_s
+
+
+def record_closed_rezero_segment(
+    s_key,
+    today_str,
+    seg_id,
+    realized_pnl,
+    flat_high_pnl,
+    high_pnl,
+    low_pnl,
+    wins,
+    losses,
+    curve_pts=None,
+    provisional=False,
+):
+    """Idempotently upserts a closed pre-Re-Zero segment by `seg_id` and flushes
+    `enforcer_daily_ledger.json` immediately (closing the Re-Zero crash window)."""
+    if not s_key:
+        return False
+    eff_today = str(today_str or get_today_str())[:10]
+    eff_sid = str(seg_id or "").strip() or _generate_segment_id()
+    s_real = _round_cents(float(realized_pnl or 0.0))
+    s_fhi = max(0.0, _round_cents(float(flat_high_pnl or 0.0)), s_real)
+    s_hi = max(s_fhi, _round_cents(float(high_pnl or 0.0)))
+    s_lo = min(0.0, s_real, _round_cents(float(low_pnl or 0.0)))
+    c_pts = _decimate_compact_ledger_curve(curve_pts or [], max_pts=32)
+
+    p_logs = []
+    with _ledger_io_lock:
+        days_d, is_demo, p_logs = _get_ledger_acct_days_unlocked(
+            s_key, create=True
+        )
+        if days_d is None:
+            return False
+        rec = _ensure_day_record_unlocked(days_d, eff_today)
+        segs = rec["closed_segments"]
+        matched = None
+        for item in segs:
+            if isinstance(item, dict) and str(item.get("seg_id") or "") == eff_sid:
+                matched = item
+                break
+        entry_payload = {
+            "seg_id": eff_sid,
+            "realized_pnl": s_real,
+            "flat_realized_high_pnl": s_fhi,
+            "high_pnl": s_hi,
+            "low_pnl": s_lo,
+            "win_trades": max(0, int(wins or 0)),
+            "loss_trades": max(0, int(losses or 0)),
+            "provisional": bool(provisional),
+            "merged_by_revert": False,
+            "curve_pts": c_pts,
+        }
+        if matched is not None:
+            if matched.get("curve_pts") and not c_pts:
+                entry_payload["curve_pts"] = matched["curve_pts"]
+            matched.update(entry_payload)
+        else:
+            segs.append(entry_payload)
+
+        off_v, w_v, l_v, bhi_v, dhi_v, dlo_v, _ = _walk_unmerged_segments_list(
+            segs
+        )
+        rec["true_realized_pnl"] = off_v
+        rec["true_net_pnl"] = off_v
+        rec["last_open_pnl"] = 0.0
+        rec["closed_flat"] = True
+        rec["flat_realized_high_pnl"] = max(
+            float(rec.get("flat_realized_high_pnl", 0.0) or 0.0), bhi_v
+        )
+        rec["true_high_pnl"] = max(
+            float(rec.get("true_high_pnl", 0.0) or 0.0), dhi_v
+        )
+        rec["true_low_pnl"] = min(
+            float(rec.get("true_low_pnl", 0.0) or 0.0), dlo_v
+        )
+        rec["max_giveback_pnl"] = (
+            _round_cents(off_v - rec["true_high_pnl"])
+            if rec["true_high_pnl"] > 0.0
+            else 0.0
+        )
+        rec["win_trades"] = w_v
+        rec["loss_trades"] = l_v
+        if rec.get("live_seg_id") == eff_sid:
+            rec["live_seg_id"] = ""
+        rec["last_updated_et"] = get_eastern_now().strftime("%H:%M:%S")
+        rec["last_updated_epoch"] = round(time.time(), 2)
+        if not is_demo and isinstance(_daily_ledger_cache, dict):
+            _save_daily_ledger_to_disk_unlocked(
+                _daily_ledger_cache, ref_today_str=eff_today
+            )
+    _flush_pending_ledger_logs(p_logs)
+    return True
+
+
+def mark_reverted_segments_in_ledger(s_key, today_str, covered_seg_ids):
+    """Marks `merged_by_revert = True` ONLY on `seg_id`s in `covered_seg_ids` so
+    any older unarchived pre-Re-Zero segments remain active in Weekly PnL."""
+    if not s_key or not covered_seg_ids:
+        return False
+    cov_set = {str(x) for x in covered_seg_ids if x}
+    if not cov_set:
+        return False
+    eff_today = str(today_str or get_today_str())[:10]
+    p_logs = []
+    with _ledger_io_lock:
+        days_d, is_demo, p_logs = _get_ledger_acct_days_unlocked(
+            s_key, create=False
+        )
+        if isinstance(days_d, dict) and isinstance(days_d.get(eff_today), dict):
+            rec = days_d[eff_today]
+            changed = False
+            for seg in rec.get("closed_segments") or ():
+                if (
+                    isinstance(seg, dict)
+                    and str(seg.get("seg_id") or "") in cov_set
+                    and not bool(seg.get("merged_by_revert", False))
+                ):
+                    seg["merged_by_revert"] = True
+                    changed = True
+            if changed and not is_demo and isinstance(_daily_ledger_cache, dict):
+                rec["last_updated_et"] = get_eastern_now().strftime("%H:%M:%S")
+                rec["last_updated_epoch"] = round(time.time(), 2)
+                _save_daily_ledger_to_disk_unlocked(
+                    _daily_ledger_cache, ref_today_str=eff_today
+                )
+    _flush_pending_ledger_logs(p_logs)
+    return True
+
+
+def sync_live_day_to_ledger(
+    s_key,
+    today_str,
+    *,
+    seg_id="",
+    seg_realized_pnl=0.0,
+    seg_open_pnl=0.0,
+    is_flat_now=True,
+    seg_flat_high_pnl=0.0,
+    seg_high_pnl=0.0,
+    seg_low_pnl=0.0,
+    seg_wins=0,
+    seg_losses=0,
+    rth_open_snap=None,
+    rth_close_snap=None,
+    seg_curve_pts=None,
+    discipline_updates=None,
+    flush_disk=True,
+):
+    """Updates `(s_key, today_str)` in the daily ledger by combining all unmerged
+    `closed_segments` with the live segment's relative metrics, returning a copy
+    of the updated day record."""
+    if not s_key:
+        return None
+    eff_today = str(today_str or get_today_str())[:10]
+    p_logs = []
+    with _ledger_io_lock:
+        days_d, is_demo, p_logs = _get_ledger_acct_days_unlocked(
+            s_key, create=True
+        )
+        if days_d is None:
+            return None
+        rec = _ensure_day_record_unlocked(days_d, eff_today)
+        segs = rec["closed_segments"]
+
+        # If an orphaned live_seg_id from an earlier crash differs from seg_id, it stays untouched unless explicitly closed
+        if seg_id:
+            rec["live_seg_id"] = str(seg_id)
+
+        off_v, cw_v, cl_v, pre_bhi, pre_dhi, pre_dlo, act_segs = (
+            _walk_unmerged_segments_list(segs)
+        )
+        live_real = _round_cents(float(seg_realized_pnl or 0.0))
+        live_open = 0.0 if is_flat_now else _round_cents(float(seg_open_pnl or 0.0))
+        live_net = _round_cents(live_real + live_open)
+
+        true_real = _round_cents(off_v + live_real)
+        true_net = _round_cents(off_v + live_net)
+
+        live_fhi = max(
+            0.0,
+            _round_cents(float(seg_flat_high_pnl or 0.0)),
+            live_real if is_flat_now else 0.0,
+        )
+        live_hi = max(live_fhi, _round_cents(float(seg_high_pnl or 0.0)))
+        live_lo = min(
+            0.0,
+            live_net,
+            _round_cents(float(seg_low_pnl or 0.0)),
+        )
+
+        day_banked_hi = max(pre_bhi, _round_cents(off_v + live_fhi))
+        if is_flat_now:
+            day_banked_hi = max(day_banked_hi, true_real)
+        day_true_hi = max(
+            float(rec.get("true_high_pnl", 0.0) or 0.0),
+            pre_dhi,
+            day_banked_hi,
+            _round_cents(off_v + live_hi),
+        )
+        day_true_lo = min(
+            float(rec.get("true_low_pnl", 0.0) or 0.0),
+            pre_dlo,
+            true_net,
+            _round_cents(off_v + live_lo),
+        )
+
+        rec["true_realized_pnl"] = true_real
+        rec["last_open_pnl"] = live_open
+        rec["true_net_pnl"] = true_net
+        rec["closed_flat"] = bool(is_flat_now)
+        rec["flat_realized_high_pnl"] = day_banked_hi
+        rec["true_high_pnl"] = day_true_hi
+        rec["true_low_pnl"] = day_true_lo
+        rec["max_giveback_pnl"] = (
+            _round_cents(true_net - day_true_hi) if day_true_hi > 0.0 else 0.0
+        )
+        rec["win_trades"] = cw_v + max(0, int(seg_wins or 0))
+        rec["loss_trades"] = cl_v + max(0, int(seg_losses or 0))
+
+        if rth_open_snap is not None:
+            rec["net_at_rth_open"] = _round_cents(float(rth_open_snap))
+        if rth_close_snap is not None:
+            rec["net_at_rth_close"] = _round_cents(float(rth_close_snap))
+
+        disc = rec["discipline"]
+        if isinstance(discipline_updates, dict):
+            for dk_u, dv_u in discipline_updates.items():
+                if dk_u in (
+                    "committed_rulebook",
+                    "committed_week",
+                    "done_for_today",
+                    "daily_stop_breached",
+                    "weekly_stop_breached",
+                ):
+                    disc[dk_u] = bool(disc.get(dk_u, False) or bool(dv_u))
+                elif dk_u == "walked_away_green":
+                    disc[dk_u] = bool(dv_u)
+                elif dk_u == "highest_tier_unlocked":
+                    disc[dk_u] = max(
+                        int(disc.get(dk_u, 1) or 1), int(dv_u or 1)
+                    )
+                elif dk_u.endswith("_count") and dk_u in disc:
+                    if isinstance(dv_u, int) and dv_u > 0:
+                        disc[dk_u] = int(disc.get(dk_u, 0) or 0) + dv_u
+        disc["walked_away_green"] = bool(
+            disc.get("done_for_today", False)
+            and is_flat_now
+            and true_real > 0.0
+            and not disc.get("daily_stop_breached", False)
+            and not disc.get("weekly_stop_breached", False)
+        )
+
+        if seg_curve_pts is not None:
+            stitched = []
+            run_c_off = 0.0
+            for seg in act_segs:
+                for pt in seg.get("curve_pts") or ():
+                    if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                        stitched.append([pt[0], round(float(pt[1]) + run_c_off, 2)])
+                run_c_off = _round_cents(
+                    run_c_off + float(seg.get("realized_pnl", 0.0) or 0.0)
+                )
+            for pt in seg_curve_pts or ():
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                    stitched.append([pt[0], round(float(pt[1]) + off_v, 2)])
+            rec["pnl_curve_compact"] = _decimate_compact_ledger_curve(stitched)
+
+        rec["last_updated_et"] = get_eastern_now().strftime("%H:%M:%S")
+        rec["last_updated_epoch"] = round(time.time(), 2)
+        out_copy = json.loads(json.dumps(rec))
+        if flush_disk and not is_demo and isinstance(_daily_ledger_cache, dict):
+            _save_daily_ledger_to_disk_unlocked(
+                _daily_ledger_cache, ref_today_str=eff_today
+            )
+    _flush_pending_ledger_logs(p_logs)
+    return out_copy
+
+
+def sync_active_session_to_ledger(
+    adapter=None,
+    s_key=None,
+    today_str=None,
+    open_pnl_val=None,
+    is_flat_override=None,
+    discipline_updates=None,
+    include_curve=False,
+    flush_disk=True,
+):
+    """Convenience helper syncing current module session globals into
+    `enforcer_daily_ledger.json` for the active account."""
+    eff_ad = adapter if adapter is not None else active_adapter
+    eff_s_key = s_key or (
+        get_session_key(eff_ad.name, eff_ad.account_id)
+        if (eff_ad is not None and getattr(eff_ad, "account_id", None))
+        else ""
+    )
+    if (
+        not eff_s_key
+        or start_equity is None
+        or float(start_equity or 0.0) <= 0.0
+    ):
+        return None
+    eff_today = str(today_str or active_session_date or get_today_str())[:10]
+    eff_flat = (
+        bool(current_is_flat)
+        if is_flat_override is None
+        else bool(is_flat_override)
+    )
+    st_f = float(start_equity)
+    lflat_f = float(last_flat_equity) if last_flat_equity is not None else st_f
+    seg_real = _round_cents(lflat_f - st_f)
+    seg_open = 0.0 if eff_flat else _round_cents(float(open_pnl_val or 0.0))
+    dmax_f = (
+        float(daily_max_equity)
+        if daily_max_equity is not None
+        else max(st_f, lflat_f)
+    )
+    dmin_f = (
+        float(daily_min_equity)
+        if daily_min_equity is not None
+        else min(st_f, lflat_f)
+    )
+    c_pts = (
+        _export_pnl_curve_for_session(eff_s_key, eff_today)
+        if include_curve
+        else None
+    )
+    disc_d = dict(discipline_updates) if isinstance(discipline_updates, dict) else {}
+    if done_for_today:
+        disc_d.setdefault("done_for_today", True)
+    if committed_for_today:
+        disc_d.setdefault("committed_rulebook", True)
+    if is_weekly_limit_committed(
+        broker_name=getattr(eff_ad, "name", None),
+        account_id=getattr(eff_ad, "account_id", None),
+        today_override=eff_today,
+    ):
+        disc_d.setdefault("committed_week", True)
+    return sync_live_day_to_ledger(
+        eff_s_key,
+        eff_today,
+        seg_id=active_seg_id,
+        seg_realized_pnl=seg_real,
+        seg_open_pnl=seg_open,
+        is_flat_now=eff_flat,
+        seg_flat_high_pnl=seg_flat_realized_high_pnl,
+        seg_high_pnl=_round_cents(dmax_f - st_f),
+        seg_low_pnl=_round_cents(dmin_f - st_f),
+        seg_wins=win_trades,
+        seg_losses=loss_trades,
+        rth_open_snap=net_at_rth_open,
+        rth_close_snap=net_at_rth_close,
+        seg_curve_pts=c_pts,
+        discipline_updates=disc_d if disc_d else None,
+        flush_disk=flush_disk,
+    )
+
+
+def finalize_prior_session_to_ledger(s_key, s_data, flush_disk=True):
+    """Lazily finalizes a saved prior-day `account_sessions[s_key]` dict into
+    `enforcer_daily_ledger.json` before a new day's session can overwrite it.
+    Idempotent across repeated `load_config` / `restore_account_session` calls."""
+    if not s_key or _is_demo_session_key(s_key) or not isinstance(s_data, dict):
+        return False
+    sess_date = str(s_data.get("session_date") or "").strip()[:10]
+    if len(sess_date) != 10:
+        return False
+    s_start = s_data.get("start_equity")
+    if s_start is None or float(s_start or 0.0) <= 0.0:
+        return False
+    st_f = float(s_start)
+    lflat_f = float(s_data.get("last_flat_equity") or st_f)
+    dmax_f = float(s_data.get("daily_max_equity") or st_f)
+    dmin_f = float(s_data.get("daily_min_equity") or min(st_f, lflat_f))
+    was_flat_sv = bool(s_data.get("was_flat_at_save", True))
+    seg_real = _round_cents(lflat_f - st_f)
+    seg_fhi = max(
+        0.0,
+        _round_cents(float(s_data.get("seg_flat_realized_high_pnl", 0.0) or 0.0)),
+        seg_real if was_flat_sv else 0.0,
+    )
+    seg_hi = max(seg_fhi, _round_cents(dmax_f - st_f))
+    seg_lo = min(0.0, seg_real, _round_cents(dmin_f - st_f))
+    seg_w = max(0, int(s_data.get("win_trades", 0) or 0))
+    seg_l = max(0, int(s_data.get("loss_trades", 0) or 0))
+    svd_sid = str(
+        s_data.get("seg_id") or s_data.get("active_seg_id") or f"lazy_{sess_date}"
+    )
+    svd_ep = round(
+        float(
+            s_data.get("last_saved_epoch")
+            or s_data.get("saved_epoch")
+            or 0.0
+        ),
+        2,
+    )
+
+    p_logs = []
+    did_write = False
+    with _ledger_io_lock:
+        days_d, is_demo, p_logs = _get_ledger_acct_days_unlocked(
+            s_key, create=True
+        )
+        if days_d is None or is_demo:
+            return False
+        rec = _ensure_day_record_unlocked(days_d, sess_date)
+        if str(rec.get("source") or "") == "log_backfill":
+            _flush_pending_ledger_logs(p_logs)
+            return False
+        already_ep = float(rec.get("finalized_session_epoch", 0.0) or 0.0)
+        already_sid = str(rec.get("finalized_seg_id") or "")
+        if svd_ep > 0.0 and already_ep >= svd_ep and already_sid == svd_sid:
+            _flush_pending_ledger_logs(p_logs)
+            return False
+
+        segs = rec["closed_segments"]
+        # Exclude svd_sid if it was provisionally added so we don't double-count
+        off_v, cw_v, cl_v, pre_bhi, pre_dhi, pre_dlo, act_segs = (
+            _walk_unmerged_segments_list(segs, exclude_seg_ids=(svd_sid,))
+        )
+        true_real = _round_cents(off_v + seg_real)
+        day_bhi = max(
+            float(rec.get("flat_realized_high_pnl", 0.0) or 0.0),
+            pre_bhi,
+            _round_cents(off_v + seg_fhi),
+            true_real if was_flat_sv else 0.0,
+        )
+        day_hi = max(float(rec.get("true_high_pnl", 0.0) or 0.0), pre_dhi, day_bhi, _round_cents(off_v + seg_hi))
+        day_lo = min(float(rec.get("true_low_pnl", 0.0) or 0.0), pre_dlo, true_real, _round_cents(off_v + seg_lo))
+
+        rec["true_realized_pnl"] = true_real
+        if was_flat_sv:
+            rec["last_open_pnl"] = 0.0
+            rec["true_net_pnl"] = true_real
+        else:
+            last_op = _round_cents(float(rec.get("last_open_pnl", 0.0) or 0.0))
+            rec["true_net_pnl"] = _round_cents(true_real + last_op)
+        rec["closed_flat"] = was_flat_sv
+        rec["flat_realized_high_pnl"] = day_bhi
+        rec["true_high_pnl"] = day_hi
+        rec["true_low_pnl"] = day_lo
+        rec["max_giveback_pnl"] = (
+            _round_cents(rec["true_net_pnl"] - day_hi) if day_hi > 0.0 else 0.0
+        )
+        rec["win_trades"] = cw_v + seg_w
+        rec["loss_trades"] = cl_v + seg_l
+        if s_data.get("net_at_rth_open") is not None and rec.get("net_at_rth_open") is None:
+            rec["net_at_rth_open"] = _round_cents(float(s_data["net_at_rth_open"]))
+        if s_data.get("net_at_rth_close") is not None and rec.get("net_at_rth_close") is None:
+            rec["net_at_rth_close"] = _round_cents(float(s_data["net_at_rth_close"]))
+
+        disc = rec["discipline"]
+        if bool(s_data.get("committed_for_today")) and s_data.get("committed_date") == sess_date:
+            disc["committed_rulebook"] = True
+        if bool(s_data.get("done_for_today")) and s_data.get("done_for_today_date") == sess_date:
+            disc["done_for_today"] = True
+        if (
+            bool(s_data.get("is_locked_down"))
+            and s_data.get("breach_date") == sess_date
+            and str(s_data.get("breach_source") or "").upper() not in ("DONE_RESTORE", "WEEKLY_CARRYOVER")
+        ):
+            disc["daily_stop_breached"] = True
+        disc["walked_away_green"] = bool(
+            disc.get("done_for_today", False)
+            and was_flat_sv
+            and true_real > 0.0
+            and not disc.get("daily_stop_breached", False)
+            and not disc.get("weekly_stop_breached", False)
+        )
+
+        raw_c = s_data.get("pnl_curve")
+        if isinstance(raw_c, list) and raw_c and not rec.get("pnl_curve_compact"):
+            stitched = []
+            run_c = 0.0
+            for seg in act_segs:
+                for pt in seg.get("curve_pts") or ():
+                    if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                        stitched.append([pt[0], round(float(pt[1]) + run_c, 2)])
+                run_c = _round_cents(run_c + float(seg.get("realized_pnl", 0.0) or 0.0))
+            for pt in raw_c:
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                    stitched.append([pt[0], round(float(pt[1]) + off_v, 2)])
+            rec["pnl_curve_compact"] = _decimate_compact_ledger_curve(stitched)
+
+        rec["finalized_session_epoch"] = svd_ep if svd_ep > 0.0 else round(time.time(), 2)
+        rec["finalized_seg_id"] = svd_sid
+        rec["last_updated_et"] = get_eastern_now().strftime("%H:%M:%S")
+        rec["last_updated_epoch"] = round(time.time(), 2)
+        did_write = True
+        if flush_disk and isinstance(_daily_ledger_cache, dict):
+            _save_daily_ledger_to_disk_unlocked(_daily_ledger_cache)
+    _flush_pending_ledger_logs(p_logs)
+    return did_write
+
+
+def _sanitize_weekly_guard_entry(raw_g):
+    """Sanitizes a single per-account `weekly_guard[s_key]` entry."""
+    if not isinstance(raw_g, dict):
+        return None
+    raw_dm = raw_g.get("days_mirror")
+    clean_dm = {}
+    if isinstance(raw_dm, dict):
+        for dm_k, dm_v in sorted(raw_dm.items()):
+            dk_s = str(dm_k or "")[:10]
+            if len(dk_s) == 10 and dk_s[4:5] == "-" and dk_s[7:8] == "-":
+                try:
+                    clean_dm[dk_s] = _round_cents(float(dm_v or 0.0))
+                except Exception:
+                    pass
+                if len(clean_dm) >= 7:
+                    break
+    try:
+        cp_ep = max(0.0, round(float(raw_g.get("checkpoint_epoch", 0.0) or 0.0), 3))
+    except Exception:
+        cp_ep = 0.0
+    try:
+        t_sc = max(0, int(raw_g.get("today_seg_count", 0) or 0))
+    except Exception:
+        t_sc = 0
+    out = {
+        "week_start": str(raw_g.get("week_start") or "")[:10],
+        "prior_wtd_realized": _round_cents(float(raw_g.get("prior_wtd_realized", 0.0) or 0.0)),
+        "banked_wtd_peak": max(0.0, _round_cents(float(raw_g.get("banked_wtd_peak", 0.0) or 0.0))),
+        "today_date": str(raw_g.get("today_date") or "")[:10],
+        "today_closed_offset": _round_cents(float(raw_g.get("today_closed_offset", 0.0) or 0.0)),
+        "today_seg_count": t_sc,
+        "days_mirror": clean_dm,
+        "checkpoint_epoch": cp_ep,
+        "breached_week_start": str(raw_g.get("breached_week_start") or "")[:10],
+        "breach_trigger_wtd_pnl": (
+            _round_cents(float(raw_g["breach_trigger_wtd_pnl"]))
+            if raw_g.get("breach_trigger_wtd_pnl") is not None
+            else None
+        ),
+        "warn_fired_week_start": str(raw_g.get("warn_fired_week_start") or "")[:10],
+        "breach_pushed_week_start": str(raw_g.get("breach_pushed_week_start") or "")[:10],
+        "locked_week_start": str(raw_g.get("locked_week_start") or "")[:10],
+        "locked_at_et": str(raw_g.get("locked_at_et") or ""),
+        "locked_mode": _normalize_weekly_loss_mode(raw_g.get("locked_mode", "net")),
+        "locked_max_loss": _clamp_weekly_dollar(raw_g.get("locked_max_loss"), 3000.0),
+        "locked_warn_enabled": bool(raw_g.get("locked_warn_enabled", True)),
+        "locked_warn_loss": _clamp_weekly_dollar(raw_g.get("locked_warn_loss"), 2000.0),
+    }
+    raw_la = raw_g.get("locked_actions")
+    if isinstance(raw_la, dict):
+        out["locked_actions"] = {
+            "alarms_only_allowed": bool(raw_la.get("alarms_only_allowed", False)),
+            "auto_flatten": bool(raw_la.get("auto_flatten", False)),
+            "flatten_options": bool(raw_la.get("flatten_options", False)),
+            "kill_tos": bool(raw_la.get("kill_tos", False)),
+            "kill_wb": bool(raw_la.get("kill_wb", False)),
+            "lock_os": bool(raw_la.get("lock_os", False)),
+            "daily_lock_mins": max(0.0, float(raw_la.get("daily_lock_mins", 0.0) or 0.0)),
+        }
+    else:
+        out["locked_actions"] = {}
+    return out
+
+
+def merge_weekly_guard_maps(
+    live_map, incoming_map, cur_week_start=None, allow_clear_breach_keys=None
+):
+    """Monotonically merges `weekly_guard` dicts (`R2-5`) so saving a Pre-Flight
+    snapshot opened earlier can NEVER overwrite a concurrent `data_loop` weekly
+    breach latch, warning/push dedup latch, or banked weekly peak, while
+    advancing `prior_wtd_realized`, `today_closed_offset`, and `days_mirror`
+    by causal `checkpoint_epoch` so green recovery days/segments and reverted
+    `Re-Zero`s are preserved cleanly."""
+    wk_now = str(cur_week_start or get_week_start_str())[:10]
+    clear_set = set(str(x) for x in (allow_clear_breach_keys or ()) if x)
+    merged = {}
+    all_keys = set()
+    if isinstance(live_map, dict):
+        all_keys.update(str(k) for k in live_map.keys())
+    if isinstance(incoming_map, dict):
+        all_keys.update(str(k) for k in incoming_map.keys())
+
+    for sk in all_keys:
+        if _is_demo_session_key(sk):
+            continue
+        lv = _sanitize_weekly_guard_entry(
+            live_map.get(sk) if isinstance(live_map, dict) else None
+        )
+        iv = _sanitize_weekly_guard_entry(
+            incoming_map.get(sk) if isinstance(incoming_map, dict) else None
+        )
+        if lv is None and iv is None:
+            continue
+        if lv is None:
+            merged[sk] = iv
+            continue
+        if iv is None:
+            merged[sk] = lv
+            continue
+
+        out = dict(iv)
+        # Preserve week_start, causal checkpoint state & monotonic banked peak when on the same active week
+        lv_wk = lv.get("week_start")
+        iv_wk = iv.get("week_start")
+        if lv_wk == wk_now and iv_wk == wk_now:
+            lv_ep = float(lv.get("checkpoint_epoch", 0.0) or 0.0)
+            iv_ep = float(iv.get("checkpoint_epoch", 0.0) or 0.0)
+            out["banked_wtd_peak"] = max(
+                lv["banked_wtd_peak"], iv["banked_wtd_peak"]
+            )
+            out["checkpoint_epoch"] = max(lv_ep, iv_ep)
+            dm_older, dm_newer = (
+                (iv.get("days_mirror") or {}, lv.get("days_mirror") or {})
+                if lv_ep > iv_ep
+                else (lv.get("days_mirror") or {}, iv.get("days_mirror") or {})
+            )
+            merged_dm = dict(dm_older)
+            merged_dm.update(dm_newer)
+            out["days_mirror"] = merged_dm
+            if lv_ep == 0.0 and iv_ep == 0.0:
+                out["prior_wtd_realized"] = min(
+                    lv["prior_wtd_realized"], iv["prior_wtd_realized"]
+                )
+                if lv.get("today_date") == iv.get("today_date"):
+                    out["today_closed_offset"] = min(
+                        lv["today_closed_offset"], iv["today_closed_offset"]
+                    )
+                    out["today_seg_count"] = max(
+                        int(lv.get("today_seg_count", 0) or 0),
+                        int(iv.get("today_seg_count", 0) or 0),
+                    )
+            elif lv_ep > iv_ep:
+                out["prior_wtd_realized"] = lv["prior_wtd_realized"]
+                out["today_date"] = lv["today_date"]
+                out["today_closed_offset"] = lv["today_closed_offset"]
+                out["today_seg_count"] = lv.get("today_seg_count", 0)
+            else:
+                out["prior_wtd_realized"] = iv["prior_wtd_realized"]
+                out["today_date"] = iv["today_date"]
+                out["today_closed_offset"] = iv["today_closed_offset"]
+                out["today_seg_count"] = iv.get("today_seg_count", 0)
+        elif lv_wk == wk_now and iv_wk != wk_now:
+            out["week_start"] = wk_now
+            out["prior_wtd_realized"] = lv["prior_wtd_realized"]
+            out["banked_wtd_peak"] = lv["banked_wtd_peak"]
+            out["today_date"] = lv["today_date"]
+            out["today_closed_offset"] = lv["today_closed_offset"]
+            out["today_seg_count"] = lv.get("today_seg_count", 0)
+            out["days_mirror"] = dict(lv.get("days_mirror") or {})
+            out["checkpoint_epoch"] = lv.get("checkpoint_epoch", 0.0)
+
+        if sk not in clear_set:
+            for latch_k in (
+                "breached_week_start",
+                "warn_fired_week_start",
+                "breach_pushed_week_start",
+            ):
+                if lv.get(latch_k) == wk_now or iv.get(latch_k) == wk_now:
+                    out[latch_k] = wk_now
+            if (
+                out.get("breached_week_start") == wk_now
+                and out.get("breach_trigger_wtd_pnl") is None
+                and lv.get("breach_trigger_wtd_pnl") is not None
+            ):
+                out["breach_trigger_wtd_pnl"] = lv["breach_trigger_wtd_pnl"]
+
+        if lv.get("locked_week_start") == wk_now or iv.get("locked_week_start") == wk_now:
+            out["locked_week_start"] = wk_now
+            out["locked_at_et"] = iv.get("locked_at_et") or lv.get("locked_at_et") or ""
+            l_max_cands = []
+            if lv.get("locked_week_start") == wk_now:
+                l_max_cands.append(lv["locked_max_loss"])
+            if iv.get("locked_week_start") == wk_now:
+                l_max_cands.append(iv["locked_max_loss"])
+            out["locked_max_loss"] = min(l_max_cands) if l_max_cands else iv["locked_max_loss"]
+            lv_tr = (lv.get("locked_week_start") == wk_now and lv.get("locked_mode") == "trailing")
+            iv_tr = (iv.get("locked_week_start") == wk_now and iv.get("locked_mode") == "trailing")
+            out["locked_mode"] = "trailing" if (lv_tr or iv_tr) else "net"
+            la_l = lv.get("locked_actions") if lv.get("locked_week_start") == wk_now else {}
+            la_i = iv.get("locked_actions") if iv.get("locked_week_start") == wk_now else {}
+            la_l = la_l if isinstance(la_l, dict) else {}
+            la_i = la_i if isinstance(la_i, dict) else {}
+            if la_l or la_i:
+                out["locked_actions"] = {
+                    "alarms_only_allowed": bool(
+                        la_l.get("alarms_only_allowed", True)
+                        and la_i.get("alarms_only_allowed", True)
+                    ),
+                    "auto_flatten": bool(
+                        la_l.get("auto_flatten", False)
+                        or la_i.get("auto_flatten", False)
+                    ),
+                    "flatten_options": bool(
+                        la_l.get("flatten_options", False)
+                        or la_i.get("flatten_options", False)
+                    ),
+                    "kill_tos": bool(
+                        la_l.get("kill_tos", False) or la_i.get("kill_tos", False)
+                    ),
+                    "kill_wb": bool(
+                        la_l.get("kill_wb", False) or la_i.get("kill_wb", False)
+                    ),
+                    "lock_os": bool(
+                        la_l.get("lock_os", False) or la_i.get("lock_os", False)
+                    ),
+                    "daily_lock_mins": max(
+                        float(la_l.get("daily_lock_mins", 0.0) or 0.0),
+                        float(la_i.get("daily_lock_mins", 0.0) or 0.0),
+                    ),
+                }
+        merged[sk] = out
+    return merged
+
+
+def get_weekly_guard_entry(s_key, cfg=None):
+    """Returns sanitized `weekly_guard[s_key]` dict (or default dict) for `s_key`."""
+    if not s_key:
+        return _sanitize_weekly_guard_entry({})
+    if _is_demo_session_key(s_key):
+        raw_g = _demo_memory_weekly_guard.get(str(s_key))
+        return _sanitize_weekly_guard_entry(raw_g or {})
+    c = cfg if isinstance(cfg, dict) else config
+    wg = c.get("weekly_guard")
+    raw_g = wg.get(str(s_key)) if isinstance(wg, dict) else None
+    return _sanitize_weekly_guard_entry(raw_g or {})
+
+
+_active_weekly_clear_ctx = {"keys": ()}
+
+
+def update_weekly_guard_entry(
+    s_key, mutator_fn, cfg=None, persist=True, allow_clear_breach=False
+):
+    """Atomically mutates `weekly_guard[s_key]` under `_config_io_lock`."""
+    if not s_key:
+        return None
+    if _is_demo_session_key(s_key):
+        cur_d = _sanitize_weekly_guard_entry(_demo_memory_weekly_guard.get(str(s_key)) or {})
+        if isinstance(mutator_fn, dict):
+            cur_d.update(mutator_fn)
+        else:
+            mutator_fn(cur_d)
+        san_d = _sanitize_weekly_guard_entry(cur_d)
+        _demo_memory_weekly_guard[str(s_key)] = san_d
+        return san_d
+    target_cfg = cfg if isinstance(cfg, dict) else config
+    with _config_io_lock:
+        if not isinstance(target_cfg.get("weekly_guard"), dict):
+            target_cfg["weekly_guard"] = {}
+        cur_g = _sanitize_weekly_guard_entry(
+            target_cfg["weekly_guard"].get(str(s_key)) or {}
+        )
+        if isinstance(mutator_fn, dict):
+            cur_g.update(mutator_fn)
+        else:
+            mutator_fn(cur_g)
+        san_g = _sanitize_weekly_guard_entry(cur_g)
+        target_cfg["weekly_guard"][str(s_key)] = san_g
+        if persist:
+            prev_clr_k = _active_weekly_clear_ctx["keys"]
+            if allow_clear_breach:
+                _active_weekly_clear_ctx["keys"] = (str(s_key),)
+            try:
+                save_config(target_cfg)
+            finally:
+                _active_weekly_clear_ctx["keys"] = prev_clr_k
+        return san_g
+
+
+def is_weekly_limit_committed(
+    cfg=None, broker_name=None, account_id=None, today_override=None, s_key=None
+):
+    """Returns True when `'Lock Weekly Limit Until Monday 12:00 AM ET'` (`Commit Week`)
+    is active on the target account for the current Eastern week."""
+    if isinstance(cfg, str) and s_key is None:
+        s_key = cfg
+        cfg = None
+    c = cfg if isinstance(cfg, dict) else config
+    wk_now = get_week_start_str(today_override)
+    eff_s_key = str(s_key or "").strip()
+    if not eff_s_key:
+        b_name = str(
+            broker_name
+            or (getattr(active_adapter, "name", "") if active_adapter is not None else "")
+            or c.get("active_broker", "SCHWAB")
+        ).upper()
+        acct_id = (
+            account_id
+            or (
+                getattr(active_adapter, "account_id", "")
+                if active_adapter is not None
+                and getattr(active_adapter, "name", "").upper() == b_name
+                and getattr(active_adapter, "account_id", "")
+                else None
+            )
+            or (
+                DemoBrokerAdapter.DEMO_ACCOUNT_ID
+                if b_name == "DEMO"
+                else c.get("brokers", {}).get(b_name, {}).get("selected_account_id", "")
+            )
+        )
+        eff_s_key = get_session_key(b_name, acct_id) or ""
+    if not eff_s_key:
+        return False
+    g = get_weekly_guard_entry(eff_s_key, cfg=c)
+    return bool(g and g.get("locked_week_start") == wk_now)
+
+
+def is_real_broker_weekly_committed(cfg=None, today_override=None):
+    """Returns True when ANY real brokerage account (`SCHWAB` / `WEBULL`) has
+    `Commit Week` active for the current Eastern week."""
+    c = cfg if isinstance(cfg, dict) else config
+    wk_now = get_week_start_str(today_override)
+    wg = c.get("weekly_guard")
+    if not isinstance(wg, dict):
+        return False
+    for sk, gv in list(wg.items()):
+        if _is_demo_session_key(sk) or not isinstance(gv, dict):
+            continue
+        if str(gv.get("locked_week_start") or "")[:10] == wk_now:
+            return True
+    return False
+
+
+def resolve_effective_weekly_params(cfg=None, s_key=None, week_start=None):
+    """Pure resolver returning effective weekly stop parameters & `Commit Week`
+    locked-action clamps for `(cfg, s_key, week_start)`."""
+    c = cfg if isinstance(cfg, dict) else config
+    wk_s = str(week_start or get_week_start_str())[:10]
+    eff_s_key = s_key
+    if (
+        eff_s_key is None
+        and active_adapter is not None
+        and getattr(active_adapter, "account_id", "")
+    ):
+        eff_s_key = get_session_key(
+            getattr(active_adapter, "name", ""),
+            getattr(active_adapter, "account_id", ""),
+        )
+    g = get_weekly_guard_entry(eff_s_key, cfg=c) if eff_s_key else _sanitize_weekly_guard_entry({})
+
+    cfg_en = bool(c.get("enable_weekly_loss_limit", False))
+    cfg_mode = _normalize_weekly_loss_mode(c.get("weekly_loss_mode", "net"))
+    cfg_max = _clamp_weekly_dollar(c.get("weekly_max_loss", 3000.0), 3000.0)
+    cfg_w_en = bool(c.get("enable_weekly_warn", True))
+    cfg_w_loss = _clamp_weekly_dollar(c.get("weekly_warn_loss", 2000.0), 2000.0)
+
+    committed_wk = bool(g.get("locked_week_start") == wk_s)
+    if committed_wk:
+        eff_en = True
+        eff_max = min(cfg_max, float(g.get("locked_max_loss", cfg_max)))
+        eff_mode = (
+            "trailing"
+            if (g.get("locked_mode") == "trailing" or cfg_mode == "trailing")
+            else "net"
+        )
+        eff_w_en = bool(cfg_w_en or g.get("locked_warn_enabled", False))
+        eff_w_loss = (
+            min(cfg_w_loss, float(g.get("locked_warn_loss", cfg_w_loss)))
+            if g.get("locked_warn_enabled", False)
+            else cfg_w_loss
+        )
+        locked_act = dict(g.get("locked_actions") or {})
+    else:
+        eff_en = cfg_en
+        eff_max = cfg_max
+        eff_mode = cfg_mode
+        eff_w_en = cfg_w_en
+        eff_w_loss = cfg_w_loss
+        locked_act = {}
+
+    return {
+        "enabled": eff_en,
+        "mode": eff_mode,
+        "max_loss": eff_max,
+        "warn_enabled": eff_w_en,
+        "warn_loss": eff_w_loss,
+        "committed_week": committed_wk,
+        "locked_actions": locked_act,
+        "guard": g,
+        "week_start": wk_s,
+    }
+
+
+def apply_commit_week_action_clamps(cfg=None, s_key=None, week_start=None):
+    """Returns effective `(alarms_only, auto_flatten, kill_tos, kill_wb, lock_os, daily_lock_mins)`
+    for `(cfg, s_key)`, enforcing `locked_actions` (`R2-4`) when `Commit Week` is active."""
+    c = cfg if isinstance(cfg, dict) else config
+    wp = resolve_effective_weekly_params(c, s_key=s_key, week_start=week_start)
+    ao = bool(c.get("alarms_only_mode", False))
+    flat = bool(c.get("enable_auto_flatten", False))
+    ktos = bool(c.get("enable_kill_tos", False))
+    kwb = bool(c.get("enable_kill_webull", False))
+    los = bool(c.get("enable_lock_os", False))
+    dl_m = max(0.0, float(c.get("daily_lock_mins", 15.0) or 0.0))
+    if wp["committed_week"] and wp["locked_actions"]:
+        la = wp["locked_actions"]
+        if not bool(la.get("alarms_only_allowed", False)):
+            ao = False
+        if bool(la.get("auto_flatten", False)):
+            flat = True
+        if bool(la.get("kill_tos", False)):
+            ktos = True
+        if bool(la.get("kill_wb", False)):
+            kwb = True
+        if bool(la.get("lock_os", False)):
+            los = True
+            dl_m = max(dl_m, float(la.get("daily_lock_mins", 0.0) or 0.0))
+    return ao, flat, ktos, kwb, los, dl_m
+
+
+def get_prior_week_summary(s_key, today_str=None, cfg=None, *, overlay_days=None):
+    """Walks `[week_start .. yesterday]` in `enforcer_daily_ledger.json` for `s_key`
+    (summing `true_realized_pnl` per `A1`) and reconciles against the `weekly_guard`
+    anti-deletion mirror (`B3`). Optional `overlay_days` projects unsaved backfill
+    candidates without overwriting saved ledger days."""
+    eff_today = str(today_str or active_session_date or get_today_str())[:10]
+    wk_start = get_week_start_str(eff_today)
+    if not s_key:
+        return {
+            "week_start": wk_start,
+            "prior_wtd_realized": 0.0,
+            "prior_banked_peak": 0.0,
+            "days_map": {},
+            "tamper_restored": False,
+        }
+    days_snap = get_account_ledger_days_snapshot(s_key)
+    g = get_weekly_guard_entry(s_key, cfg=cfg)
+    tamper_restored = False
+    if (
+        not _is_demo_session_key(s_key)
+        and g.get("week_start") == wk_start
+        and isinstance(g.get("days_mirror"), dict)
+    ):
+        for m_dk, m_val in sorted(g["days_mirror"].items()):
+            m_d = str(m_dk or "")[:10]
+            if wk_start <= m_d < eff_today and m_d not in days_snap:
+                m_f = _round_cents(float(m_val or 0.0))
+                days_snap[m_d] = {
+                    "date": m_d,
+                    "week_start": wk_start,
+                    "true_realized_pnl": m_f,
+                    "true_net_pnl": m_f,
+                    "flat_realized_high_pnl": max(0.0, m_f),
+                    "closed_flat": True,
+                }
+                if abs(m_f) > 0.005:
+                    tamper_restored = True
+    if isinstance(overlay_days, dict):
+        for ov_k, ov_v in sorted(overlay_days.items()):
+            ov_d = str(ov_k or "")[:10]
+            if (
+                isinstance(ov_v, dict)
+                and len(ov_d) == 10
+                and ov_d < eff_today
+                and ov_d not in days_snap
+            ):
+                days_snap[ov_d] = dict(ov_v)
+
+    prior_dates = sorted(
+        d_k
+        for d_k, d_v in days_snap.items()
+        if isinstance(d_v, dict) and wk_start <= str(d_k)[:10] < eff_today
+    )
+    running_wtd = 0.0
+    prior_peak = 0.0
+    for dk in prior_dates:
+        dv = days_snap[dk]
+        d_real = _round_cents(float(dv.get("true_realized_pnl", 0.0) or 0.0))
+        d_fhi = max(
+            0.0,
+            _round_cents(float(dv.get("flat_realized_high_pnl", 0.0) or 0.0)),
+            d_real,
+        )
+        prior_peak = max(prior_peak, _round_cents(running_wtd + d_fhi))
+        running_wtd = _round_cents(running_wtd + d_real)
+        prior_peak = max(prior_peak, running_wtd)
+
+    if (
+        not _is_demo_session_key(s_key)
+        and g.get("week_start") == wk_start
+    ):
+        g_prior = _round_cents(float(g.get("prior_wtd_realized", 0.0) or 0.0))
+        g_peak = max(0.0, _round_cents(float(g.get("banked_wtd_peak", 0.0) or 0.0)))
+        if eff_today > wk_start and not prior_dates and g_prior < (running_wtd - 0.01):
+            running_wtd = min(running_wtd, g_prior)
+            tamper_restored = True
+        if eff_today > wk_start and not prior_dates and eff_today not in days_snap and g_peak > (prior_peak + 0.01):
+            prior_peak = max(prior_peak, g_peak)
+        if tamper_restored:
+            t_key = (str(s_key), wk_start)
+            if t_key not in _weekly_tamper_logged_keys:
+                _weekly_tamper_logged_keys.add(t_key)
+                log_event(
+                    "GUARDRAIL",
+                    f"[WEEKLY] Restored week-to-date loss state from tamper-guard mirror on "
+                    f"{_format_acct_mask_for_log(s_key)} (WTD Prior={format_dollar(running_wtd)}).",
+                )
+    return {
+        "week_start": wk_start,
+        "prior_wtd_realized": running_wtd,
+        "prior_banked_peak": prior_peak,
+        "days_map": days_snap,
+        "tamper_restored": tamper_restored,
+    }
+
+
+def compute_weekly_stop_clamp(
+    cfg,
+    s_key,
+    start_eq,
+    prior_wtd_realized,
+    prior_banked_peak,
+    today_closed_offset,
+    today_banked_high,
+    weekly_breached_latched=False,
+    week_start=None,
+):
+    """Pure weekly stop floor evaluator (`A3` & `R2-3`): zero global reads so
+    live polling, `_apply_pending_baseline_revert`, and Pre-Flight previews all
+    evaluate in their exact frame without double-subtracting segment offsets."""
+    wp = resolve_effective_weekly_params(cfg, s_key=s_key, week_start=week_start)
+    p_wtd = _round_cents(float(prior_wtd_realized or 0.0))
+    p_peak = max(0.0, _round_cents(float(prior_banked_peak or 0.0)))
+    t_off = _round_cents(float(today_closed_offset or 0.0))
+    t_bhi = max(0.0, _round_cents(float(today_banked_high or 0.0)))
+
+    banked_wtd_peak = max(0.0, p_peak, _round_cents(p_wtd + t_bhi))
+    if wp["guard"].get("week_start") == wp["week_start"]:
+        banked_wtd_peak = max(
+            banked_wtd_peak,
+            max(0.0, _round_cents(float(wp["guard"].get("banked_wtd_peak", 0.0) or 0.0))),
+        )
+
+    eff_max = float(wp["max_loss"])
+    eff_mode = str(wp["mode"])
+    stop_wtd_pnl = (
+        _round_cents(banked_wtd_peak - eff_max)
+        if eff_mode == "trailing"
+        else _round_cents(-eff_max)
+    )
+    eff_w_loss = float(wp["warn_loss"])
+    warn_wtd_pnl = (
+        (
+            _round_cents(banked_wtd_peak - eff_w_loss)
+            if eff_mode == "trailing"
+            else _round_cents(-eff_w_loss)
+        )
+        if (wp["warn_enabled"] and 0.0 < eff_w_loss < eff_max)
+        else None
+    )
+
+    allowed_seg_stop_pnl = _round_cents(stop_wtd_pnl - p_wtd - t_off)
+    allowed_seg_warn_pnl = (
+        _round_cents(warn_wtd_pnl - p_wtd - t_off)
+        if warn_wtd_pnl is not None
+        else None
+    )
+
+    has_valid_start = start_eq is not None and float(start_eq or 0.0) > 0.0
+    weekly_floor_eq = (
+        _round_cents(float(start_eq) + allowed_seg_stop_pnl)
+        if (wp["enabled"] and has_valid_start)
+        else None
+    )
+    weekly_warn_floor_eq = (
+        _round_cents(float(start_eq) + allowed_seg_warn_pnl)
+        if (wp["enabled"] and has_valid_start and allowed_seg_warn_pnl is not None)
+        else None
+    )
+    latched = bool(
+        wp["enabled"]
+        and (
+            weekly_breached_latched
+            or (wp["guard"].get("breached_week_start") == wp["week_start"])
+        )
+    )
+    return {
+        "enabled": bool(wp["enabled"]),
+        "mode": eff_mode,
+        "max_loss": eff_max,
+        "warn_enabled": bool(wp["warn_enabled"]),
+        "warn_loss": eff_w_loss,
+        "committed_week": bool(wp["committed_week"]),
+        "locked_actions": wp["locked_actions"],
+        "week_start": wp["week_start"],
+        "prior_wtd_realized": p_wtd,
+        "today_closed_offset": t_off,
+        "banked_wtd_peak": banked_wtd_peak,
+        "stop_wtd_pnl": stop_wtd_pnl,
+        "warn_wtd_pnl": warn_wtd_pnl,
+        "allowed_seg_stop_pnl": allowed_seg_stop_pnl,
+        "allowed_seg_warn_pnl": allowed_seg_warn_pnl,
+        "weekly_floor_eq": weekly_floor_eq,
+        "weekly_warn_floor_eq": weekly_warn_floor_eq,
+        "weekly_breached_latched": latched,
+    }
+
+
+def get_live_weekly_status_snapshot(
+    cfg=None,
+    s_key=None,
+    today_str=None,
+    start_eq=None,
+    live_seg_net_pnl=None,
+    live_seg_flat_high=None,
+    exclude_seg_ids=None,
+    *,
+    overlay_days=None,
+):
+    """Builds a complete live WTD status snapshot for HUD columns, Card 2 pills,
+    modals, and active floor clamping."""
+    c = cfg if isinstance(cfg, dict) else config
+    eff_today = str(today_str or active_session_date or get_today_str())[:10]
+    if s_key is None:
+        if active_adapter is not None and getattr(active_adapter, "account_id", ""):
+            s_key = get_session_key(
+                getattr(active_adapter, "name", ""),
+                getattr(active_adapter, "account_id", ""),
+            )
+        else:
+            b_n = str(c.get("active_broker", "SCHWAB") or "SCHWAB").upper()
+            a_id = (
+                DemoBrokerAdapter.DEMO_ACCOUNT_ID
+                if b_n == "DEMO"
+                else c.get("brokers", {}).get(b_n, {}).get("selected_account_id", "")
+            )
+            s_key = get_session_key(b_n, a_id)
+
+    prior_sum = get_prior_week_summary(
+        s_key, today_str=eff_today, cfg=c, overlay_days=overlay_days
+    )
+    t_off, t_cw, t_cl, pre_bhi, seg_cnt, _ = get_today_unmerged_segments_summary(
+        s_key, today_str=eff_today, exclude_seg_ids=exclude_seg_ids
+    )
+    # Anti-deletion fallback for today's closed Re-Zero offset ONLY when today's ledger record is missing
+    g_cur = get_weekly_guard_entry(s_key, cfg=c)
+    if (
+        not _is_demo_session_key(s_key)
+        and not exclude_seg_ids
+        and eff_today not in prior_sum["days_map"]
+        and seg_cnt == 0
+        and g_cur.get("week_start") == prior_sum["week_start"]
+        and g_cur.get("today_date") == eff_today
+        and float(g_cur.get("today_closed_offset", 0.0) or 0.0) < (t_off - 0.01)
+    ):
+        t_off = _round_cents(float(g_cur["today_closed_offset"]))
+
+    live_ad_key = (
+        get_session_key(
+            getattr(active_adapter, "name", ""),
+            getattr(active_adapter, "account_id", ""),
+        )
+        if (active_adapter is not None and getattr(active_adapter, "account_id", ""))
+        else ""
+    )
+    is_live_acct = bool(
+        s_key and live_ad_key and str(s_key) == str(live_ad_key)
+    )
+    svd_st = None
+    svd_lf = None
+    svd_fhi = 0.0
+    if not is_live_acct and s_key and not _is_demo_session_key(s_key):
+        acct_sess_map = c.get("account_sessions")
+        acct_sess = (
+            acct_sess_map.get(str(s_key))
+            if isinstance(acct_sess_map, dict)
+            else None
+        )
+        if (
+            isinstance(acct_sess, dict)
+            and str(acct_sess.get("session_date") or "")[:10] == eff_today
+        ):
+            svd_st = acct_sess.get("start_equity")
+            svd_lf = acct_sess.get("last_flat_equity")
+            svd_fhi = acct_sess.get("seg_flat_realized_high_pnl", 0.0)
+
+    eff_start = (
+        (start_equity if is_live_acct else svd_st)
+        if start_eq is None
+        else start_eq
+    )
+    if live_seg_net_pnl is None:
+        if eff_start is not None and float(eff_start or 0.0) > 0.0:
+            if is_live_acct:
+                ref_e = (
+                    last_flat_equity
+                    if last_flat_equity is not None
+                    else eff_start
+                )
+            else:
+                ref_e = (
+                    svd_lf
+                    if (start_eq is None and svd_lf is not None)
+                    else eff_start
+                )
+            live_seg_net_pnl = _round_cents(float(ref_e) - float(eff_start))
+        else:
+            live_seg_net_pnl = 0.0
+    else:
+        live_seg_net_pnl = _round_cents(float(live_seg_net_pnl))
+
+    eff_live_fhi = (
+        max(
+            0.0,
+            float(
+                (seg_flat_realized_high_pnl if is_live_acct else svd_fhi) or 0.0
+            ),
+        )
+        if live_seg_flat_high is None
+        else max(0.0, float(live_seg_flat_high or 0.0))
+    )
+    today_banked_hi = max(pre_bhi, _round_cents(t_off + eff_live_fhi))
+    today_true_net = _round_cents(t_off + live_seg_net_pnl)
+    wtd_true_net = _round_cents(prior_sum["prior_wtd_realized"] + today_true_net)
+
+    clamp = compute_weekly_stop_clamp(
+        c,
+        s_key=s_key,
+        start_eq=eff_start,
+        prior_wtd_realized=prior_sum["prior_wtd_realized"],
+        prior_banked_peak=prior_sum["prior_banked_peak"],
+        today_closed_offset=t_off,
+        today_banked_high=today_banked_hi,
+        weekly_breached_latched=(
+            g_cur.get("breached_week_start") == prior_sum["week_start"]
+        ),
+        week_start=prior_sum["week_start"],
+    )
+    dist_to_weekly = _round_cents(wtd_true_net - clamp["stop_wtd_pnl"])
+    is_breached_now = bool(
+        clamp["enabled"]
+        and (clamp["weekly_breached_latched"] or wtd_true_net <= clamp["stop_wtd_pnl"])
+    )
+    is_warn_now = bool(
+        clamp["enabled"]
+        and not is_breached_now
+        and clamp["warn_wtd_pnl"] is not None
+        and wtd_true_net <= clamp["warn_wtd_pnl"]
+    )
+    week_days_rows = []
+    try:
+        wk_dt0 = datetime.strptime(prior_sum["week_start"], "%Y-%m-%d").date()
+        _wd_names = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+        for _w_i in range(7):
+            _d_iso = (wk_dt0 + timedelta(days=_w_i)).strftime("%Y-%m-%d")
+            _dv_row = prior_sum["days_map"].get(_d_iso)
+            if _d_iso == eff_today:
+                _has_e = bool(
+                    (eff_start is not None and float(eff_start or 0.0) > 0.0)
+                    or seg_cnt > 0
+                    or isinstance(_dv_row, dict)
+                )
+                _d_net_v = today_true_net if _has_e else 0.0
+            elif isinstance(_dv_row, dict) and _d_iso < eff_today:
+                _has_e = True
+                _d_net_v = _round_cents(
+                    float(
+                        _dv_row.get(
+                            "true_realized_pnl", _dv_row.get("net_pnl", 0.0)
+                        )
+                        or 0.0
+                    )
+                )
+            else:
+                _has_e = False
+                _d_net_v = 0.0
+            week_days_rows.append(
+                {
+                    "date": _d_iso,
+                    "label": _wd_names[_w_i],
+                    "weekday_idx": _w_i,
+                    "has_entry": _has_e,
+                    "net_pnl": _d_net_v,
+                    "source": (
+                        str(_dv_row.get("source") or "live")
+                        if isinstance(_dv_row, dict)
+                        else ("live" if _has_e else "")
+                    ),
+                }
+            )
+    except Exception:
+        week_days_rows = []
+
+    clamp.update(
+        {
+            "s_key": s_key or "",
+            "today_str": eff_today,
+            "committed": bool(clamp["committed_week"]),
+            "today_true_net_pnl": today_true_net,
+            "today_full_net_pnl": today_true_net,
+            "today_rezero_count": seg_cnt,
+            "today_closed_wins": t_cw,
+            "today_closed_losses": t_cl,
+            "wtd_true_net_pnl": wtd_true_net,
+            "wtd_net_pnl": wtd_true_net,
+            "dist_to_weekly_stop": dist_to_weekly,
+            "to_stop": dist_to_weekly,
+            "is_weekly_breached": is_breached_now,
+            "is_weekly_breach": is_breached_now,
+            "is_weekly_warn": is_warn_now,
+            "days_map": prior_sum["days_map"],
+            "week_days": week_days_rows,
+        }
+    )
+    return clamp
+
+
+def sync_weekly_guard_checkpoint(
+    s_key,
+    today_str=None,
+    *,
+    cfg=None,
+    mark_breached=False,
+    breach_wtd_pnl=None,
+    mark_warn_fired=False,
+    clear_warn_fired=False,
+    mark_breach_pushed=False,
+    persist=True,
+):
+    """Updates `weekly_guard[s_key]` checkpoint on segment close, day finalization,
+    or weekly warn/breach latch transitions (never called on routine flat/open polls)."""
+    if not s_key:
+        return None
+    snap = get_live_weekly_status_snapshot(
+        cfg=cfg, s_key=s_key, today_str=today_str
+    )
+    wk_s = snap["week_start"]
+    eff_today = snap["today_str"]
+
+    def _mut(g):
+        new_dm = {}
+        if g.get("week_start") == wk_s and isinstance(g.get("days_mirror"), dict):
+            for ex_dk, ex_v in g["days_mirror"].items():
+                ex_s = str(ex_dk or "")[:10]
+                if wk_s <= ex_s <= eff_today:
+                    new_dm[ex_s] = _round_cents(float(ex_v or 0.0))
+        for s_dk, s_dv in (snap.get("days_map") or {}).items():
+            sd_s = str(s_dk or "")[:10]
+            if isinstance(s_dv, dict) and wk_s <= sd_s <= eff_today:
+                new_dm[sd_s] = _round_cents(
+                    float(s_dv.get("true_realized_pnl", 0.0) or 0.0)
+                )
+        prev_ep = (
+            float(g.get("checkpoint_epoch", 0.0) or 0.0)
+            if g.get("week_start") == wk_s
+            else 0.0
+        )
+        next_ep = round(max(time.time(), prev_ep + 0.001), 3)
+        if g.get("week_start") != wk_s:
+            g["week_start"] = wk_s
+            g["prior_wtd_realized"] = snap["prior_wtd_realized"]
+            g["banked_wtd_peak"] = snap["banked_wtd_peak"]
+            g["today_date"] = eff_today
+            g["today_closed_offset"] = snap["today_closed_offset"]
+            g["today_seg_count"] = int(snap.get("today_rezero_count", 0) or 0)
+            g["days_mirror"] = new_dm
+            g["checkpoint_epoch"] = next_ep
+            g["breached_week_start"] = ""
+            g["breach_trigger_wtd_pnl"] = None
+            g["warn_fired_week_start"] = ""
+            g["breach_pushed_week_start"] = ""
+        else:
+            g["prior_wtd_realized"] = snap["prior_wtd_realized"]
+            g["banked_wtd_peak"] = max(
+                float(g.get("banked_wtd_peak", 0.0) or 0.0),
+                snap["banked_wtd_peak"],
+            )
+            g["today_date"] = eff_today
+            g["today_closed_offset"] = snap["today_closed_offset"]
+            g["today_seg_count"] = int(snap.get("today_rezero_count", 0) or 0)
+            g["days_mirror"] = new_dm
+            g["checkpoint_epoch"] = next_ep
+        if mark_breached:
+            g["breached_week_start"] = wk_s
+            if breach_wtd_pnl is not None:
+                g["breach_trigger_wtd_pnl"] = _round_cents(float(breach_wtd_pnl))
+        if mark_warn_fired:
+            g["warn_fired_week_start"] = wk_s
+        elif clear_warn_fired and g.get("warn_fired_week_start") == wk_s:
+            g["warn_fired_week_start"] = ""
+        if mark_breach_pushed:
+            g["breach_pushed_week_start"] = wk_s
+
+    return update_weekly_guard_entry(s_key, _mut, cfg=cfg, persist=persist)
+
+
+# ==========================================
+# HISTORICAL LOG BACKFILL ENGINE (OPTION A)
+# ==========================================
+_LOG_LINE_RE = re.compile(r"^\[([^\]]+)\]\s*\[([^\]]+)\]\s*(.*)$")
+_ARCHIVED_LOG_FNAME_RE = re.compile(r"^enforcer_log_(\d{4}-\d{2}-\d{2})\.txt$")
+
+
+def _parse_log_dollar_str(raw_s):
+    """Parses formatted dollar strings (`+$1,234.56`, `-$50.00`, `$-50.00`) to rounded cents."""
+    if not raw_s:
+        return None
+    s = str(raw_s).strip().replace(",", "")
+    neg = "-" in s
+    s_num = re.sub(r"[^0-9.]", "", s)
+    if not s_num:
+        return None
+    try:
+        v = float(s_num)
+        if not math.isfinite(v):
+            return None
+        return _round_cents(-v if neg else v)
+    except Exception:
+        return None
+
+
+def _extract_acct_last4_from_log_line(line_str):
+    """Extracts a 4-character masked account suffix (`...XXXX` -> `'XXXX'`) using
+    `_EXPORT_ACCT_LAST4_PATTERNS` (covering `Account=...XXXX`, `Schwab (...XXXX)`,
+    `Webull MARGIN (...XXXX)`, etc.)."""
+    s = str(line_str or "")
+    if "..." not in s:
+        return ""
+    for pat in _EXPORT_ACCT_LAST4_PATTERNS:
+        m = pat.search(s)
+        if m and m.lastindex and m.lastindex >= 2:
+            tok = str(m.group(2) or "").strip().upper()
+            if len(tok) == 4:
+                return tok
+    return ""
+
+
+def _new_backfill_seg_state(start_eq, has_ignored=False, last4=""):
+    return {
+        "start_eq": _round_cents(float(start_eq)),
+        "realized_pnl": 0.0,
+        "last_realized_pnl": 0.0,
+        "last_open_pnl": 0.0,
+        "last_net_pnl": 0.0,
+        "prev_trade_realized": 0.0,
+        "closed_flat": True,
+        "flat_realized_high_pnl": 0.0,
+        "high_pnl": 0.0,
+        "low_pnl": 0.0,
+        "wins": 0,
+        "losses": 0,
+        "pos_wins": 0,
+        "pos_losses": 0,
+        "last_flat_tr": None,
+        "cash_flow": 0.0,
+        "has_ignored": bool(has_ignored),
+        "last4": str(last4 or "").upper(),
+        "merged_by_revert": False,
+    }
+
+
+def _parse_single_daily_log_for_backfill(
+    filepath, date_str, tgt_broker, tgt_last4, default_single_acct=True
+):
+    """Parses one `enforcer_log_YYYY-MM-DD.txt` file for `(tgt_broker, tgt_last4)`:
+    - Strictly isolates `DEMO` and other brokers/accounts.
+    - Reconstructs `Re-Zero` closed segments + `Baseline reverted to original` merges.
+    - Enforces Trap #2 (`flat_realized_high_pnl` ONLY from confirmed flat realized
+      checkpoints — never from unrealized `High:` or `SessionHighPnL` wicks).
+    - Returns `None` if no session baseline was anchored or restored for `tgt_broker`."""
+    try:
+        with open(filepath, "r", encoding="utf-8", errors="replace") as rf:
+            raw_lines = rf.readlines()
+    except Exception:
+        return None
+    if not raw_lines:
+        return None
+
+    b_target = str(tgt_broker or "").strip().upper()
+    if isinstance(tgt_last4, (set, list, tuple, frozenset)):
+        l4_targets = {
+            str(x or "").strip().upper()
+            for x in tgt_last4
+            if len(str(x or "").strip()) == 4
+        }
+    else:
+        s_l4 = str(tgt_last4 or "").strip().upper()
+        l4_targets = {s_l4} if len(s_l4) == 4 else set()
+    if not b_target or b_target == "DEMO":
+        return None
+
+    file_auth_counts = {}
+    for r_ln in raw_lines:
+        m_ac = re.search(
+            r"\b(SCHWAB|WEBULL)\s+API\s+authenticated\s*\((\d+)\s+account",
+            r_ln,
+            flags=re.IGNORECASE,
+        )
+        if m_ac:
+            bk_c = m_ac.group(1).upper()
+            try:
+                cnt_v = int(m_ac.group(2))
+                file_auth_counts[bk_c] = max(file_auth_counts.get(bk_c, 0), cnt_v)
+            except Exception:
+                pass
+    auth_n = file_auth_counts.get(b_target, 0)
+    is_single_acct_file = (auth_n == 1) or (auth_n == 0 and bool(default_single_acct))
+
+    curr_broker = None
+    curr_last4 = ""
+    first_raw_open_eq = None
+    first_aligned_open_eq = None
+    first_open_has_ignored = False
+    any_ignored_swings = False
+    day_cash_flow = 0.0
+    closed_segs = []
+    cur_seg = None
+    ambiguous_multi_acct = False
+    rezero_gap_warn = False
+    disc = _default_ledger_discipline_dict()
+    first_ts_et = ""
+    last_ts_et = ""
+
+    for r_ln in raw_lines:
+        ln_s = r_ln.strip()
+        if not ln_s:
+            continue
+        if ln_s.startswith("=== ENFORCER SESSION LOG"):
+            curr_last4 = ""
+            continue
+        m_ln = _LOG_LINE_RE.match(ln_s)
+        if not m_ln:
+            continue
+        ts_part = m_ln.group(1).strip()[:8]
+        line_ts_sec = None
+        if len(ts_part) == 8 and ts_part[2] == ":" and ts_part[5] == ":":
+            try:
+                line_ts_sec = (
+                    int(ts_part[0:2]) * 3600
+                    + int(ts_part[3:5]) * 60
+                    + int(ts_part[6:8])
+                )
+            except Exception:
+                line_ts_sec = None
+        cat = m_ln.group(2).strip().upper()
+        body = m_ln.group(3)
+        if "DEMO / SIMULATOR mode initialized" in body or body.lstrip().startswith("[DEMO]"):
+            curr_broker = "DEMO"
+            curr_last4 = ""
+            continue
+        line_l4 = _extract_acct_last4_from_log_line(body)
+
+        # Broker & account context transitions
+        m_auth = re.search(
+            r"\b(SCHWAB|WEBULL)\s+API\s+authenticated", body, flags=re.IGNORECASE
+        )
+        if m_auth:
+            curr_broker = m_auth.group(1).upper()
+            curr_last4 = line_l4 or ""
+            continue
+
+        m_sw_acct = (
+            re.search(
+                r"Switched active\s+(SCHWAB|WEBULL)\s+account",
+                body,
+                flags=re.IGNORECASE,
+            )
+            if cat == "SESSION"
+            else None
+        )
+        if m_sw_acct:
+            curr_broker = m_sw_acct.group(1).upper()
+            curr_last4 = line_l4 or ""
+            continue
+
+        m_anc = (
+            re.search(
+                r"Baseline anchored to:\s*(-?\$-?[0-9,]+(?:\.[0-9]{2})?)\s*\(([A-Za-z]+)\)",
+                body,
+            )
+            if cat == "SESSION"
+            else None
+        )
+        if m_anc:
+            curr_broker = m_anc.group(2).upper()
+            if line_l4:
+                curr_last4 = line_l4
+
+        m_res = (
+            re.search(
+                r"Restored\s+(SCHWAB|WEBULL|DEMO|today's)\s+baseline from memory:",
+                body,
+                flags=re.IGNORECASE,
+            )
+            if cat == "SESSION"
+            else None
+        )
+        if m_res:
+            rb_tok = m_res.group(1)
+            if rb_tok.lower() != "today's":
+                curr_broker = rb_tok.upper()
+            elif curr_broker is None and is_single_acct_file:
+                curr_broker = b_target
+            if line_l4:
+                curr_last4 = line_l4
+
+        m_ali = (
+            re.search(
+                r"Auto-aligned\s+(SCHWAB|WEBULL)\s+starting baseline from\s*"
+                r"(-?\$-?[0-9,]+(?:\.[0-9]{2})?)\s+to\s+(-?\$-?[0-9,]+(?:\.[0-9]{2})?)",
+                body,
+                flags=re.IGNORECASE,
+            )
+            if cat == "SESSION"
+            else None
+        )
+        if m_ali:
+            curr_broker = m_ali.group(1).upper()
+            if line_l4:
+                curr_last4 = line_l4
+
+        if cat == "CONFIG":
+            m_cfg = re.search(r"\bBroker=(SCHWAB|WEBULL|DEMO)\b", body, flags=re.IGNORECASE)
+            if m_cfg:
+                new_bk = m_cfg.group(1).upper()
+                if new_bk != curr_broker:
+                    curr_broker = new_bk
+                    curr_last4 = line_l4 or ""
+                elif line_l4:
+                    curr_last4 = line_l4
+                elif not is_single_acct_file:
+                    curr_last4 = ""
+            continue
+
+        if line_l4 and cat in ("SESSION", "GUARDRAIL"):
+            curr_last4 = line_l4
+
+        # Gate strictly to target real broker & matching account last-4 (hash OR display label)
+        if curr_broker != b_target:
+            continue
+        if curr_last4 and l4_targets and curr_last4 not in l4_targets:
+            continue
+
+        if not first_ts_et and ts_part:
+            first_ts_et = ts_part
+        if ts_part:
+            last_ts_et = ts_part
+
+        if m_anc:
+            eq_v = _parse_log_dollar_str(m_anc.group(1))
+            if eq_v is None or eq_v <= 0.0:
+                continue
+            has_ig = "IgnoredPreExisting=" in body
+            if has_ig:
+                any_ignored_swings = True
+            if not curr_last4 and not is_single_acct_file:
+                ambiguous_multi_acct = True
+            if first_raw_open_eq is None:
+                first_raw_open_eq = eq_v
+                first_open_has_ignored = has_ig
+            if cur_seg is None:
+                cur_seg = _new_backfill_seg_state(
+                    eq_v, has_ignored=has_ig, last4=curr_last4
+                )
+            else:
+                if (
+                    abs(eq_v - cur_seg["start_eq"]) <= 0.02
+                    and cur_seg["wins"] == 0
+                    and cur_seg["losses"] == 0
+                    and abs(cur_seg["last_net_pnl"]) <= 0.02
+                ):
+                    cur_seg["has_ignored"] = bool(cur_seg["has_ignored"] or has_ig)
+                    if curr_last4:
+                        cur_seg["last4"] = curr_last4
+                    continue
+                exp_end = _round_cents(
+                    cur_seg["start_eq"]
+                    + (
+                        cur_seg["realized_pnl"]
+                        if cur_seg["closed_flat"]
+                        else cur_seg["last_net_pnl"]
+                    )
+                    + cur_seg["cash_flow"]
+                )
+                tol_jump = max(50.0, 0.02 * max(1.0, abs(cur_seg["start_eq"])))
+                same_explicit = bool(
+                    curr_last4 and cur_seg["last4"] and curr_last4 == cur_seg["last4"]
+                )
+                if (
+                    not same_explicit
+                    and not is_single_acct_file
+                    and not cur_seg["has_ignored"]
+                    and not has_ig
+                    and abs(eq_v - exp_end) > tol_jump
+                ):
+                    ambiguous_multi_acct = True
+                    continue
+                logged_p = (
+                    cur_seg["realized_pnl"]
+                    if cur_seg["closed_flat"]
+                    else cur_seg["last_net_pnl"]
+                )
+                if not cur_seg["has_ignored"] and not has_ig:
+                    implied_p = _round_cents(
+                        eq_v - cur_seg["start_eq"] - cur_seg["cash_flow"]
+                    )
+                    if cur_seg["closed_flat"] and abs(implied_p - logged_p) > 1.00:
+                        rezero_gap_warn = True
+                        out_p = min(implied_p, logged_p)
+                    else:
+                        out_p = implied_p if not cur_seg["closed_flat"] else logged_p
+                else:
+                    out_p = logged_p
+                cur_seg["realized_pnl"] = _round_cents(out_p)
+                if cur_seg["closed_flat"]:
+                    cur_seg["flat_realized_high_pnl"] = max(
+                        0.0, cur_seg["flat_realized_high_pnl"], cur_seg["realized_pnl"]
+                    )
+                closed_segs.append(cur_seg)
+                cur_seg = _new_backfill_seg_state(
+                    eq_v, has_ignored=has_ig, last4=curr_last4
+                )
+            continue
+
+        if m_ali:
+            old_v = _parse_log_dollar_str(m_ali.group(2))
+            new_v = _parse_log_dollar_str(m_ali.group(3))
+            if old_v is not None and new_v is not None and new_v > 0.0:
+                if first_raw_open_eq is None:
+                    first_raw_open_eq = old_v
+                if not closed_segs:
+                    first_aligned_open_eq = new_v
+                if cur_seg is None:
+                    cur_seg = _new_backfill_seg_state(new_v, last4=curr_last4)
+                elif abs(cur_seg["start_eq"] - old_v) <= 0.05:
+                    cur_seg["start_eq"] = new_v
+                    cur_seg["realized_pnl"] = 0.0
+                    cur_seg["last_realized_pnl"] = 0.0
+                    cur_seg["last_net_pnl"] = 0.0
+                    cur_seg["prev_trade_realized"] = 0.0
+            continue
+
+        if m_res:
+            m_st = re.search(r"Start=(-?\$-?[0-9,]+(?:\.[0-9]{2})?)", body)
+            m_lf = re.search(r"LastFlat=(-?\$-?[0-9,]+(?:\.[0-9]{2})?)", body)
+            st_v = _parse_log_dollar_str(m_st.group(1)) if m_st else None
+            lf_v = _parse_log_dollar_str(m_lf.group(1)) if m_lf else None
+            if st_v is None or st_v <= 0.0 or lf_v is None:
+                continue
+            has_ig_r = "IgnoredPreExisting=" in body
+            if has_ig_r:
+                any_ignored_swings = True
+            if not curr_last4 and not is_single_acct_file:
+                ambiguous_multi_acct = True
+            if first_raw_open_eq is None:
+                first_raw_open_eq = st_v
+                first_open_has_ignored = has_ig_r
+            flat_r = _round_cents(lf_v - st_v)
+            m_sh = re.search(r"SessionHighPnL=([+-]?\$[0-9,]+(?:\.[0-9]{2})?)", body)
+            m_sl = re.search(r"SessionLowPnL=([+-]?\$[0-9,]+(?:\.[0-9]{2})?)", body)
+            m_wl = re.search(r"\bW:\s*(\d+)[^|]*\|\s*L:\s*(\d+)", body)
+            sh_v = _parse_log_dollar_str(m_sh.group(1)) if m_sh else 0.0
+            sl_v = _parse_log_dollar_str(m_sl.group(1)) if m_sl else 0.0
+            w_v = int(m_wl.group(1)) if m_wl else 0
+            l_v = int(m_wl.group(2)) if m_wl else 0
+            if cur_seg is None:
+                cur_seg = _new_backfill_seg_state(
+                    st_v, has_ignored=has_ig_r, last4=curr_last4
+                )
+                cur_seg["realized_pnl"] = flat_r
+                cur_seg["last_realized_pnl"] = flat_r
+                cur_seg["last_net_pnl"] = flat_r
+                cur_seg["prev_trade_realized"] = flat_r
+                cur_seg["wins"] = max(0, w_v)
+                cur_seg["losses"] = max(0, l_v)
+                cur_seg["high_pnl"] = max(0.0, float(sh_v or 0.0))
+                cur_seg["low_pnl"] = min(0.0, flat_r, float(sl_v or 0.0))
+            elif abs(st_v - cur_seg["start_eq"]) <= 0.02:
+                cur_seg["has_ignored"] = bool(cur_seg["has_ignored"] or has_ig_r)
+                cur_seg["realized_pnl"] = flat_r
+                cur_seg["last_realized_pnl"] = flat_r
+                cur_seg["prev_trade_realized"] = flat_r
+                if cur_seg["closed_flat"]:
+                    cur_seg["last_net_pnl"] = flat_r
+                    cur_seg["flat_realized_high_pnl"] = max(
+                        cur_seg["flat_realized_high_pnl"], max(0.0, flat_r)
+                    )
+                cur_seg["wins"] = max(cur_seg["wins"], w_v)
+                cur_seg["losses"] = max(cur_seg["losses"], l_v)
+                cur_seg["high_pnl"] = max(cur_seg["high_pnl"], float(sh_v or 0.0))
+                cur_seg["low_pnl"] = min(
+                    cur_seg["low_pnl"], flat_r, float(sl_v or 0.0)
+                )
+                cur_seg["last_flat_tr"] = None
+            continue
+
+        if cat == "SESSION" and "Baseline reverted to original" in body:
+            m_st = re.search(r"Start=(-?\$-?[0-9,]+(?:\.[0-9]{2})?)", body)
+            m_lf = re.search(r"LastFlat=(-?\$-?[0-9,]+(?:\.[0-9]{2})?)", body)
+            st_v = _parse_log_dollar_str(m_st.group(1)) if m_st else None
+            lf_v = _parse_log_dollar_str(m_lf.group(1)) if m_lf else None
+            if st_v is not None and st_v > 0.0 and lf_v is not None:
+                pre_rev_recs = [
+                    {
+                        "seg_id": f"pre_rv_{idx_pr}",
+                        "realized_pnl": _round_cents(cs_p["realized_pnl"]),
+                        "flat_realized_high_pnl": max(
+                            0.0,
+                            _round_cents(cs_p["flat_realized_high_pnl"]),
+                            _round_cents(cs_p["realized_pnl"]),
+                        ),
+                        "high_pnl": max(
+                            0.0,
+                            _round_cents(cs_p["high_pnl"]),
+                            _round_cents(cs_p["realized_pnl"]),
+                        ),
+                        "low_pnl": min(
+                            0.0,
+                            _round_cents(cs_p["low_pnl"]),
+                            _round_cents(cs_p["realized_pnl"]),
+                        ),
+                        "merged_by_revert": bool(cs_p.get("merged_by_revert", False)),
+                    }
+                    for idx_pr, cs_p in enumerate(closed_segs)
+                ]
+                pr_off, _, _, pr_bhi, _, _, _ = _walk_unmerged_segments_list(
+                    pre_rev_recs
+                )
+                if cur_seg is not None:
+                    pr_bhi = max(
+                        pr_bhi,
+                        _round_cents(pr_off + float(cur_seg["flat_realized_high_pnl"])),
+                    )
+                for cs_it in closed_segs:
+                    cs_it["merged_by_revert"] = True
+                flat_r = _round_cents(lf_v - st_v)
+                m_sh = re.search(r"SessionHighPnL=([+-]?\$[0-9,]+(?:\.[0-9]{2})?)", body)
+                m_sl = re.search(r"SessionLowPnL=([+-]?\$[0-9,]+(?:\.[0-9]{2})?)", body)
+                m_wl = re.search(r"\bW:\s*(\d+)[^|]*\|\s*L:\s*(\d+)", body)
+                sh_v = _parse_log_dollar_str(m_sh.group(1)) if m_sh else 0.0
+                sl_v = _parse_log_dollar_str(m_sl.group(1)) if m_sl else 0.0
+                w_v = int(m_wl.group(1)) if m_wl else 0
+                l_v = int(m_wl.group(2)) if m_wl else 0
+                prev_ig = bool(cur_seg["has_ignored"]) if cur_seg else any_ignored_swings
+                cur_seg = _new_backfill_seg_state(
+                    st_v, has_ignored=prev_ig, last4=curr_last4
+                )
+                cur_seg["realized_pnl"] = flat_r
+                cur_seg["last_realized_pnl"] = flat_r
+                cur_seg["last_net_pnl"] = flat_r
+                cur_seg["prev_trade_realized"] = flat_r
+                cur_seg["flat_realized_high_pnl"] = max(0.0, pr_bhi, flat_r)
+                cur_seg["wins"] = max(0, w_v)
+                cur_seg["losses"] = max(0, l_v)
+                cur_seg["high_pnl"] = max(0.0, pr_bhi, float(sh_v or 0.0))
+                cur_seg["low_pnl"] = min(0.0, flat_r, float(sl_v or 0.0))
+            continue
+
+        if cat == "SESSION" and "Neutralized intraday cash deposit/transfer of " in body:
+            m_cf = re.search(
+                r"Neutralized intraday cash deposit/transfer of\s*([+-]?\$[0-9,]+(?:\.[0-9]{2})?)",
+                body,
+            )
+            cf_v = _parse_log_dollar_str(m_cf.group(1)) if m_cf else None
+            if cf_v is not None:
+                day_cash_flow = _round_cents(day_cash_flow + cf_v)
+                if cur_seg is not None:
+                    cur_seg["cash_flow"] = _round_cents(cur_seg["cash_flow"] + cf_v)
+            continue
+
+        if cat == "POS_CHANGE" and cur_seg is not None:
+            m_r = re.search(r"Realized:\s*([+-]?\$[0-9,]+(?:\.[0-9]{2})?)", body)
+            m_o = re.search(r"Open:\s*([+-]?\$[0-9,]+(?:\.[0-9]{2})?)", body)
+            m_n = re.search(r"Net:\s*([+-]?\$[0-9,]+(?:\.[0-9]{2})?)", body)
+            m_h = re.search(r"High:\s*([+-]?\$[0-9,]+(?:\.[0-9]{2})?)", body)
+            if m_r and m_o and m_n:
+                r_v = _parse_log_dollar_str(m_r.group(1)) or 0.0
+                o_v = _parse_log_dollar_str(m_o.group(1)) or 0.0
+                n_v = _parse_log_dollar_str(m_n.group(1)) or 0.0
+                h_v = (_parse_log_dollar_str(m_h.group(1)) or 0.0) if m_h else n_v
+                is_fl_ev = (
+                    ("(CLOSED FLAT)" in body or "(Sub-poll flat round-trip)" in body)
+                    and abs(o_v) < 0.005
+                )
+                cur_seg["last_realized_pnl"] = r_v
+                cur_seg["last_open_pnl"] = o_v
+                cur_seg["last_net_pnl"] = n_v
+                cur_seg["closed_flat"] = is_fl_ev
+                cur_seg["high_pnl"] = max(cur_seg["high_pnl"], h_v, n_v)
+                cur_seg["low_pnl"] = min(cur_seg["low_pnl"], n_v)
+                if is_fl_ev:
+                    cur_seg["realized_pnl"] = r_v
+                    # Trap #2: strictly flat-confirmed realized profit (NEVER High: wicks!)
+                    cur_seg["flat_realized_high_pnl"] = max(
+                        cur_seg["flat_realized_high_pnl"], max(0.0, r_v)
+                    )
+                if (
+                    "(CLOSED FLAT)" in body
+                    or "Re-entry Avg:" in body
+                    or "(Sub-poll flat round-trip)" in body
+                ):
+                    pre_r_tr = cur_seg["prev_trade_realized"]
+                    pre_pw = int(cur_seg["pos_wins"])
+                    pre_pl = int(cur_seg["pos_losses"])
+                    d_tr = _round_cents(r_v - pre_r_tr)
+                    if d_tr > 0.005:
+                        cur_seg["pos_wins"] += 1
+                    elif d_tr < -0.005:
+                        cur_seg["pos_losses"] += 1
+                    cur_seg["prev_trade_realized"] = r_v
+                    cur_seg["wins"] = max(cur_seg["wins"], cur_seg["pos_wins"])
+                    cur_seg["losses"] = max(cur_seg["losses"], cur_seg["pos_losses"])
+                    if is_fl_ev:
+                        cur_seg["last_flat_tr"] = {
+                            "ts_sec": line_ts_sec,
+                            "pre_realized": pre_r_tr,
+                            "pre_pos_wins": pre_pw,
+                            "pre_pos_losses": pre_pl,
+                            "wins_tracked_pos": (cur_seg["wins"] == cur_seg["pos_wins"]),
+                            "losses_tracked_pos": (
+                                cur_seg["losses"] == cur_seg["pos_losses"]
+                            ),
+                            "post_wins": int(cur_seg["wins"]),
+                            "post_losses": int(cur_seg["losses"]),
+                        }
+                    else:
+                        cur_seg["last_flat_tr"] = None
+                elif not is_fl_ev:
+                    cur_seg["last_flat_tr"] = None
+            continue
+
+        if cat == "POS_SETTLE" and cur_seg is not None:
+            m_ps = re.search(r"->\s*([+-]?\$[0-9,]+(?:\.[0-9]{2})?)\)", body)
+            r_ps = _parse_log_dollar_str(m_ps.group(1)) if m_ps else None
+            if r_ps is not None:
+                lf_tr = cur_seg.get("last_flat_tr")
+                if isinstance(lf_tr, dict):
+                    lf_ts = lf_tr.get("ts_sec")
+                    within_30s = (
+                        lf_ts is None
+                        or line_ts_sec is None
+                        or 0.0 <= float(line_ts_sec - lf_ts) <= 30.0
+                    )
+                    if within_30s:
+                        comb_d = _round_cents(r_ps - float(lf_tr["pre_realized"]))
+                        new_pw = int(lf_tr["pre_pos_wins"]) + (
+                            1 if comb_d > 0.005 else 0
+                        )
+                        new_pl = int(lf_tr["pre_pos_losses"]) + (
+                            1 if comb_d < -0.005 else 0
+                        )
+                        cur_seg["pos_wins"] = new_pw
+                        cur_seg["pos_losses"] = new_pl
+                        cur_seg["wins"] = (
+                            new_pw
+                            if lf_tr.get("wins_tracked_pos")
+                            else max(int(lf_tr.get("post_wins", 0)), new_pw)
+                        )
+                        cur_seg["losses"] = (
+                            new_pl
+                            if lf_tr.get("losses_tracked_pos")
+                            else max(int(lf_tr.get("post_losses", 0)), new_pl)
+                        )
+                    else:
+                        cur_seg["last_flat_tr"] = None
+                cur_seg["realized_pnl"] = r_ps
+                cur_seg["last_realized_pnl"] = r_ps
+                cur_seg["last_net_pnl"] = r_ps
+                cur_seg["last_open_pnl"] = 0.0
+                cur_seg["closed_flat"] = True
+                cur_seg["prev_trade_realized"] = r_ps
+                cur_seg["flat_realized_high_pnl"] = max(
+                    cur_seg["flat_realized_high_pnl"], max(0.0, r_ps)
+                )
+                cur_seg["low_pnl"] = min(cur_seg["low_pnl"], r_ps)
+            continue
+
+        if cat == "OFF_SESSION" and cur_seg is not None:
+            cur_seg["last_flat_tr"] = None
+            m_os = re.search(
+                r"->\s*(FLAT|FLIP)[^|]*\|[^|]*\|\s*FlatRealized\(checkpoint\):\s*([+-]?\$[0-9,]+(?:\.[0-9]{2})?)",
+                body,
+            )
+            if m_os:
+                end_st = m_os.group(1).upper()
+                r_os = _parse_log_dollar_str(m_os.group(2))
+                if r_os is not None:
+                    cur_seg["last_realized_pnl"] = r_os
+                    cur_seg["prev_trade_realized"] = r_os
+                    if end_st == "FLAT":
+                        cur_seg["realized_pnl"] = r_os
+                        cur_seg["last_net_pnl"] = r_os
+                        cur_seg["last_open_pnl"] = 0.0
+                        cur_seg["closed_flat"] = True
+                        cur_seg["flat_realized_high_pnl"] = max(
+                            cur_seg["flat_realized_high_pnl"], max(0.0, r_os)
+                        )
+                        cur_seg["high_pnl"] = max(cur_seg["high_pnl"], r_os)
+                        cur_seg["low_pnl"] = min(cur_seg["low_pnl"], r_os)
+            continue
+
+        if cat == "SESSION" and cur_seg is not None:
+            m_rt = re.search(
+                r"Reconciled\s+\d+\s+off-session round-trip trade\(s\).*?->\s*W:\s*(\d+)[^|]*\|\s*L:\s*(\d+)",
+                body,
+            )
+            if m_rt:
+                cur_seg["last_flat_tr"] = None
+                cur_seg["wins"] = max(cur_seg["wins"], int(m_rt.group(1)))
+                cur_seg["losses"] = max(cur_seg["losses"], int(m_rt.group(2)))
+                continue
+            m_ca = re.search(
+                r"Reconciled off-session closed trade activity\s*\(([+-]?\$[0-9,]+(?:\.[0-9]{2})?)\s*->\s*W:\s*(\d+)[^|]*\|\s*L:\s*(\d+)\)",
+                body,
+            )
+            if m_ca:
+                cur_seg["last_flat_tr"] = None
+                d_ca = _parse_log_dollar_str(m_ca.group(1)) or 0.0
+                if abs(cur_seg["realized_pnl"] - cur_seg["prev_trade_realized"]) < 0.005:
+                    nr_ca = _round_cents(cur_seg["realized_pnl"] + d_ca)
+                    cur_seg["realized_pnl"] = nr_ca
+                    cur_seg["last_realized_pnl"] = nr_ca
+                    cur_seg["last_net_pnl"] = nr_ca
+                    cur_seg["prev_trade_realized"] = nr_ca
+                cur_seg["closed_flat"] = True
+                cur_seg["last_open_pnl"] = 0.0
+                cur_seg["flat_realized_high_pnl"] = max(
+                    cur_seg["flat_realized_high_pnl"], max(0.0, cur_seg["realized_pnl"])
+                )
+                cur_seg["wins"] = max(cur_seg["wins"], int(m_ca.group(2)))
+                cur_seg["losses"] = max(cur_seg["losses"], int(m_ca.group(3)))
+                continue
+            m_sf = re.search(
+                r"Synced flat balance delta\s*\(([+-]?\$[0-9,]+(?:\.[0-9]{2})?)\)\s*on session resume",
+                body,
+            )
+            if m_sf:
+                d_sf = _parse_log_dollar_str(m_sf.group(1)) or 0.0
+                nr_sf = _round_cents(cur_seg["prev_trade_realized"] + d_sf)
+                cur_seg["realized_pnl"] = nr_sf
+                cur_seg["last_realized_pnl"] = nr_sf
+                cur_seg["last_net_pnl"] = nr_sf
+                cur_seg["prev_trade_realized"] = nr_sf
+                cur_seg["closed_flat"] = True
+                cur_seg["last_open_pnl"] = 0.0
+                cur_seg["flat_realized_high_pnl"] = max(
+                    cur_seg["flat_realized_high_pnl"], max(0.0, nr_sf)
+                )
+                continue
+
+        if cat in ("GUARDRAIL", "SESSION", "LOCKDOWN", "COOLDOWN"):
+            b_up_txt = body.upper()
+            if "COMMITTED FOR TODAY" in b_up_txt or "RULEBOOK IS COMMITTED FOR TODAY" in b_up_txt:
+                disc["committed_rulebook"] = True
+            if "DONE FOR TODAY" in b_up_txt and "ACTIVATED" in b_up_txt:
+                disc["done_for_today"] = True
+            if cat == "LOCKDOWN" and "WEEKLY" not in b_up_txt and "DONE FOR TODAY" not in b_up_txt:
+                disc["daily_stop_breached"] = True
+            if cat == "COOLDOWN":
+                if "OPEN PNL" in b_up_txt:
+                    disc["open_stop_triggered_count"] += 1
+                elif "CONSECUTIVE" in b_up_txt or "TILT" in b_up_txt:
+                    disc["tilt_cooldown_triggered_count"] += 1
+                elif "PACING" in b_up_txt:
+                    disc["pacing_gate_triggered_count"] += 1
+
+    # Pre-Flight-only log (no HUD anchor or restore) stays empty ('—')
+    if cur_seg is None and not closed_segs:
+        return None
+
+    seg_records = []
+    for s_idx, cs in enumerate(closed_segs):
+        seg_records.append(
+            {
+                "seg_id": f"bf_{date_str}_{s_idx + 1}",
+                "realized_pnl": _round_cents(cs["realized_pnl"]),
+                "flat_realized_high_pnl": max(
+                    0.0, _round_cents(cs["flat_realized_high_pnl"]), _round_cents(cs["realized_pnl"])
+                ),
+                "high_pnl": max(0.0, _round_cents(cs["high_pnl"]), _round_cents(cs["realized_pnl"])),
+                "low_pnl": min(0.0, _round_cents(cs["low_pnl"]), _round_cents(cs["realized_pnl"])),
+                "win_trades": max(0, int(cs["wins"])),
+                "loss_trades": max(0, int(cs["losses"])),
+                "provisional": False,
+                "merged_by_revert": bool(cs.get("merged_by_revert", False)),
+                "curve_pts": [],
+            }
+        )
+
+    off_v, cw_v, cl_v, pre_bhi, pre_dhi, pre_dlo, act_segs = _walk_unmerged_segments_list(
+        seg_records
+    )
+    if cur_seg is not None:
+        seg_real = _round_cents(
+            cur_seg["realized_pnl"]
+            if cur_seg["closed_flat"]
+            else cur_seg["last_realized_pnl"]
+        )
+        seg_net = _round_cents(
+            seg_real if cur_seg["closed_flat"] else cur_seg["last_net_pnl"]
+        )
+        seg_fhi = max(
+            0.0,
+            _round_cents(cur_seg["flat_realized_high_pnl"]),
+            seg_real if cur_seg["closed_flat"] else 0.0,
+        )
+        closed_flat_end = bool(cur_seg["closed_flat"])
+        last_open_end = 0.0 if closed_flat_end else _round_cents(cur_seg["last_open_pnl"])
+        end_eq = _round_cents(cur_seg["start_eq"] + seg_net + cur_seg["cash_flow"])
+        seg_w = max(0, int(cur_seg["wins"]))
+        seg_l = max(0, int(cur_seg["losses"]))
+        seg_hi = max(seg_fhi, _round_cents(cur_seg["high_pnl"]))
+        seg_lo = min(0.0, seg_net, _round_cents(cur_seg["low_pnl"]))
+    else:
+        seg_real = 0.0
+        seg_net = 0.0
+        seg_fhi = 0.0
+        closed_flat_end = True
+        last_open_end = 0.0
+        end_eq = None
+        seg_w = 0
+        seg_l = 0
+        seg_hi = 0.0
+        seg_lo = 0.0
+
+    true_real = _round_cents(off_v + seg_real)
+    true_net = _round_cents(off_v + seg_net)
+    day_bhi = max(
+        0.0,
+        pre_bhi,
+        _round_cents(off_v + seg_fhi),
+        true_real if closed_flat_end else 0.0,
+    )
+    day_hi = max(day_bhi, pre_dhi, _round_cents(off_v + seg_hi))
+    day_lo = min(0.0, pre_dlo, true_net, _round_cents(off_v + seg_lo))
+    tot_w = cw_v + seg_w
+    tot_l = cl_v + seg_l
+    disc["walked_away_green"] = bool(
+        disc.get("done_for_today", False)
+        and closed_flat_end
+        and true_real > 0.0
+        and not disc.get("daily_stop_breached", False)
+    )
+
+    return {
+        "date": str(date_str)[:10],
+        "week_start": get_week_start_str(date_str),
+        "parsed_net_pnl": true_net,
+        "parsed_realized_pnl": true_real,
+        "last_open_pnl": last_open_end,
+        "closed_flat": closed_flat_end,
+        "flat_realized_high_pnl": day_bhi,
+        "true_high_pnl": day_hi,
+        "true_low_pnl": day_lo,
+        "win_trades": tot_w,
+        "loss_trades": tot_l,
+        "rezero_count": len(act_segs),
+        "closed_segments": seg_records,
+        "discipline": disc,
+        "first_seen_et": first_ts_et or "09:30:00",
+        "last_updated_et": last_ts_et or "16:00:00",
+        "first_raw_open_eq": first_raw_open_eq,
+        "first_aligned_open_eq": first_aligned_open_eq,
+        "first_open_has_ignored": bool(first_open_has_ignored),
+        "any_ignored_swings": bool(any_ignored_swings),
+        "end_eq": end_eq,
+        "day_cash_flow": day_cash_flow,
+        "ambiguous_multi_acct": bool(ambiguous_multi_acct),
+        "rezero_gap_warn": bool(rezero_gap_warn),
+        "warning_badge": "",
+        "warning_detail": "",
+        "unlogged_gap": 0.0,
+    }
+
+
+def scan_archived_logs_for_backfill(s_key, cfg=None, today_str=None):
+    """Scans `~/enforcer_logs/enforcer_log_YYYY-MM-DD.txt` (excluding `sanitized/`
+    and `>= eff_today`) for unsaved trading days belonging to `s_key`:
+    - Finalizes any pending prior `account_sessions[s_key]` first (`B2`) so live
+      state takes precedence and becomes immutable.
+    - Never returns already-saved ledger days (`live` or `log_backfill`) or
+      current-week `days_mirror` days as editable candidates.
+    - Computes Trap #3 next-session opening baseline continuity badges (using both
+      archived logs and today's `LOG_PATH` opening baseline)."""
+    c = cfg if isinstance(cfg, dict) else config
+    eff_today = str(today_str or active_session_date or get_today_str())[:10]
+    wk_now = get_week_start_str(eff_today)
+    empty_res = {
+        "eff_today": eff_today,
+        "week_start": wk_now,
+        "candidates": [],
+        "already_saved_count": 0,
+        "already_saved_week_count": 0,
+    }
+    if not s_key or _is_demo_session_key(s_key):
+        return empty_res
+
+    tgt_broker, tgt_acct_id = _split_session_key(s_key)
+    if not tgt_broker or tgt_broker == "DEMO":
+        return empty_res
+    friendly_acct_lbl, tgt_valid_l4 = resolve_friendly_account_display(
+        tgt_broker, tgt_acct_id, cfg=c, privacy_mode=False
+    )
+
+    # Snapshot config dicts under _config_io_lock so background worker never races save_session_state()
+    with _config_io_lock:
+        raw_svd_s = (c.get("account_sessions") or {}).get(str(s_key))
+        svd_s = json.loads(json.dumps(raw_svd_s)) if isinstance(raw_svd_s, dict) else None
+        cached_accts = list(
+            c.get("brokers", {}).get(tgt_broker, {}).get("cached_accounts") or []
+        )
+        sess_for_bk = [
+            str(k)
+            for k in list((c.get("account_sessions") or {}).keys())
+            if str(k).upper().startswith(f"{tgt_broker}_")
+        ]
+        wg = get_weekly_guard_entry(s_key, cfg=c)
+
+    # B2: Finalize any unfinalized prior live session for s_key BEFORE scanning logs
+    try:
+        if isinstance(svd_s, dict):
+            sd_prev = str(svd_s.get("session_date") or "")[:10]
+            if (
+                len(sd_prev) == 10
+                and sd_prev < eff_today
+                and float(svd_s.get("start_equity") or 0.0) > 0.0
+            ):
+                finalize_prior_session_to_ledger(
+                    s_key, svd_s, flush_disk=True
+                )
+    except Exception:
+        pass
+
+    default_single_acct = bool(len(cached_accts) <= 1 and len(sess_for_bk) <= 1)
+
+    existing_days = get_account_ledger_days_snapshot(s_key)
+    already_saved = set(str(k)[:10] for k in existing_days.keys())
+    if wg.get("week_start") == wk_now and isinstance(wg.get("days_mirror"), dict):
+        for mk in wg["days_mirror"].keys():
+            mk_s = str(mk)[:10]
+            if wk_now <= mk_s < eff_today:
+                already_saved.add(mk_s)
+
+    cutoff_dt = datetime.strptime(eff_today, "%Y-%m-%d").date() - timedelta(
+        days=LOG_RETENTION_DAYS
+    )
+    cutoff_str = cutoff_dt.strftime("%Y-%m-%d")
+
+    date_to_path = {}
+    if os.path.isdir(LOG_ARCHIVE_DIR):
+        try:
+            for fname in sorted(os.listdir(LOG_ARCHIVE_DIR)):
+                m_f = _ARCHIVED_LOG_FNAME_RE.match(fname)
+                if not m_f:
+                    continue
+                d_s = m_f.group(1)
+                if d_s < cutoff_str or d_s >= eff_today:
+                    continue
+                f_full = os.path.join(LOG_ARCHIVE_DIR, fname)
+                if os.path.isfile(f_full):
+                    date_to_path[d_s] = f_full
+        except Exception:
+            pass
+
+    # Inspect LOG_PATH strictly for (a) today's opening baseline reference for Trap #3
+    # OR (b) an unarchived prior-day log strictly older than eff_today (B5)
+    today_open_ref = None
+    if os.path.isfile(LOG_PATH):
+        try:
+            with open(LOG_PATH, "r", encoding="utf-8", errors="replace") as lf:
+                first_hdr = lf.readline()
+            m_hd = re.search(r"DATE:\s*(\d{4}-\d{2}-\d{2})", first_hdr or "")
+            if m_hd:
+                lp_date = m_hd.group(1)
+                if lp_date == eff_today:
+                    today_open_ref = _parse_single_daily_log_for_backfill(
+                        LOG_PATH,
+                        eff_today,
+                        tgt_broker,
+                        tgt_valid_l4,
+                        default_single_acct=default_single_acct,
+                    )
+                elif cutoff_str <= lp_date < eff_today and lp_date not in date_to_path:
+                    date_to_path[lp_date] = LOG_PATH
+        except Exception:
+            pass
+
+    parsed_by_date = {}
+    for d_s, p_full in sorted(date_to_path.items()):
+        p_rec = _parse_single_daily_log_for_backfill(
+            p_full,
+            d_s,
+            tgt_broker,
+            tgt_valid_l4,
+            default_single_acct=default_single_acct,
+        )
+        if isinstance(p_rec, dict):
+            parsed_by_date[d_s] = p_rec
+
+    # Build chronological opening-baseline lookup across parsed days + today's LOG_PATH
+    open_refs = []
+    for d_s in sorted(parsed_by_date.keys()):
+        pr = parsed_by_date[d_s]
+        if pr.get("first_raw_open_eq") is not None:
+            open_refs.append((d_s, pr))
+    if isinstance(today_open_ref, dict) and today_open_ref.get("first_raw_open_eq") is not None:
+        open_refs.append((eff_today, today_open_ref))
+
+    candidates = []
+    saved_prior_cnt = len([d for d in already_saved if d < eff_today])
+    saved_wk_cnt = len([d for d in already_saved if wk_now <= d < eff_today])
+
+    for idx_d, d_s in enumerate(sorted(parsed_by_date.keys())):
+        if d_s in already_saved:
+            continue
+        pr = parsed_by_date[d_s]
+        next_ref = None
+        for ref_d, ref_obj in open_refs:
+            if ref_d > d_s:
+                next_ref = (ref_d, ref_obj)
+                break
+
+        badges = []
+        details = []
+        if pr["ambiguous_multi_acct"]:
+            badges.append("⚠ Multi-account log — verify account")
+            details.append(
+                "Pre-v0.9.95 log had multiple brokerage accounts without an explicit ...last4 tag. "
+                f"Confirm this session belongs to {friendly_acct_lbl} before checking."
+            )
+        if not pr["closed_flat"]:
+            badges.append(
+                f"⚠ Closed holding trade (Open {format_dollar(pr['last_open_pnl'])})"
+            )
+            details.append(
+                "Enforcer closed while a non-ignored position was still open. Adjust Net PnL ($) if the trade closed at a different price."
+            )
+        elif (
+            next_ref is not None
+            and pr.get("end_eq") is not None
+            and not pr["any_ignored_swings"]
+            and not next_ref[1].get("first_open_has_ignored", False)
+        ):
+            nx_d, nx_obj = next_ref
+            raw_op = float(nx_obj["first_raw_open_eq"])
+            ali_op = nx_obj.get("first_aligned_open_eq")
+            gap_raw = _round_cents(raw_op - float(pr["end_eq"]))
+            if ali_op is not None:
+                gap_ali = _round_cents(float(ali_op) - float(pr["end_eq"]))
+                best_gap = gap_raw if abs(gap_raw) <= abs(gap_ali) else gap_ali
+            else:
+                best_gap = gap_raw
+            if abs(best_gap) >= 1.00:
+                try:
+                    d_apart = (
+                        datetime.strptime(nx_d, "%Y-%m-%d").date()
+                        - datetime.strptime(d_s, "%Y-%m-%d").date()
+                    ).days
+                except Exception:
+                    d_apart = 1
+                nx_short = nx_d[5:].replace("-", "/")
+                when_lbl = (
+                    f"next session ({nx_short})"
+                    if d_apart > 1
+                    else f"next morning ({nx_short})"
+                )
+                pr["unlogged_gap"] = best_gap
+                badges.append(
+                    f"⚠ Unlogged late/AH change ({format_dollar(best_gap)} vs {when_lbl})"
+                )
+                details.append(
+                    f"Logged session ended flat, but {when_lbl}'s opening baseline differed by "
+                    f"{format_dollar(best_gap)} (e.g. trades taken after Enforcer was closed, or a cash/fee adjustment)."
+                )
+        if pr["rezero_gap_warn"]:
+            badges.append("⚠ Mid-day Re-Zero gap")
+            details.append(
+                "A mid-day Re-Zero baseline differed from the prior flat close; verify total day Net PnL ($)."
+            )
+
+        pr["warning_badge"] = " · ".join(badges)
+        pr["warning_detail"] = "\n".join(details)
+        pr["is_current_week"] = bool(wk_now <= d_s < eff_today)
+        candidates.append(pr)
+
+    candidates.sort(key=lambda r: r["date"], reverse=True)
+    return {
+        "eff_today": eff_today,
+        "week_start": wk_now,
+        "candidates": candidates,
+        "already_saved_count": saved_prior_cnt,
+        "already_saved_week_count": saved_wk_cnt,
+    }
+
+
+def build_backfill_overlay_days(selected_rows):
+    """Builds a balance-free `{date_str: day_rec}` overlay dict from selected
+    `(cand_dict, final_net_pnl)` pairs, enforcing B1 (`flat_realized_high_pnl`
+    never drops below `parsed_flat_realized_high_pnl` when edited downward)."""
+    overlay = {}
+    for cand, final_val in selected_rows or ():
+        if not isinstance(cand, dict):
+            continue
+        d_s = str(cand.get("date") or "")[:10]
+        if len(d_s) != 10:
+            continue
+        f_pnl = _round_cents(float(final_val or 0.0))
+        parsed_fhi = max(
+            0.0, _round_cents(float(cand.get("flat_realized_high_pnl", 0.0) or 0.0))
+        )
+        # B1: Always preserve confirmed flat intraday peak even if Net PnL is edited down
+        eff_fhi = max(0.0, parsed_fhi, f_pnl)
+        eff_hi = max(
+            eff_fhi, _round_cents(float(cand.get("true_high_pnl", 0.0) or 0.0))
+        )
+        eff_lo = min(
+            0.0, f_pnl, _round_cents(float(cand.get("true_low_pnl", 0.0) or 0.0))
+        )
+        overlay[d_s] = {
+            "date": d_s,
+            "week_start": get_week_start_str(d_s),
+            "source": "log_backfill",
+            "true_realized_pnl": f_pnl,
+            "true_net_pnl": f_pnl,
+            "last_open_pnl": 0.0,
+            "closed_flat": True,
+            "flat_realized_high_pnl": eff_fhi,
+            "true_high_pnl": eff_hi,
+            "true_low_pnl": eff_lo,
+            "max_giveback_pnl": _round_cents(f_pnl - eff_hi) if eff_hi > 0.0 else 0.0,
+            "win_trades": max(0, int(cand.get("win_trades", 0) or 0)),
+            "loss_trades": max(0, int(cand.get("loss_trades", 0) or 0)),
+            "closed_segments": list(cand.get("closed_segments") or []),
+            "discipline": dict(
+                cand.get("discipline") or _default_ledger_discipline_dict()
+            ),
+            "pnl_curve_compact": [],
+            "first_seen_et": str(cand.get("first_seen_et") or "09:30:00"),
+            "last_updated_et": str(cand.get("last_updated_et") or "16:00:00"),
+            "parsed_log_net_pnl": _round_cents(
+                float(cand.get("parsed_net_pnl", 0.0) or 0.0)
+            ),
+            "user_adjusted_on_import": bool(
+                abs(f_pnl - float(cand.get("parsed_net_pnl", 0.0) or 0.0)) > 0.005
+            ),
+        }
+    return overlay
+
+
+def commit_backfilled_ledger_days(s_key, selected_rows, cfg=None, today_str=None):
+    """Atomically persists one-time backfilled days into `enforcer_daily_ledger.json`
+    (`source='log_backfill'`, permanently immutable once saved), syncs `weekly_guard`,
+    and pre-latches calm `WEEKLY_CARRYOVER` BEFORE releasing to `data_loop` (`B3`)."""
+    global pending_weekly_carry_entry, is_locked_down, active_breach_source
+    global daily_breach_settings_prompted
+    c = cfg if isinstance(cfg, dict) else config
+    eff_today = str(today_str or active_session_date or get_today_str())[:10]
+    wk_now = get_week_start_str(eff_today)
+    if not s_key or _is_demo_session_key(s_key):
+        return (False, 0, "Backfill is only available for real brokerage accounts.")
+
+    overlay = build_backfill_overlay_days(selected_rows)
+    overlay = {dk: dv for dk, dv in overlay.items() if dk < eff_today}
+    if not overlay:
+        return (False, 0, "Select at least one historical log day to import.")
+
+    wg_pre = get_weekly_guard_entry(s_key, cfg=c)
+    mirror_dates = set()
+    if wg_pre.get("week_start") == wk_now and isinstance(wg_pre.get("days_mirror"), dict):
+        mirror_dates = {
+            str(mk)[:10]
+            for mk in wg_pre["days_mirror"].keys()
+            if wk_now <= str(mk)[:10] < eff_today
+        }
+
+    # B3: Project post-import snapshot and pre-latch calm WEEKLY_CARRYOVER BEFORE writing ledger
+    old_snap = get_live_weekly_status_snapshot(cfg=c, s_key=s_key, today_str=eff_today)
+    proj_snap = get_live_weekly_status_snapshot(
+        cfg=c, s_key=s_key, today_str=eff_today, overlay_days=overlay
+    )
+    live_hud_sk = (
+        get_session_key(
+            getattr(active_adapter, "name", ""),
+            getattr(active_adapter, "account_id", ""),
+        )
+        if (active_adapter is not None and getattr(active_adapter, "account_id", ""))
+        else ""
+    )
+    is_live_hud_acct = bool(live_hud_sk and str(live_hud_sk) == str(s_key))
+    needs_breach_latch = bool(
+        proj_snap.get("enabled")
+        and proj_snap.get("is_weekly_breached")
+        and not old_snap.get("is_weekly_breached")
+    )
+    needs_calm_carry = bool(is_live_hud_acct and needs_breach_latch)
+    prev_carry_flag = pending_weekly_carry_entry
+    prev_ld_state = (
+        bool(is_locked_down),
+        str(active_breach_source or ""),
+        bool(daily_breach_settings_prompted),
+    )
+    if needs_calm_carry:
+        is_locked_down = True
+        active_breach_source = (
+            "DONE_RESTORE" if done_for_today else "WEEKLY_CARRYOVER"
+        )
+        daily_breach_settings_prompted = True
+        pending_weekly_carry_entry = str(s_key)
+
+    def _rollback_calm_prelatch():
+        global pending_weekly_carry_entry, is_locked_down, active_breach_source
+        global daily_breach_settings_prompted
+        if needs_calm_carry:
+            pending_weekly_carry_entry = prev_carry_flag
+            (
+                is_locked_down,
+                active_breach_source,
+                daily_breach_settings_prompted,
+            ) = prev_ld_state
+
+    p_logs = []
+    written_dates = []
+    saved_ok = False
+    try:
+        with _ledger_io_lock:
+            days_d, is_demo, p_logs = _get_ledger_acct_days_unlocked(
+                s_key, create=True
+            )
+            if days_d is None or is_demo:
+                _rollback_calm_prelatch()
+                return (False, 0, "Unable to open daily ledger for account.")
+            now_ep_bf = round(time.time(), 2)
+            for d_s, ov in sorted(overlay.items()):
+                if d_s in days_d or d_s in mirror_dates or d_s >= eff_today:
+                    continue
+                rec = _ensure_day_record_unlocked(days_d, d_s)
+                rec.update(ov)
+                rec["last_updated_epoch"] = now_ep_bf
+                written_dates.append(d_s)
+            if written_dates and isinstance(_daily_ledger_cache, dict):
+                saved_ok = _save_daily_ledger_to_disk_unlocked(
+                    _daily_ledger_cache, ref_today_str=eff_today
+                )
+                if not saved_ok:
+                    for d_rm in written_dates:
+                        days_d.pop(d_rm, None)
+                    written_dates.clear()
+    except Exception as exc_bf:
+        _rollback_calm_prelatch()
+        return (False, 0, f"Failed saving daily ledger ({type(exc_bf).__name__}).")
+
+    _flush_pending_ledger_logs(p_logs)
+    if not written_dates:
+        _rollback_calm_prelatch()
+        return (False, 0, "Selected day(s) were already saved and locked.")
+
+    sync_weekly_guard_checkpoint(
+        s_key,
+        today_str=eff_today,
+        cfg=c,
+        mark_breached=needs_breach_latch,
+        breach_wtd_pnl=(
+            proj_snap.get("wtd_net_pnl") if needs_breach_latch else None
+        ),
+        mark_warn_fired=bool(needs_breach_latch or proj_snap.get("is_weekly_warn")),
+        mark_breach_pushed=needs_breach_latch,
+        persist=True,
+    )
+    if needs_calm_carry:
+        _wake_data_loop()
+        log_event(
+            "GUARDRAIL",
+            f"[WEEKLY] Calm Weekly Breach Carryover armed after log backfill on "
+            f"{_format_acct_mask_for_log(s_key)} "
+            f"(WTD={format_dollar(proj_snap.get('wtd_net_pnl', 0.0))} vs "
+            f"Stop={format_dollar(proj_snap.get('stop_wtd_pnl', 0.0))}; zero OS lock).",
+        )
+
+    wk_written = [d for d in written_dates if wk_now <= d < eff_today]
+    adj_cnt = sum(1 for d in written_dates if overlay[d].get("user_adjusted_on_import"))
+    log_event(
+        "GUARDRAIL",
+        f"[WEEKLY] Backfilled {len(written_dates)} historical log day(s) into daily ledger on "
+        f"{_format_acct_mask_for_log(s_key)} "
+        f"(CurrentWeek={len(wk_written)}, AdjustedOnImport={adj_cnt}, "
+        f"NewWTD={format_dollar(proj_snap.get('wtd_net_pnl', 0.0))}).",
+    )
+    return (True, len(written_dates), "")
+
+
 def _get_valid_baseline_archive(s_key=None, today_str=None):
     """Returns `_baseline_archive` only when it belongs to today and `(s_key)`
     on a live broker (never DEMO) with a positive `orig_start_equity`."""
@@ -8776,7 +12179,7 @@ def restore_account_session(broker_name, account_id, log_restore=False):
     global _last_fresh_poll_info, _feed_degrade_streak, _feed_wake_resync_until_fresh
     global done_for_today, committed_for_today
     global win_trades, loss_trades, prev_flat_realized_pnl
-    global _last_round_trip_close_ts, _pending_subpoll_consec_reason
+    global _last_round_trip_close_ts, _pending_subpoll_consec_reason, _last_flat_rt_score_ctx
     global settled_realized_pnl, flat_desync_streak
     global in_trade_desync_streak, pending_scale_out_tol
     global current_upside_tier, first_poll_of_launch, _launch_fee_drift_checked, _launch_live_sync_deferred
@@ -8792,11 +12195,19 @@ def restore_account_session(broker_name, account_id, log_restore=False):
     global active_session_date
     global _baseline_archive, _pending_reanchor_curve_seed, _manual_reanchor_pending
     global pending_baseline_revert, pending_baseline_revert_done_today
+    global active_seg_id, seg_flat_realized_high_pnl, net_at_rth_open, net_at_rth_close
+    global _pre_rezero_seg_snap, _pending_seg_flat_high_cand
 
     _baseline_archive = None
     _pending_reanchor_curve_seed = None
     pending_baseline_revert = None
     pending_baseline_revert_done_today = False
+    active_seg_id = ""
+    seg_flat_realized_high_pnl = 0.0
+    _pending_seg_flat_high_cand = None
+    net_at_rth_open = None
+    net_at_rth_close = None
+    _pre_rezero_seg_snap = None
     _launch_fee_drift_checked = False
     _launch_live_sync_deferred = False
     _launch_grace_pending = True
@@ -8837,6 +12248,7 @@ def restore_account_session(broker_name, account_id, log_restore=False):
     pending_scale_out_tol = 0.0
     _last_round_trip_close_ts = 0.0
     _pending_subpoll_consec_reason = None
+    _last_flat_rt_score_ctx = None
     today_str = get_today_str()
     active_session_date = today_str
     s_key = get_session_key(broker_name, account_id)
@@ -8850,6 +12262,14 @@ def restore_account_session(broker_name, account_id, log_restore=False):
     if s_key and s_key in acct_sessions:
         s_data = acct_sessions[s_key]
         s_start = s_data.get("start_equity")
+        if (
+            str(broker_name).upper() != "DEMO"
+            and isinstance(s_data, dict)
+            and s_data.get("session_date")
+            and str(s_data.get("session_date"))[:10] < today_str
+        ):
+            finalize_prior_session_to_ledger(s_key, s_data, flush_disk=True)
+            sync_weekly_guard_checkpoint(s_key, today_str=today_str, persist=False)
         if (
             s_data.get("session_date") == today_str
             and s_start is not None
@@ -8925,7 +12345,8 @@ def restore_account_session(broker_name, account_id, log_restore=False):
                 raw_bsrc = str(s_data.get("breach_source") or "").strip().upper()
                 active_breach_source = (
                     raw_bsrc
-                    if raw_bsrc in ("LIVE", "OFF_SESSION", "DONE_RESTORE")
+                    if raw_bsrc
+                    in ("LIVE", "OFF_SESSION", "DONE_RESTORE", "WEEKLY_CARRYOVER")
                     else "LIVE"
                 )
                 raw_btrig = s_data.get("breach_trigger_net_pnl")
@@ -8994,10 +12415,28 @@ def restore_account_session(broker_name, account_id, log_restore=False):
             _load_pnl_curve_for_session(
                 s_key, today_str, s_data.get("pnl_curve")
             )
+            active_seg_id = str(s_data.get("seg_id") or "").strip() or _generate_segment_id()
             prev_flat_realized_pnl = round(last_flat_equity - start_equity, 2)
             settled_realized_pnl = prev_flat_realized_pnl
+            seg_flat_realized_high_pnl = max(
+                0.0,
+                _round_cents(float(s_data.get("seg_flat_realized_high_pnl", 0.0) or 0.0)),
+                prev_flat_realized_pnl if _restored_session_was_flat else 0.0,
+            )
+            net_at_rth_open = (
+                _round_cents(float(s_data["net_at_rth_open"]))
+                if s_data.get("net_at_rth_open") is not None
+                else None
+            )
+            net_at_rth_close = (
+                _round_cents(float(s_data["net_at_rth_close"]))
+                if s_data.get("net_at_rth_close") is not None
+                else None
+            )
             _last_round_trip_close_ts = 0.0
             _pending_subpoll_consec_reason = None
+            _last_flat_rt_score_ctx = None
+            _reset_open_wave_state(cold_launch=True)
             if (
                 "win_trades" not in s_data
                 and win_trades == 0
@@ -9007,6 +12446,23 @@ def restore_account_session(broker_name, account_id, log_restore=False):
                 bw, bl, _ = backfill_trades_from_today_log(broker_name)
                 if bw > 0 or bl > 0:
                     win_trades, loss_trades = bw, bl
+            _pre_rezero_seg_snap = {
+                "s_key": s_key,
+                "session_date": today_str,
+                "seg_id": active_seg_id,
+                "start_equity": start_equity,
+                "last_flat_equity": last_flat_equity,
+                "max_equity": max_equity,
+                "seg_flat_realized_high_pnl": seg_flat_realized_high_pnl,
+                "daily_max_equity": daily_max_equity,
+                "daily_min_equity": daily_min_equity,
+                "win_trades": win_trades,
+                "loss_trades": loss_trades,
+                "has_reset_at_open": has_reset_at_open,
+                "has_reset_at_close": has_reset_at_close,
+                "anchor_cash_flow": anchor_cash_flow,
+                "ignored_positions": json.loads(json.dumps(ignored_positions or {})),
+            }
             current_upside_tier = compute_upside_tier(
                 is_rth(), round(max_equity - start_equity, 2), config
             )
@@ -9017,6 +12473,26 @@ def restore_account_session(broker_name, account_id, log_restore=False):
                     if ignored_positions
                     else ""
                 )
+                lock_tags = []
+                if is_locked_down:
+                    lock_tags.append(
+                        f"LockedDown({active_breach_source or 'LIVE'})"
+                    )
+                if done_for_today:
+                    lock_tags.append("DoneToday")
+                if committed_for_today:
+                    lock_tags.append("CommitToday")
+                if str(broker_name).upper() != "DEMO" and is_weekly_limit_committed(
+                    config,
+                    broker_name=broker_name,
+                    account_id=account_id,
+                    today_override=today_str,
+                ):
+                    lock_tags.append("CommitWeek")
+                locks_note = (
+                    f" | Locks=[{','.join(lock_tags)}]" if lock_tags else ""
+                )
+                acct_sfx = _format_session_acct_suffix(broker_name, account_id)
                 _, st_pnl, _, tier_short, _, _ = describe_active_floor(config)
                 log_event(
                     "SESSION",
@@ -9027,7 +12503,7 @@ def restore_account_session(broker_name, account_id, log_restore=False):
                     f"SessionHighPnL={format_dollar(daily_max_equity - start_equity)} | "
                     f"SessionLowPnL={format_dollar(daily_min_equity - start_equity)} | "
                     f"ActiveStop={format_dollar(st_pnl)} ({tier_short}) | "
-                    f"{format_trades_wl_inline(win_trades, loss_trades)}{ig_note}"
+                    f"{format_trades_wl_inline(win_trades, loss_trades)}{acct_sfx}{ig_note}{locks_note}"
                 )
             return True
 
@@ -9070,6 +12546,8 @@ def restore_account_session(broker_name, account_id, log_restore=False):
         settled_realized_pnl = prev_flat_realized_pnl
         _last_round_trip_close_ts = 0.0
         _pending_subpoll_consec_reason = None
+        _last_flat_rt_score_ctx = None
+        _reset_open_wave_state(cold_launch=True)
         if win_trades == 0 and loss_trades == 0:
             bw, bl, _ = backfill_trades_from_today_log(broker_name)
             if bw > 0 or bl > 0:
@@ -9079,6 +12557,26 @@ def restore_account_session(broker_name, account_id, log_restore=False):
         )
         first_poll_of_launch = True
         if log_restore:
+            leg_lock_tags = []
+            if is_locked_down:
+                leg_lock_tags.append(
+                    f"LockedDown({active_breach_source or 'LIVE'})"
+                )
+            if done_for_today:
+                leg_lock_tags.append("DoneToday")
+            if committed_for_today:
+                leg_lock_tags.append("CommitToday")
+            if str(broker_name).upper() != "DEMO" and is_weekly_limit_committed(
+                config,
+                broker_name=broker_name,
+                account_id=account_id,
+                today_override=today_str,
+            ):
+                leg_lock_tags.append("CommitWeek")
+            leg_locks_note = (
+                f" | Locks=[{','.join(leg_lock_tags)}]" if leg_lock_tags else ""
+            )
+            acct_sfx_leg = _format_session_acct_suffix(broker_name, account_id)
             _, st_pnl, _, tier_short, _, _ = describe_active_floor(config)
             log_event(
                 "SESSION",
@@ -9089,7 +12587,7 @@ def restore_account_session(broker_name, account_id, log_restore=False):
                 f"SessionHighPnL={format_dollar(daily_max_equity - start_equity)} | "
                 f"SessionLowPnL={format_dollar(daily_min_equity - start_equity)} | "
                 f"ActiveStop={format_dollar(st_pnl)} ({tier_short}) | "
-                f"{format_trades_wl_inline(win_trades, loss_trades)}"
+                f"{format_trades_wl_inline(win_trades, loss_trades)}{acct_sfx_leg}{leg_locks_note}"
             )
         return True
 
@@ -9115,6 +12613,8 @@ def restore_account_session(broker_name, account_id, log_restore=False):
     settled_realized_pnl = None
     _last_round_trip_close_ts = 0.0
     _pending_subpoll_consec_reason = None
+    _last_flat_rt_score_ctx = None
+    _reset_open_wave_state(cold_launch=True)
     current_upside_tier = 1
     first_poll_of_launch = True
     return False
@@ -9182,8 +12682,10 @@ def load_config(log_restore=False):
                 saved.pop("version_count_default_off_migrated", None)
                 saved_brokers = saved.pop("brokers", {})
                 saved_sessions = saved.pop("account_sessions", {})
+                saved_weekly_guard = saved.pop("weekly_guard", {})
                 saved_user_defs = saved.pop("user_defaults", {})
                 saved_profiles = saved.pop("rule_profiles", {})
+                saved.pop("lock_weekly_until_monday", None)
                 config.update(saved)
                 if str(config.get("active_broker", "")).upper() not in (
                     "SCHWAB",
@@ -9202,7 +12704,29 @@ def load_config(log_restore=False):
                             if not str(k).startswith("DEMO_")
                         }
                     )
+                clean_wg = {}
+                if isinstance(saved_weekly_guard, dict):
+                    for w_k, w_v in saved_weekly_guard.items():
+                        if _is_demo_session_key(w_k):
+                            continue
+                        san_wg = _sanitize_weekly_guard_entry(w_v)
+                        if san_wg is not None:
+                            clean_wg[str(w_k)] = san_wg
+                config["weekly_guard"] = clean_wg
                 if isinstance(saved_user_defs, dict):
+                    saved_user_defs.pop("lock_weekly_until_monday", None)
+                    if "weekly_loss_mode" in saved_user_defs:
+                        saved_user_defs["weekly_loss_mode"] = _normalize_weekly_loss_mode(
+                            saved_user_defs.get("weekly_loss_mode")
+                        )
+                    if "weekly_max_loss" in saved_user_defs:
+                        saved_user_defs["weekly_max_loss"] = _clamp_weekly_dollar(
+                            saved_user_defs.get("weekly_max_loss"), 3000.0
+                        )
+                    if "weekly_warn_loss" in saved_user_defs:
+                        saved_user_defs["weekly_warn_loss"] = _clamp_weekly_dollar(
+                            saved_user_defs.get("weekly_warn_loss"), 2000.0
+                        )
                     if (
                         "share_anonymous_version_count" in saved_user_defs
                         or "version_count_default_off_migrated" in saved_user_defs
@@ -9277,6 +12801,21 @@ def load_config(log_restore=False):
                 config["confirm_quit_during_lockout"] = bool(
                     config.get("confirm_quit_during_lockout", True)
                 )
+                config["enable_weekly_loss_limit"] = bool(
+                    config.get("enable_weekly_loss_limit", False)
+                )
+                config["weekly_loss_mode"] = _normalize_weekly_loss_mode(
+                    config.get("weekly_loss_mode", "net")
+                )
+                config["weekly_max_loss"] = _clamp_weekly_dollar(
+                    config.get("weekly_max_loss", 3000.0), 3000.0
+                )
+                config["enable_weekly_warn"] = bool(
+                    config.get("enable_weekly_warn", True)
+                )
+                config["weekly_warn_loss"] = _clamp_weekly_dollar(
+                    config.get("weekly_warn_loss", 2000.0), 2000.0
+                )
                 _is_existing_user_install = bool(
                     any(
                         str(config["brokers"].get(b, {}).get("app_key", "")).strip()
@@ -9328,6 +12867,18 @@ def load_config(log_restore=False):
             )
 
         today_str = get_today_str()
+        if isinstance(config.get("account_sessions"), dict):
+            for _sk_lz, _sv_lz in list(config["account_sessions"].items()):
+                if (
+                    not _is_demo_session_key(_sk_lz)
+                    and isinstance(_sv_lz, dict)
+                    and _sv_lz.get("session_date")
+                    and str(_sv_lz.get("session_date"))[:10] < today_str
+                ):
+                    try:
+                        finalize_prior_session_to_ledger(_sk_lz, _sv_lz, flush_disk=True)
+                    except Exception:
+                        pass
         c_broker = str(config.get("committed_broker", "") or "").upper()
         if c_broker == "DEMO":
             config.pop("committed_session_date", None)
@@ -9362,7 +12913,7 @@ def load_config(log_restore=False):
     )
 
 
-def save_config(new_cfg=None):
+def save_config(new_cfg=None, _allow_clear_weekly_keys=None):
     global config, _config_load_corrupt, _config_loaded_once, _last_real_broker
     vol_to_bake = DEFAULT_ALARM_VOLUME_PCT
     with _config_io_lock:
@@ -9381,6 +12932,32 @@ def save_config(new_cfg=None):
         cfg_copy["confirm_quit_during_lockout"] = bool(
             cfg_copy.get("confirm_quit_during_lockout", True)
         )
+        cfg_copy["enable_weekly_loss_limit"] = bool(
+            cfg_copy.get("enable_weekly_loss_limit", False)
+        )
+        cfg_copy["weekly_loss_mode"] = _normalize_weekly_loss_mode(
+            cfg_copy.get("weekly_loss_mode", "net")
+        )
+        cfg_copy["weekly_max_loss"] = _clamp_weekly_dollar(
+            cfg_copy.get("weekly_max_loss", 3000.0), 3000.0
+        )
+        cfg_copy["enable_weekly_warn"] = bool(
+            cfg_copy.get("enable_weekly_warn", True)
+        )
+        cfg_copy["weekly_warn_loss"] = _clamp_weekly_dollar(
+            cfg_copy.get("weekly_warn_loss", 2000.0), 2000.0
+        )
+        cfg_copy.pop("lock_weekly_until_monday", None)
+        eff_clr_wk = (
+            _allow_clear_weekly_keys
+            if _allow_clear_weekly_keys is not None
+            else _active_weekly_clear_ctx.get("keys", ())
+        )
+        cfg_copy["weekly_guard"] = merge_weekly_guard_maps(
+            config.get("weekly_guard") if isinstance(config, dict) else {},
+            cfg_copy.get("weekly_guard"),
+            allow_clear_breach_keys=eff_clr_wk,
+        )
         vol_to_bake = cfg_copy["alarm_volume_pct"]
         cur_b = str(cfg_copy.get("active_broker", "")).upper()
         if cur_b in ("SCHWAB", "WEBULL"):
@@ -9394,6 +12971,7 @@ def save_config(new_cfg=None):
         if isinstance(cfg_copy.get("user_defaults"), dict):
             cfg_copy["user_defaults"].pop("share_anonymous_version_count", None)
             cfg_copy["user_defaults"].pop("version_count_default_off_migrated", None)
+            cfg_copy["user_defaults"].pop("lock_weekly_until_monday", None)
         config = cfg_copy
         _config_load_corrupt = False
         bak_path = CONFIG_PATH + ".bak"
@@ -9424,6 +13002,12 @@ def save_config(new_cfg=None):
                     k: v
                     for k, v in disk_cfg["account_sessions"].items()
                     if not str(k).startswith("DEMO_")
+                }
+            if isinstance(disk_cfg.get("weekly_guard"), dict):
+                disk_cfg["weekly_guard"] = {
+                    k: v
+                    for k, v in disk_cfg["weekly_guard"].items()
+                    if not _is_demo_session_key(k)
                 }
             raw_json = json.dumps(disk_cfg, indent=4)
             tmp_path = f"{CONFIG_PATH}.{threading.get_ident()}.tmp"
@@ -9548,11 +13132,15 @@ def save_session_state(
                     )
         new_entry = {
             "session_date": today_str,
+            "seg_id": active_seg_id or _generate_segment_id(),
             "start_equity": start_equity,
             "max_equity": max_equity,
             "daily_max_equity": daily_max_equity,
             "daily_min_equity": daily_min_equity,
             "last_flat_equity": disk_last_flat,
+            "seg_flat_realized_high_pnl": round(float(seg_flat_realized_high_pnl or 0.0), 2),
+            "net_at_rth_open": net_at_rth_open,
+            "net_at_rth_close": net_at_rth_close,
             "anchor_cash_flow": round(float(anchor_cash_flow or 0.0), 2),
             "has_reset_at_open": has_reset_at_open,
             "has_reset_at_close": has_reset_at_close,
@@ -9620,6 +13208,17 @@ def save_session_state(
             "reconciled_through_epoch",
         }
         old_entry = config["account_sessions"].get(s_key)
+        if (
+            s_key
+            and not _is_demo_session_key(s_key)
+            and isinstance(old_entry, dict)
+            and old_entry.get("session_date")
+            and str(old_entry.get("session_date"))[:10] < today_str
+        ):
+            try:
+                finalize_prior_session_to_ledger(s_key, old_entry, flush_disk=True)
+            except Exception:
+                pass
         old_cmp = (
             {k: v for k, v in old_entry.items() if k not in _ephemeral_keys}
             if isinstance(old_entry, dict)
@@ -10552,10 +14151,33 @@ def get_schwab_token_remaining_hours():
     return None
 
 
+def _schwab_oauth_auto_clipboard_enabled():
+    """Returns True ONLY when `schwab_oauth_auto_clipboard` has been explicitly
+    enabled in config; fails closed to False (100% manual paste only)."""
+    try:
+        if (
+            _config_loaded_once
+            and (not _config_load_corrupt)
+            and isinstance(config, dict)
+        ):
+            return bool(config.get("schwab_oauth_auto_clipboard", False))
+        if os.path.isfile(CONFIG_PATH):
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return bool(data.get("schwab_oauth_auto_clipboard", False))
+    except Exception:
+        return False
+    return False
+
+
 def prompt_schwab_oauth_url_dialog(auth_url=""):
-    """Displays an always-on-top GUI popup with clickable link, clear numbered
-    instructions, and clipboard auto-detection for the Schwab 7-day OAuth URL."""
+    """Displays an always-on-top GUI popup with clickable link and clear numbered
+    instructions for pasting the Schwab 7-day OAuth redirect URL (manual paste by
+    default; optional focus-only clipboard auto-fill via schwab_oauth_auto_clipboard)."""
+    hide_all_tooltips()
     result = {"url": ""}
+    auto_clip = _schwab_oauth_auto_clipboard_enabled()
     login_url = auth_url or "https://api.schwabapi.com"
     pf_win = globals().get("active_preflight_win")
     if pf_win is not None:
@@ -10679,10 +14301,18 @@ def prompt_schwab_oauth_url_dialog(auth_url=""):
     )
     _add_login_step_line(
         steps_frame,
-        [
-            ("           — this window ", "#94a3b8", _s_fnt, None),
-            (" auto-detects it directly from your clipboard! ", "#7dd3fc", _s_bld, None),
-        ],
+        (
+            [
+                ("           — auto-fills from your clipboard ", "#94a3b8", _s_fnt, None),
+                (" when you switch back here! ", "#7dd3fc", _s_bld, None),
+            ]
+            if auto_clip
+            else [
+                ("           — then click ", "#94a3b8", _s_fnt, None),
+                (" Paste from Clipboard ", "#bae6fd", _s_bld, "#1a2636"),
+                (" below (or press Ctrl+V in the box).", "#94a3b8", _s_fnt, None),
+            ]
+        ),
         pady=(0, 0),
     )
 
@@ -10710,9 +14340,15 @@ def prompt_schwab_oauth_url_dialog(auth_url=""):
     url_entry.pack(fill="x", pady=(0, 6), ipady=4)
     url_entry.focus_set()
 
+    waiting_status_txt = (
+        "⏳ Waiting for https://127.0.0.1/?code=... URL — auto-fills when you switch back to this window."
+        if auto_clip
+        else "⏳ Waiting for https://127.0.0.1/?code=... URL — click 'Paste from Clipboard' or press Ctrl+V after copying."
+    )
+
     status_lbl = tk.Label(
         dlg,
-        text="⏳ Waiting for https://127.0.0.1/?code=... URL (auto-fills as soon as you copy it in your browser)...",
+        text=waiting_status_txt,
         font=("Arial", 9, "bold"),
         fg="#f5b041",
         bg="#0d1117",
@@ -10723,6 +14359,30 @@ def prompt_schwab_oauth_url_dialog(auth_url=""):
     def is_valid_redirect(text):
         t = (text or "").strip()
         return t.startswith("https://127.0.0.1") and "code=" in t
+
+    def _validate_url_entry(_event=None):
+        if not dlg.winfo_exists():
+            return
+        curr = url_entry.get().strip()
+        if not curr:
+            status_lbl.config(text=waiting_status_txt, fg="#f5b041")
+        elif is_valid_redirect(curr):
+            status_lbl.config(
+                text="✓ Valid Schwab redirect URL entered! Click 'Complete Schwab Login >>' below.",
+                fg="#58d68d",
+            )
+        else:
+            status_lbl.config(
+                text="⚠️ URL must start with https://127.0.0.1/?code=... — copy the full browser address bar.",
+                fg="#eb7067",
+            )
+
+    url_entry.bind("<KeyRelease>", _validate_url_entry, add="+")
+    url_entry.bind(
+        "<<Paste>>",
+        lambda _e: dlg.after_idle(_validate_url_entry) if dlg.winfo_exists() else None,
+        add="+",
+    )
 
     def paste_from_clipboard():
         try:
@@ -10761,9 +14421,10 @@ def prompt_schwab_oauth_url_dialog(auth_url=""):
         except Exception:
             pass
 
-    dlg.bind("<FocusIn>", check_clipboard_on_focus, add="+")
-    url_entry.bind("<FocusIn>", check_clipboard_on_focus, add="+")
-    dlg.after_idle(check_clipboard_on_focus)
+    if auto_clip:
+        dlg.bind("<FocusIn>", check_clipboard_on_focus, add="+")
+        url_entry.bind("<FocusIn>", check_clipboard_on_focus, add="+")
+        dlg.after_idle(check_clipboard_on_focus)
 
     def _close_schwab_dlg(_event=None):
         try:
@@ -11061,6 +14722,8 @@ class SchwabAdapter:
             self._filled_today_cache = {}
         if not isinstance(getattr(self, "_orders_window_fail_ts", None), dict):
             self._orders_window_fail_ts = {}
+        if not isinstance(getattr(self, "_last_orders_cooldown_skipped", None), dict):
+            self._last_orders_cooldown_skipped = {}
         if not isinstance(getattr(self, "last_pending_cancel_syms", None), set):
             self.last_pending_cancel_syms = set()
         if not isinstance(getattr(self, "last_pending_cancel_qty", None), dict):
@@ -11083,6 +14746,7 @@ class SchwabAdapter:
             self._filled_today_cache.clear()
             self._raw_orders_window_cache.clear()
             self._orders_window_fail_ts.clear()
+            self._last_orders_cooldown_skipped.clear()
 
     def _prune_pending_flatten_cids(self, acct_id, live_qty_map):
         if not acct_id or not self._pending_flatten_cids:
@@ -11497,6 +15161,38 @@ class SchwabAdapter:
         except Exception:
             return 0.0
 
+    @staticmethod
+    def _is_fill_execution_activity(
+        act, ex_leg=None, order_status="", top_filled_qty=0.0
+    ):
+        """Returns True only for genuine trade fill activities, filtering Schwab
+        cancel/out/expired/rejected activity entries while preserving compatibility
+        with partial/working fill payloads that omit executionType."""
+        if not isinstance(act, dict):
+            return False
+        act_t = str(act.get("activityType") or "").strip().upper()
+        if act_t and act_t != "EXECUTION":
+            return False
+        exec_t = str(act.get("executionType") or "").strip().upper()
+        if exec_t and exec_t != "FILL":
+            return False
+        if not exec_t and isinstance(ex_leg, dict):
+            raw_px = ex_leg.get("price")
+            has_pos_px = False
+            if raw_px is not None:
+                try:
+                    has_pos_px = float(raw_px) > 0.0
+                except Exception:
+                    has_pos_px = False
+            if (
+                not has_pos_px
+                and float(top_filled_qty or 0.0) <= 0.0
+                and str(order_status or "").strip().upper()
+                not in ("FILLED", "PARTIAL_FILLED")
+            ):
+                return False
+        return True
+
     def get_recent_exit_order_coverage(
         self, symbol, is_short=False, since_epoch=None, is_opt=False
     ):
@@ -11655,12 +15351,17 @@ class SchwabAdapter:
             if f_q > 0:
                 exec_leg_eps = []
                 exec_recent_sum = 0.0
+                exec_old_sum = 0.0
                 exec_has_qty = False
                 for act in o.get("orderActivityCollection") or []:
                     if not isinstance(act, dict):
                         continue
                     for ex_leg in act.get("executionLegs") or []:
                         if not isinstance(ex_leg, dict):
+                            continue
+                        if not self._is_fill_execution_activity(
+                            act, ex_leg, order_status=st, top_filled_qty=f_q
+                        ):
                             continue
                         ex_ep = self._order_ts_to_epoch(ex_leg.get("time"))
                         if ex_ep > 0.0:
@@ -11672,12 +15373,16 @@ class SchwabAdapter:
                                     exec_has_qty = True
                                     if ex_ep >= cutoff_epoch:
                                         exec_recent_sum += ex_qv
+                                    else:
+                                        exec_old_sum += ex_qv
                                 except Exception:
                                     pass
                 if exec_leg_eps:
                     has_fill_ts = True
                     if exec_has_qty:
-                        recent_f_q = min(f_q, exec_recent_sum)
+                        recent_f_q = min(
+                            max(0.0, f_q - exec_old_sum), exec_recent_sum
+                        )
                     elif max(exec_leg_eps) >= cutoff_epoch:
                         recent_f_q = f_q
                 elif pend_oid and oid_str == pend_oid:
@@ -12240,6 +15945,7 @@ class SchwabAdapter:
         if not self.client or not self.account_id:
             return None
         win_tag = "36h" if str(window_tag) == "36h" else "58d"
+        caller_sfx = f":{caller_tag}" if caller_tag else ""
 
         def _is_fail_cooldown_active(rec_val, now_m):
             if rec_val is None:
@@ -12248,9 +15954,35 @@ class SchwabAdapter:
                 f_m, f_ms = float(rec_val[0]), float(rec_val[1])
             else:
                 f_m, f_ms = float(rec_val), 999.0
-            if (now_m - f_m) >= ORDERS_WINDOW_FAIL_COOLDOWN_SEC:
+            horizon_s = float(ORDERS_WINDOW_FAIL_COOLDOWN_SEC)
+            if win_tag == "58d" and f_ms >= 5000.0:
+                horizon_s = float(
+                    SCHWAB_FILLED_TODAY_FAIL_MEMO_SEC
+                    if caller_tag == "fee_drift"
+                    else SCHWAB_58D_TIMEOUT_COOLDOWN_SEC
+                )
+            if (now_m - f_m) >= horizon_s:
                 return False
             return bool(respect_fail_cooldown or f_ms >= 200.0)
+
+        def _lookup_fail_rec_locked(acct_k, gen_k):
+            cands = []
+            r_own = self._orders_window_fail_ts.get((acct_k, gen_k, win_tag))
+            if r_own is not None:
+                cands.append(r_own)
+            if win_tag == "58d":
+                r_36 = self._orders_window_fail_ts.get((acct_k, gen_k, "36h"))
+                if r_36 is not None:
+                    cands.append(r_36)
+            r_leg = self._orders_window_fail_ts.get((acct_k, gen_k))
+            if r_leg is not None:
+                cands.append(r_leg)
+            if not cands:
+                return None
+            return max(
+                cands,
+                key=lambda x: float(x[0]) if isinstance(x, tuple) else float(x),
+            )
 
         def _lookup_cached_locked(
             acct_k, gen_k, cl_obj, inv_sig, cur_snap_ep, now_t
@@ -12285,21 +16017,23 @@ class SchwabAdapter:
         snap_ep_cur = self.get_last_snapshot_epoch()
         now_mono_pre = time.monotonic()
         with self._cache_lock:
+            gen_pre = self._snapshot_gen
             hit = _lookup_cached_locked(
                 acct_cur,
-                self._snapshot_gen,
+                gen_pre,
                 self.client,
                 inv_sig_cur,
                 snap_ep_cur,
                 time.time(),
             )
-            fail_m_pre = self._orders_window_fail_ts.get(
-                (acct_cur, self._snapshot_gen)
-            )
-        if hit is not None:
-            return hit
-        if _is_fail_cooldown_active(fail_m_pre, now_mono_pre):
-            return None
+            fail_m_pre = _lookup_fail_rec_locked(acct_cur, gen_pre)
+            if hit is not None:
+                self._last_orders_cooldown_skipped[(acct_cur, gen_pre, win_tag)] = False
+                return hit
+            if _is_fail_cooldown_active(fail_m_pre, now_mono_pre):
+                self._last_orders_cooldown_skipped[(acct_cur, gen_pre, win_tag)] = True
+                return None
+            self._last_orders_cooldown_skipped[(acct_cur, gen_pre, win_tag)] = False
 
         eff_wait = float(
             ORDERS_FETCH_LOCK_WAIT_SEC
@@ -12310,7 +16044,7 @@ class SchwabAdapter:
         if not acquired:
             log_event(
                 "WARN",
-                f"Schwab get_orders_for_account({win_tag}) single-flight lock wait "
+                f"Schwab get_orders_for_account({win_tag}{caller_sfx}) single-flight lock wait "
                 f"({eff_wait:.1f}s) timed out; skipping duplicate request.",
             )
             return None
@@ -12335,15 +16069,18 @@ class SchwabAdapter:
                     snap_ep_before,
                     time.time(),
                 )
-                fail_m2 = self._orders_window_fail_ts.get(
-                    (acct_before, gen_before)
-                )
-            if hit2 is not None:
-                return hit2
-            if _is_fail_cooldown_active(fail_m2, time.monotonic()):
-                return None
+                fail_m2 = _lookup_fail_rec_locked(acct_before, gen_before)
+                if hit2 is not None:
+                    self._last_orders_cooldown_skipped[(acct_before, gen_before, win_tag)] = False
+                    return hit2
+                if _is_fail_cooldown_active(fail_m2, time.monotonic()):
+                    self._last_orders_cooldown_skipped[(acct_before, gen_before, win_tag)] = True
+                    return None
+                self._last_orders_cooldown_skipped[(acct_before, gen_before, win_tag)] = False
             if not cl_before or not acct_before:
                 return None
+
+            slice_diag_parts = []
 
             def _record_sc_orders_fail(reason_txt):
                 dt_f_ms = (time.monotonic() - t0) * 1000.0
@@ -12356,12 +16093,17 @@ class SchwabAdapter:
                         if len(self._orders_window_fail_ts) > 24:
                             self._orders_window_fail_ts.clear()
                         self._orders_window_fail_ts[
-                            (acct_before, gen_before)
+                            (acct_before, gen_before, win_tag)
                         ] = (time.monotonic(), dt_f_ms)
+                sl_sfx = (
+                    f" [slices: {', '.join(slice_diag_parts)}]"
+                    if slice_diag_parts
+                    else ""
+                )
                 log_event(
                     "WARN",
-                    f"Schwab get_orders_for_account({win_tag}) failed in "
-                    f"{dt_f_ms:.0f}ms ({reason_txt}).",
+                    f"Schwab get_orders_for_account({win_tag}{caller_sfx}) failed in "
+                    f"{dt_f_ms:.0f}ms ({reason_txt}){sl_sfx}.",
                 )
 
             now_utc = datetime.now(timezone.utc)
@@ -12388,33 +16130,53 @@ class SchwabAdapter:
                 req_timeout = httpx.Timeout(
                     4.5, read=float(SCHWAB_ORDERS_58D_READ_TIMEOUT_SEC)
                 )
+                diag_lock = threading.Lock()
 
-                def _fetch_sc_httpx_slice(s_from, s_to):
-                    q_params = cl_before._make_order_query(
-                        max_results=SCHWAB_ORDERS_DEFAULT_MAX_RESULTS,
-                        from_entered_datetime=s_from,
-                        to_entered_datetime=s_to,
-                        status=None,
-                    )
-                    r_slice = cl_before.session.get(
-                        f"https://api.schwabapi.com/trader/v1/accounts/{acct_before}/orders",
-                        params=q_params,
-                        timeout=req_timeout,
-                    )
+                def _fetch_sc_httpx_slice(s_from, s_to, sl_lbl=""):
+                    t_sl0 = time.monotonic()
+                    try:
+                        q_params = cl_before._make_order_query(
+                            max_results=SCHWAB_ORDERS_DEFAULT_MAX_RESULTS,
+                            from_entered_datetime=s_from,
+                            to_entered_datetime=s_to,
+                            status=None,
+                        )
+                        r_slice = cl_before.session.get(
+                            f"https://api.schwabapi.com/trader/v1/accounts/{acct_before}/orders",
+                            params=q_params,
+                            timeout=req_timeout,
+                        )
+                    except Exception as sl_exc:
+                        sl_ms = (time.monotonic() - t_sl0) * 1000.0
+                        err_nm = type(sl_exc).__name__
+                        if sl_lbl:
+                            with diag_lock:
+                                slice_diag_parts.append(f"{sl_lbl}={sl_ms:.0f}ms/{err_nm}")
+                        return False, err_nm, [], 0.0
+                    sl_ms = (time.monotonic() - t_sl0) * 1000.0
                     sc_c = (
                         getattr(r_slice, "status_code", None)
                         if r_slice is not None
                         else None
                     )
                     if r_slice is None or sc_c != 200:
+                        if sl_lbl:
+                            with diag_lock:
+                                slice_diag_parts.append(f"{sl_lbl}={sl_ms:.0f}ms/HTTP{sc_c}")
                         return False, f"HTTP {sc_c}", [], 0.0
                     j_slice = r_slice.json()
                     if not isinstance(j_slice, list):
+                        if sl_lbl:
+                            with diag_lock:
+                                slice_diag_parts.append(f"{sl_lbl}={sl_ms:.0f}ms/nonlist")
                         return False, "non-list JSON payload", [], 0.0
                     try:
                         kb_s = len(getattr(r_slice, "content", b"") or b"") / 1024.0
                     except Exception:
                         kb_s = 0.0
+                    if sl_lbl:
+                        with diag_lock:
+                            slice_diag_parts.append(f"{sl_lbl}={sl_ms:.0f}ms/{len(j_slice)}r")
                     return True, None, j_slice, kb_s
 
                 total_span_s = max(60.0, (to_dt - from_dt).total_seconds())
@@ -12437,8 +16199,12 @@ class SchwabAdapter:
                 slice_results = []
                 with ThreadPoolExecutor(max_workers=num_base_slices) as pool:
                     futs = [
-                        (s_a, s_b, pool.submit(_fetch_sc_httpx_slice, s_a, s_b))
-                        for s_a, s_b in base_ranges
+                        (
+                            s_a,
+                            s_b,
+                            pool.submit(_fetch_sc_httpx_slice, s_a, s_b, f"s{s_idx}"),
+                        )
+                        for s_idx, (s_a, s_b) in enumerate(base_ranges)
                     ]
                     for s_a, s_b, fut in futs:
                         ok_s, err_s, list_s, kb_s = fut.result()
@@ -12449,14 +16215,18 @@ class SchwabAdapter:
 
                 n_slices = num_base_slices
                 leaf_lists = []
-                for s_a, s_b, list_s, kb_s in slice_results:
+                for s_idx_b, (s_a, s_b, list_s, kb_s) in enumerate(slice_results):
                     if len(list_s) >= SCHWAB_ORDERS_DEFAULT_MAX_RESULTS:
                         mid_dt = s_a + (s_b - s_a) / 2
                         h_a = (s_a, mid_dt)
                         h_b = (max(s_a, mid_dt - timedelta(seconds=60.0)), s_b)
                         with ThreadPoolExecutor(max_workers=2) as b_pool:
-                            fb_1 = b_pool.submit(_fetch_sc_httpx_slice, h_a[0], h_a[1])
-                            fb_2 = b_pool.submit(_fetch_sc_httpx_slice, h_b[0], h_b[1])
+                            fb_1 = b_pool.submit(
+                                _fetch_sc_httpx_slice, h_a[0], h_a[1], f"s{s_idx_b}a"
+                            )
+                            fb_2 = b_pool.submit(
+                                _fetch_sc_httpx_slice, h_b[0], h_b[1], f"s{s_idx_b}b"
+                            )
                             ok1, err1, l1, kb1 = fb_1.result()
                             ok2, err2, l2, kb2 = fb_2.result()
                         if not ok1:
@@ -12582,8 +16352,15 @@ class SchwabAdapter:
                     and str(self.account_id or "") == acct_before
                 ):
                     self._orders_window_fail_ts.pop(
-                        (acct_before, gen_before), None
+                        (acct_before, gen_before, win_tag), None
                     )
+                    if win_tag == "58d":
+                        self._orders_window_fail_ts.pop(
+                            (acct_before, gen_before, "36h"), None
+                        )
+                        self._orders_window_fail_ts.pop(
+                            (acct_before, gen_before), None
+                        )
                     if len(self._raw_orders_window_cache) > 24:
                         self._raw_orders_window_cache.clear()
                     self._raw_orders_window_cache[(acct_before, gen_before, win_tag)] = (
@@ -12609,11 +16386,11 @@ class SchwabAdapter:
                         if len(self._orders_window_fail_ts) > 24:
                             self._orders_window_fail_ts.clear()
                         self._orders_window_fail_ts[
-                            (acct_before, gen_before)
+                            (acct_before, gen_before, win_tag)
                         ] = (time.monotonic(), dt_exc_ms)
                 log_event(
                     "WARN",
-                    f"Schwab get_orders_for_account({win_tag}) failed in "
+                    f"Schwab get_orders_for_account({win_tag}{caller_sfx}) failed in "
                     f"{dt_exc_ms:.0f}ms ({type(e).__name__}).",
                 )
             return None
@@ -12624,6 +16401,49 @@ class SchwabAdapter:
                 except Exception:
                     pass
 
+    def _scan_orders_for_today_fill(self, orders, today_str):
+        """Scans raw Schwab orders (including nested childOrderStrategies) and
+        returns True if any order has a fill or partial fill on `today_str`."""
+        for o in self._flatten_schwab_orders(orders):
+            if not isinstance(o, dict):
+                continue
+            st = str(o.get("status") or "").upper()
+            try:
+                filled_q = float(o.get("filledQuantity") or 0.0)
+            except Exception:
+                filled_q = 0.0
+            if filled_q <= 0.0 and st not in ("FILLED", "PARTIAL_FILLED"):
+                continue
+            exec_dates = set()
+            for act in o.get("orderActivityCollection") or []:
+                if isinstance(act, dict):
+                    for ex_leg in act.get("executionLegs") or []:
+                        if isinstance(ex_leg, dict):
+                            if not self._is_fill_execution_activity(
+                                act,
+                                ex_leg,
+                                order_status=st,
+                                top_filled_qty=filled_q,
+                            ):
+                                continue
+                            d_str = self._order_ts_to_eastern_date(
+                                ex_leg.get("time")
+                            )
+                            if d_str:
+                                exec_dates.add(d_str)
+            if exec_dates:
+                if today_str in exec_dates:
+                    return True
+                continue
+            candidate_dates = set()
+            for ts_key in ("closeTime", "enteredTime"):
+                d_str = self._order_ts_to_eastern_date(o.get(ts_key))
+                if d_str:
+                    candidate_dates.add(d_str)
+            if today_str in candidate_dates:
+                return True
+        return False
+
     def has_any_filled_orders_today(self):
         """Returns False ONLY when the broker API confirms zero orders have been
         filled (or partially filled) on today's US/Eastern calendar date.
@@ -12633,11 +16453,12 @@ class SchwabAdapter:
         if not self.client or not self.account_id:
             return True
         today_str = get_today_str()
+        acct_s = str(self.account_id)
         gen_cur = int(getattr(self, "_snapshot_gen", 0))
         cl_cur = self.client
-        inv_sig_cur = _compute_orders_cache_inv_sig(self, str(self.account_id))
+        inv_sig_cur = _compute_orders_cache_inv_sig(self, acct_s)
         cache_map = self._filled_today_cache
-        c_key = (str(self.account_id), today_str)
+        c_key = (acct_s, today_str)
         now_ts = time.time()
         cached = cache_map.get(c_key)
         if isinstance(cached, tuple) and len(cached) >= 5 and cached[2] is cl_cur:
@@ -12650,47 +16471,52 @@ class SchwabAdapter:
                 and (now_ts - c_ts) < 30.0
             ):
                 return False
+        # Zero-network fast check: if a fresh 36h window is already cached and has a fill today, short-circuit immediately
+        warm_36 = None
+        with self._cache_lock:
+            cand_36 = self._raw_orders_window_cache.get((acct_s, gen_cur, "36h"))
+            if (
+                isinstance(cand_36, tuple)
+                and len(cand_36) >= 7
+                and (now_ts - float(cand_36[0])) < 30.0
+                and cand_36[2] is cl_cur
+                and cand_36[4] is cache_map
+            ):
+                warm_36 = list(cand_36[6])
+        if isinstance(warm_36, list) and self._scan_orders_for_today_fill(
+            warm_36, today_str
+        ):
+            if (
+                self.client is cl_cur
+                and int(getattr(self, "_snapshot_gen", 0)) == gen_cur
+            ):
+                cache_map[c_key] = (
+                    now_ts,
+                    True,
+                    cl_cur,
+                    gen_cur,
+                    inv_sig_cur,
+                )
+            return True
         try:
-            orders = self._get_orders_window_cached("58d", caller_tag="fee_drift")
+            orders = self._get_orders_window_cached(
+                "58d", respect_fail_cooldown=True, caller_tag="fee_drift"
+            )
             if not isinstance(orders, list):
                 return True
-            for o in self._flatten_schwab_orders(orders):
-                if not isinstance(o, dict):
-                    continue
-                st = str(o.get("status") or "").upper()
-                try:
-                    filled_q = float(o.get("filledQuantity") or 0.0)
-                except Exception:
-                    filled_q = 0.0
-                if filled_q <= 0.0 and st not in ("FILLED", "PARTIAL_FILLED"):
-                    continue
-                candidate_dates = set()
-                for ts_key in ("closeTime", "enteredTime"):
-                    d_str = self._order_ts_to_eastern_date(o.get(ts_key))
-                    if d_str:
-                        candidate_dates.add(d_str)
-                for act in o.get("orderActivityCollection") or []:
-                    if isinstance(act, dict):
-                        for ex_leg in act.get("executionLegs") or []:
-                            if isinstance(ex_leg, dict):
-                                d_str = self._order_ts_to_eastern_date(
-                                    ex_leg.get("time")
-                                )
-                                if d_str:
-                                    candidate_dates.add(d_str)
-                if today_str in candidate_dates:
-                    if (
-                        self.client is cl_cur
-                        and int(getattr(self, "_snapshot_gen", 0)) == gen_cur
-                    ):
-                        cache_map[c_key] = (
-                            now_ts,
-                            True,
-                            cl_cur,
-                            gen_cur,
-                            inv_sig_cur,
-                        )
-                    return True
+            if self._scan_orders_for_today_fill(orders, today_str):
+                if (
+                    self.client is cl_cur
+                    and int(getattr(self, "_snapshot_gen", 0)) == gen_cur
+                ):
+                    cache_map[c_key] = (
+                        now_ts,
+                        True,
+                        cl_cur,
+                        gen_cur,
+                        inv_sig_cur,
+                    )
+                return True
             if (
                 self.client is cl_cur
                 and int(getattr(self, "_snapshot_gen", 0)) == gen_cur
@@ -12752,6 +16578,13 @@ class SchwabAdapter:
                     if isinstance(act, dict):
                         for ex_leg in act.get("executionLegs") or []:
                             if isinstance(ex_leg, dict):
+                                if not self._is_fill_execution_activity(
+                                    act,
+                                    ex_leg,
+                                    order_status=st,
+                                    top_filled_qty=filled_q,
+                                ):
+                                    continue
                                 raw_t = ex_leg.get("time")
                                 ep = self._order_ts_to_epoch(raw_t)
                                 if ep > 0.0:
@@ -12759,14 +16592,15 @@ class SchwabAdapter:
                                 d_s = self._order_ts_to_eastern_date(raw_t)
                                 if d_s:
                                     fill_dates.add(d_s)
-                for ts_key in ("closeTime", "enteredTime"):
-                    raw_t = o.get(ts_key)
-                    ep = self._order_ts_to_epoch(raw_t)
-                    if ep > 0.0 and not fill_epochs:
-                        fill_epochs.append(ep)
-                    d_s = self._order_ts_to_eastern_date(raw_t)
-                    if d_s:
-                        fill_dates.add(d_s)
+                if not fill_epochs:
+                    for ts_key in ("closeTime", "enteredTime"):
+                        raw_t = o.get(ts_key)
+                        ep = self._order_ts_to_epoch(raw_t)
+                        if ep > 0.0:
+                            fill_epochs.append(ep)
+                        d_s = self._order_ts_to_eastern_date(raw_t)
+                        if d_s:
+                            fill_dates.add(d_s)
                 if today_str not in fill_dates:
                     continue
                 if ceil_ep is not None:
@@ -12906,6 +16740,11 @@ class SchwabAdapter:
                 if not any_unignored_leg or not parsed_legs:
                     continue
 
+                try:
+                    fq_top = float(o.get("filledQuantity") or 0.0)
+                except Exception:
+                    fq_top = 0.0
+
                 used_exec_legs = False
                 ex_counter = 0
                 for act in o.get("orderActivityCollection") or []:
@@ -12914,10 +16753,21 @@ class SchwabAdapter:
                     act_t = str(act.get("activityType") or "").upper()
                     if act_t and act_t != "EXECUTION":
                         continue
+                    act_exec_t = (
+                        str(act.get("executionType") or "").strip().upper()
+                        or "NONE"
+                    )
                     for ex_leg in act.get("executionLegs") or []:
                         if not isinstance(ex_leg, dict):
                             continue
                         ex_counter += 1
+                        if not self._is_fill_execution_activity(
+                            act,
+                            ex_leg,
+                            order_status=st,
+                            top_filled_qty=fq_top,
+                        ):
+                            continue
                         try:
                             ex_q = float(ex_leg.get("quantity") or 0.0)
                         except Exception:
@@ -12969,15 +16819,13 @@ class SchwabAdapter:
                                 "price": ex_px,
                                 "fill_epoch": ep,
                                 "multi_leg_unknown": False,
+                                "order_status": st,
+                                "exec_type": act_exec_t,
                                 "_seq": sc_seq,
                             }
                         )
 
                 if not used_exec_legs:
-                    try:
-                        fq_top = float(o.get("filledQuantity") or 0.0)
-                    except Exception:
-                        fq_top = 0.0
                     if fq_top <= 0.0 and st not in ("FILLED", "PARTIAL_FILLED"):
                         continue
                     raw_t = o.get("closeTime") or o.get("enteredTime")
@@ -13002,6 +16850,8 @@ class SchwabAdapter:
                                 "price": None,
                                 "fill_epoch": ep,
                                 "multi_leg_unknown": True,
+                                "order_status": st,
+                                "exec_type": "TOP_FALLBACK",
                                 "_seq": sc_seq,
                             }
                         )
@@ -13039,6 +16889,8 @@ class SchwabAdapter:
                                 "price": fb_px,
                                 "fill_epoch": ep,
                                 "multi_leg_unknown": False,
+                                "order_status": st,
+                                "exec_type": "TOP_FALLBACK",
                                 "_seq": sc_seq,
                             }
                         )
@@ -14353,6 +18205,10 @@ class WebullAdapter:
         self._last_dl_pos_call_ts = 0.0
         self._pos_pace_lock = threading.Lock()
         self._next_pos_slot_ts = 0.0
+        self._pos_tokens = 2.0
+        self._bucket_last_ts = 0.0
+        self._pos_call_timestamps = []
+        self._verify_active_until = 0.0
         self._cache_lock = threading.Lock()
         self._orders_fetch_lock = threading.Lock()
         self._snapshot_gen = 0
@@ -14406,6 +18262,8 @@ class WebullAdapter:
             self._filled_today_cache = {}
         if not isinstance(getattr(self, "_orders_window_fail_ts", None), dict):
             self._orders_window_fail_ts = {}
+        if not isinstance(getattr(self, "_last_orders_cooldown_skipped", None), dict):
+            self._last_orders_cooldown_skipped = {}
         if not isinstance(getattr(self, "last_pending_cancel_syms", None), set):
             self.last_pending_cancel_syms = set()
         if not isinstance(getattr(self, "last_pending_cancel_qty", None), dict):
@@ -14428,27 +18286,124 @@ class WebullAdapter:
             self._filled_today_cache.clear()
             self._raw_orders_window_cache.clear()
             self._orders_window_fail_ts.clear()
+            self._last_orders_cooldown_skipped.clear()
+
+    def _ensure_pos_bucket_attrs(self):
+        if not hasattr(self, "_pos_pace_lock") or self._pos_pace_lock is None:
+            self._pos_pace_lock = threading.Lock()
+        if not hasattr(self, "_rate_limit_until"):
+            self._rate_limit_until = 0.0
+        if not hasattr(self, "_last_pos_call_ts"):
+            self._last_pos_call_ts = 0.0
+        if not hasattr(self, "_last_dl_pos_call_ts"):
+            self._last_dl_pos_call_ts = 0.0
+        if not hasattr(self, "_next_pos_slot_ts"):
+            self._next_pos_slot_ts = 0.0
+        if not hasattr(self, "_pos_tokens"):
+            self._pos_tokens = 2.0
+        if not hasattr(self, "_bucket_last_ts"):
+            self._bucket_last_ts = 0.0
+        if not isinstance(getattr(self, "_pos_call_timestamps", None), list):
+            self._pos_call_timestamps = []
+        if not hasattr(self, "_verify_active_until"):
+            self._verify_active_until = 0.0
+
+    def _record_pos_429_and_stats(self):
+        """Drains the Webull positions token bucket on `/account/positions` HTTP 429
+        (never balance 429s) and returns `(pos_calls_10s, pos_calls_60s)`."""
+        self._ensure_pos_bucket_attrs()
+        with self._pos_pace_lock:
+            now_429 = time.time()
+            self._rate_limit_until = max(self._rate_limit_until, now_429 + 2.5)
+            self._pos_tokens = 0.0
+            self._bucket_last_ts = now_429
+            ts_list = [
+                t
+                for t in self._pos_call_timestamps
+                if 0.0 <= (now_429 - t) <= 60.0
+            ]
+            self._pos_call_timestamps = ts_list
+            c10 = sum(1 for t in ts_list if (now_429 - t) <= 10.0)
+            c60 = len(ts_list)
+            return c10, c60
+
+    def _debit_unpaced_pos_token(self):
+        """Non-blocking token debit for `pace_for_verify=False` cache misses so
+        fast flatten reads stay 0ms while subsequent paced calls honor the 30/min bucket."""
+        self._ensure_pos_bucket_attrs()
+        with self._pos_pace_lock:
+            now_u = time.time()
+            min_gap = max(0.0, float(WEBULL_POS_MIN_INTERVAL_SEC))
+            refill_s = (min_gap * (2.05 / 1.15)) if min_gap > 0.0 else 0.0
+            if self._last_pos_call_ts <= 0.0:
+                self._pos_tokens = 2.0
+                self._bucket_last_ts = now_u
+            else:
+                if self._bucket_last_ts <= 0.0 or now_u < self._bucket_last_ts:
+                    self._bucket_last_ts = now_u
+                dt_u = max(0.0, now_u - self._bucket_last_ts)
+                self._bucket_last_ts = now_u
+                self._pos_tokens = (
+                    2.0
+                    if refill_s <= 0.0
+                    else min(2.0, self._pos_tokens + (dt_u / refill_s))
+                )
+            self._pos_tokens = max(-1.0, self._pos_tokens - 1.0)
+            self._last_pos_call_ts = now_u
+            self._next_pos_slot_ts = max(
+                self._next_pos_slot_ts, now_u + min_gap
+            )
+            self._pos_call_timestamps = [
+                t
+                for t in self._pos_call_timestamps
+                if 0.0 <= (now_u - t) <= 65.0
+            ]
+            self._pos_call_timestamps.append(now_u)
 
     def _reserve_pos_slot(self, own_gap=None, owner="verify"):
         """Serializes Webull `/account/position` requests across `data_loop`
-        and flatten/watchdog threads under `_pos_pace_lock`, stamping
-        `_last_pos_call_ts` on claim and re-checking mid-sleep 429 backoffs."""
-        if own_gap is None:
-            own_gap = WEBULL_POS_MIN_INTERVAL_SEC
+        and flatten/watchdog threads under `_pos_pace_lock` using a 2-token
+        leaky bucket (sustainable ~2.05s refill scaled dynamically from
+        `WEBULL_POS_MIN_INTERVAL_SEC`) and re-checking mid-sleep 429 backoffs."""
+        self._ensure_pos_bucket_attrs()
         while True:
             with self._pos_pace_lock:
                 now_p = time.time()
+                min_gap = max(0.0, float(WEBULL_POS_MIN_INTERVAL_SEC))
+                refill_s = (min_gap * (2.05 / 1.15)) if min_gap > 0.0 else 0.0
+                eff_own_gap = min_gap if own_gap is None else float(own_gap)
                 if self._last_pos_call_ts <= 0.0:
                     self._next_pos_slot_ts = 0.0
                     self._last_dl_pos_call_ts = 0.0
+                    self._pos_tokens = 2.0
+                    self._bucket_last_ts = now_p
+                else:
+                    if self._bucket_last_ts <= 0.0 or now_p < self._bucket_last_ts:
+                        self._bucket_last_ts = now_p
+                    dt_b = max(0.0, now_p - self._bucket_last_ts)
+                    self._bucket_last_ts = now_p
+                    self._pos_tokens = (
+                        2.0
+                        if refill_s <= 0.0
+                        else min(2.0, self._pos_tokens + (dt_b / refill_s))
+                    )
+                if owner == "verify" and min_gap > 0.0:
+                    self._verify_active_until = max(
+                        self._verify_active_until, now_p + 4.0
+                    )
                 dl_due = (
-                    (self._last_dl_pos_call_ts + float(own_gap))
+                    (self._last_dl_pos_call_ts + eff_own_gap)
                     if (owner == "dl" and self._last_dl_pos_call_ts > 0.0)
                     else 0.0
                 )
                 last_due = (
-                    (self._last_pos_call_ts + WEBULL_POS_MIN_INTERVAL_SEC)
+                    (self._last_pos_call_ts + min_gap)
                     if self._last_pos_call_ts > 0.0
+                    else 0.0
+                )
+                token_due = (
+                    (now_p + (1.0 - self._pos_tokens) * refill_s)
+                    if (refill_s > 0.0 and self._pos_tokens < 1.0)
                     else 0.0
                 )
                 due = max(
@@ -14457,13 +18412,21 @@ class WebullAdapter:
                     self._rate_limit_until,
                     last_due,
                     dl_due,
+                    token_due,
                 )
                 wait_s = due - now_p
                 if wait_s <= 0.005:
+                    self._pos_tokens = max(0.0, self._pos_tokens - 1.0)
                     self._last_pos_call_ts = now_p
-                    self._next_pos_slot_ts = now_p + WEBULL_POS_MIN_INTERVAL_SEC
+                    self._next_pos_slot_ts = now_p + min_gap
                     if owner == "dl":
                         self._last_dl_pos_call_ts = now_p
+                    self._pos_call_timestamps = [
+                        t
+                        for t in self._pos_call_timestamps
+                        if 0.0 <= (now_p - t) <= 65.0
+                    ]
+                    self._pos_call_timestamps.append(now_p)
                     return
             chunk_s = min(wait_s, 0.25)
             t_pre_sl = time.time()
@@ -14474,10 +18437,19 @@ class WebullAdapter:
             if chunk_s >= 0.10 and (t_post_sl - t_pre_sl) < (chunk_s * 0.4):
                 with self._pos_pace_lock:
                     now_f = time.time()
+                    min_gap_f = max(0.0, float(WEBULL_POS_MIN_INTERVAL_SEC))
+                    self._pos_tokens = max(0.0, self._pos_tokens - 1.0)
+                    self._bucket_last_ts = now_f
                     self._last_pos_call_ts = now_f
-                    self._next_pos_slot_ts = now_f + WEBULL_POS_MIN_INTERVAL_SEC
+                    self._next_pos_slot_ts = now_f + min_gap_f
                     if owner == "dl":
                         self._last_dl_pos_call_ts = now_f
+                    self._pos_call_timestamps = [
+                        t
+                        for t in self._pos_call_timestamps
+                        if 0.0 <= (now_f - t) <= 65.0
+                    ]
+                    self._pos_call_timestamps.append(now_f)
                     return
 
     def _pace_position_verify_call(self):
@@ -15138,33 +19110,23 @@ class WebullAdapter:
             for o in open_orders:
                 if not isinstance(o, dict):
                     continue
-                o_itype = str(
-                    o.get("instrument_type")
-                    or o.get("asset_type")
-                    or "EQUITY"
-                ).upper()
-                o_is_opt = ("OPT" in o_itype) or bool(o.get("legs"))
+                o_is_opt = self._is_wb_option_order(o)
                 if is_opt != o_is_opt:
                     continue
+                wb_f = self._extract_wb_single_leg_fields(o)
                 if o_is_opt:
                     o_meta = self._parse_option_contract_meta(o)
                     o_sym = o_meta.get("display_sym") or o_meta.get(
                         "raw_symbol", ""
                     )
                 else:
-                    o_sym = (
-                        o.get("symbol")
-                        or (o.get("ticker") or {}).get("symbol")
-                        or ""
-                    )
+                    o_sym = wb_f["eq_sym"]
                 if str(o_sym or "").strip() != target_sym:
                     continue
-                o_side = str(o.get("side") or o.get("action") or "").upper()
+                o_side = wb_f["side"]
                 if o_side != closing_side:
                     continue
-                o_st = str(
-                    o.get("status") or o.get("order_status") or ""
-                ).upper()
+                o_st = wb_f["status"]
                 cid = str(
                     o.get("client_order_id") or o.get("order_id") or ""
                 ).strip()
@@ -15186,42 +19148,16 @@ class WebullAdapter:
                     continue
                 if cid:
                     seen_cids.add(cid)
-                try:
-                    raw_fq = (
-                        o["filled_quantity"]
-                        if o.get("filled_quantity") is not None
-                        else o["filled_qty"]
-                        if o.get("filled_qty") is not None
-                        else o.get("total_filled_quantity")
-                    )
-                    f_q = float(raw_fq) if raw_fq is not None else 0.0
-                except Exception:
-                    f_q = 0.0
-                try:
-                    raw_orig = (
-                        o["total_quantity"]
-                        if o.get("total_quantity") is not None
-                        else o.get("quantity")
-                    )
-                    orig_q = float(raw_orig) if raw_orig is not None else 0.0
-                except Exception:
-                    orig_q = 0.0
-                try:
-                    raw_rem = (
-                        o["remain_quantity"]
-                        if o.get("remain_quantity") is not None
-                        else o.get("unfilled_quantity")
-                    )
-                    rem_q = (
-                        float(raw_rem)
-                        if raw_rem is not None
-                        else max(0.0, orig_q - f_q)
-                    )
-                except Exception:
-                    rem_q = 0.0
+                f_q = float(wb_f["fq"])
+                orig_q = float(wb_f["orig_q"])
+                rem_q = (
+                    float(wb_f["rem_raw"])
+                    if wb_f["rem_raw"] is not None
+                    else max(0.0, orig_q - f_q)
+                )
 
                 fill_ep = self._webull_ts_to_epoch(
-                    o.get("filled_time") or o.get("update_time")
+                    o.get("filled_time") or o.get("update_time") or wb_f["raw_ts"]
                 )
                 has_fill_ts = fill_ep > 0.0
                 wb_gid_cov = o.get("_wb_oco_gid")
@@ -15341,6 +19277,7 @@ class WebullAdapter:
                             else []
                         )
                         if isinstance(t_list, list):
+                            target_cid_s = str(cid).strip()
                             for item_o in t_list:
                                 if not isinstance(item_o, dict):
                                     continue
@@ -15350,52 +19287,55 @@ class WebullAdapter:
                                         or item_o.get("order_id")
                                         or ""
                                     ).strip()
-                                    == str(cid).strip()
+                                    == target_cid_s
                                 ):
                                     d_obj = item_o
+                                    break
+                                for sub_t in self._iter_wb_detail_orders(item_o):
+                                    if (
+                                        str(
+                                            sub_t.get("client_order_id")
+                                            or sub_t.get("order_id")
+                                            or ""
+                                        ).strip()
+                                        == target_cid_s
+                                    ):
+                                        d_obj = sub_t
+                                        break
+                                if d_obj is not None:
                                     break
                 except Exception:
                     pass
 
             if isinstance(d_obj, dict):
-                st = str(
-                    d_obj.get("status")
-                    or d_obj.get("order_status")
-                    or ""
-                ).upper()
-                if st in ("CANCELED", "CANCELLED", "REJECTED", "EXPIRED", "FAILED"):
-                    self._last_cov_saw_dead_pend = True
-                try:
-                    fq = float(
-                        d_obj.get("filled_quantity")
-                        or d_obj.get("filled_qty")
-                        or d_obj.get("total_filled_quantity")
-                        or 0.0
+                detail_items = self._iter_wb_detail_orders(d_obj)
+                single_sub = len(detail_items) == 1
+                for sub_d in detail_items:
+                    wb_df = self._extract_wb_single_leg_fields(sub_d)
+                    st = wb_df["status"]
+                    if st in ("CANCELED", "CANCELLED", "REJECTED", "EXPIRED", "FAILED"):
+                        self._last_cov_saw_dead_pend = True
+                    fq = float(wb_df["fq"])
+                    rq = float(wb_df["rem_raw"] or 0.0)
+                    fallback_q = (
+                        float(wb_df["orig_q"])
+                        if float(wb_df["orig_q"]) > 0.0
+                        else (float(pend[2]) if single_sub else 0.0)
                     )
-                except Exception:
-                    fq = 0.0
-                try:
-                    rq = float(
-                        d_obj.get("remain_quantity")
-                        or d_obj.get("unfilled_quantity")
-                        or 0.0
-                    )
-                except Exception:
-                    rq = 0.0
-                if st in (
-                    "WORKING",
-                    "NEW",
-                    "SUBMITTED",
-                    "PENDING",
-                    "PARTIAL_FILLED",
-                    "PARTIALLY_FILLED",
-                    "QUEUED",
-                ):
-                    working_qty += (
-                        rq if rq > 0 else max(0.0, float(pend[2]) - fq)
-                    )
-                if fq > 0 or st == "FILLED":
-                    filled_qty += fq if fq > 0 else float(pend[2])
+                    if st in (
+                        "WORKING",
+                        "NEW",
+                        "SUBMITTED",
+                        "PENDING",
+                        "PARTIAL_FILLED",
+                        "PARTIALLY_FILLED",
+                        "QUEUED",
+                    ):
+                        working_qty += (
+                            rq if rq > 0 else max(0.0, fallback_q - fq)
+                        )
+                    if fq > 0 or st == "FILLED":
+                        filled_qty += fq if fq > 0 else fallback_q
 
         if not open_lookup_ok or (need_detail_lookup and not detail_lookup_ok):
             self.last_coverage_lookup_failed = True
@@ -16016,17 +19956,20 @@ class WebullAdapter:
                     if not isinstance(it, dict):
                         continue
                     sub_ords = it.get("orders")
-                    has_own_qty = any(
-                        it.get(k) is not None
-                        for k in (
-                            "filled_quantity",
-                            "filled_qty",
-                            "total_filled_quantity",
-                            "filledQuantity",
+                    has_own_qty = (
+                        self._wb_pos_float(
+                            it,
+                            (
+                                "filled_quantity",
+                                "filled_qty",
+                                "total_filled_quantity",
+                                "filledQuantity",
+                            ),
                         )
+                        > 0.0
                     )
                     if isinstance(sub_ords, list) and sub_ords and not has_own_qty:
-                        for sub_it in sub_ords:
+                        for sub_it in self._iter_wb_detail_orders(it):
                             if isinstance(sub_it, dict):
                                 added.append(sub_it)
                     else:
@@ -16113,14 +20056,8 @@ class WebullAdapter:
                 return False
 
             def _item_epoch(it_d):
-                raw_t = (
-                    it_d.get("filled_time")
-                    or it_d.get("update_time")
-                    or it_d.get("create_time")
-                    or it_d.get("placed_time")
-                    or it_d.get("transaction_time")
-                )
-                return self._webull_ts_to_epoch(raw_t)
+                wb_it_f = self._extract_wb_single_leg_fields(it_d)
+                return self._webull_ts_to_epoch(wb_it_f["raw_ts"])
 
             try:
                 y_i, m_i, d_i = (int(p) for p in str(today_str).split("-"))
@@ -16509,32 +20446,16 @@ class WebullAdapter:
             for o in orders:
                 if not isinstance(o, dict):
                     continue
-                st = str(
-                    o.get("status") or o.get("order_status") or ""
-                ).upper()
-                try:
-                    fq = float(
-                        o.get("filled_quantity")
-                        or o.get("filled_qty")
-                        or o.get("total_filled_quantity")
-                        or o.get("filledQuantity")
-                        or 0.0
-                    )
-                except Exception:
-                    fq = 0.0
+                wb_f = self._extract_wb_single_leg_fields(o)
+                st = wb_f["status"]
+                fq = float(wb_f["fq"])
                 if fq <= 0.0 and st not in (
                     "FILLED",
                     "PARTIAL_FILLED",
                     "PARTIALLY_FILLED",
                 ):
                     continue
-                raw_t = str(
-                    o.get("filled_time")
-                    or o.get("update_time")
-                    or o.get("create_time")
-                    or o.get("placed_time")
-                    or today_str
-                )
+                raw_t = str(wb_f["raw_ts"] or today_str)
                 if (
                     today_str in raw_t
                     or not re.search(r"\d{4}-\d{2}-\d{2}", raw_t)
@@ -16592,6 +20513,230 @@ class WebullAdapter:
         except Exception:
             return 0.0
 
+    @staticmethod
+    def _wb_pos_float(d, keys):
+        """Returns the first strictly positive float parsed from `d` across `keys`,
+        ignoring None/empty/'0' wrapper strings so truthy '0' never short-circuits."""
+        if not isinstance(d, dict):
+            return 0.0
+        for k in keys:
+            raw = d.get(k)
+            if raw is None:
+                continue
+            s_val = str(raw).strip()
+            if not s_val:
+                continue
+            try:
+                fv = float(s_val)
+                if fv > 0.0:
+                    return fv
+            except Exception:
+                pass
+        return 0.0
+
+    @staticmethod
+    def _wb_nonneg_float(d, keys):
+        """Returns the first >0 float from `d` across `keys`, else 0.0 if any key
+        parsed to 0.0, else None."""
+        if not isinstance(d, dict):
+            return None
+        saw_zero = False
+        for k in keys:
+            raw = d.get(k)
+            if raw is None:
+                continue
+            s_val = str(raw).strip()
+            if not s_val:
+                continue
+            try:
+                fv = float(s_val)
+                if fv > 0.0:
+                    return fv
+                if fv == 0.0:
+                    saw_zero = True
+            except Exception:
+                pass
+        return 0.0 if saw_zero else None
+
+    @staticmethod
+    def _wb_first_nonempty_str(d, keys, skip_zero=False):
+        if not isinstance(d, dict):
+            return ""
+        for k in keys:
+            raw = d.get(k)
+            if raw is None:
+                continue
+            s_val = str(raw).strip()
+            if not s_val:
+                continue
+            if skip_zero and s_val in ("0", "0.0"):
+                continue
+            return s_val
+        return ""
+
+    @staticmethod
+    def _is_wb_option_order(o):
+        """Distinguishes option orders from Webull order_v3 single-leg equity orders
+        that carry an explicit EQUITY leg inside `legs[0]`."""
+        if not isinstance(o, dict):
+            return False
+        o_itype = str(
+            o.get("instrument_type") or o.get("asset_type") or ""
+        ).strip().upper()
+        if "OPT" in o_itype:
+            return True
+        legs = o.get("legs")
+        if isinstance(legs, list) and len(legs) > 1:
+            return True
+        if isinstance(legs, list) and len(legs) == 1 and isinstance(legs[0], dict):
+            lg0 = legs[0]
+            lg0_itype = str(
+                lg0.get("instrument_type") or lg0.get("asset_type") or ""
+            ).strip().upper()
+            if "OPT" in lg0_itype or any(
+                lg0.get(k)
+                for k in ("option_type", "strike_price", "option_expire_date")
+            ):
+                return True
+            if lg0_itype in ("EQUITY", "STOCK", "ETF") or o_itype in (
+                "EQUITY",
+                "STOCK",
+                "ETF",
+            ):
+                return False
+            return True
+        return False
+
+    @classmethod
+    def _extract_wb_single_leg_fields(cls, o):
+        """Extracts fill/quantity/price/timestamp/side/symbol fields from a Webull
+        order dict with float-safe fallback to `legs[0]` strictly for single-leg orders."""
+        if not isinstance(o, dict):
+            return {
+                "fq": 0.0,
+                "orig_q": 0.0,
+                "rem_raw": None,
+                "avg_px": None,
+                "used_leg_px": False,
+                "raw_ts": "",
+                "side": "",
+                "intent": "",
+                "eq_sym": "",
+                "status": "",
+            }
+        legs = o.get("legs")
+        lg0 = (
+            legs[0]
+            if (isinstance(legs, list) and len(legs) == 1 and isinstance(legs[0], dict))
+            else {}
+        )
+        fq_keys = (
+            "filled_quantity",
+            "filled_qty",
+            "total_filled_quantity",
+            "filledQuantity",
+        )
+        fq = cls._wb_pos_float(o, fq_keys) or cls._wb_pos_float(lg0, fq_keys)
+        orig_keys = ("total_quantity", "quantity", "qty")
+        orig_q = cls._wb_pos_float(o, orig_keys) or cls._wb_pos_float(lg0, orig_keys)
+        rem_keys = ("remain_quantity", "unfilled_quantity", "remain_qty")
+        rem_top = cls._wb_nonneg_float(o, rem_keys)
+        rem_lg = cls._wb_nonneg_float(lg0, rem_keys)
+        if rem_top is None or (
+            rem_top == 0.0 and fq == 0.0 and rem_lg is not None and rem_lg > 0.0
+        ):
+            rem_raw = rem_lg
+        else:
+            rem_raw = rem_top
+        px_keys = (
+            "avg_filled_price",
+            "filled_price",
+            "avg_price",
+            "average_price",
+            "deal_avg_price",
+        )
+        px_top = cls._wb_pos_float(o, px_keys)
+        px_lg = cls._wb_pos_float(lg0, px_keys)
+        avg_px = px_top if px_top > 0.0 else (px_lg if px_lg > 0.0 else None)
+        ts_keys = (
+            "filled_time",
+            "update_time",
+            "create_time",
+            "placed_time",
+            "transaction_time",
+        )
+        raw_ts = cls._wb_first_nonempty_str(
+            o, ts_keys, skip_zero=True
+        ) or cls._wb_first_nonempty_str(lg0, ts_keys, skip_zero=True)
+        side = (
+            cls._wb_first_nonempty_str(o, ("side", "action"))
+            or cls._wb_first_nonempty_str(lg0, ("side", "action"))
+        ).upper()
+        intent = (
+            cls._wb_first_nonempty_str(o, ("position_intent", "intent"))
+            or cls._wb_first_nonempty_str(lg0, ("position_intent", "intent"))
+        ).upper()
+        o_tkr = o.get("ticker") if isinstance(o.get("ticker"), dict) else {}
+        lg_tkr = lg0.get("ticker") if isinstance(lg0.get("ticker"), dict) else {}
+        eq_sym = (
+            cls._wb_first_nonempty_str(o, ("symbol",))
+            or cls._wb_first_nonempty_str(o_tkr, ("symbol",))
+            or cls._wb_first_nonempty_str(lg0, ("symbol",))
+            or cls._wb_first_nonempty_str(lg_tkr, ("symbol",))
+        )
+        st = (
+            cls._wb_first_nonempty_str(o, ("status", "order_status"))
+            or cls._wb_first_nonempty_str(lg0, ("status", "order_status"))
+        ).upper()
+        return {
+            "fq": fq,
+            "orig_q": orig_q,
+            "rem_raw": rem_raw,
+            "avg_px": avg_px,
+            "used_leg_px": bool(px_top <= 0.0 and px_lg > 0.0),
+            "raw_ts": raw_ts,
+            "side": side,
+            "intent": intent,
+            "eq_sym": eq_sym,
+            "status": st,
+        }
+
+    @classmethod
+    def _iter_wb_detail_orders(cls, obj):
+        """Iteratively unwraps Webull order_v3 combo/container wrappers whose
+        top-level filled_qty is absent/'0' and whose sub-orders live in `orders`."""
+        if not isinstance(obj, dict):
+            return []
+        fq_keys = (
+            "filled_quantity",
+            "filled_qty",
+            "total_filled_quantity",
+            "filledQuantity",
+        )
+        out = []
+        stack = [obj]
+        seen_ids = set()
+        while stack:
+            cur = stack.pop()
+            if not isinstance(cur, dict):
+                continue
+            cid_ptr = id(cur)
+            if cid_ptr in seen_ids:
+                continue
+            seen_ids.add(cid_ptr)
+            sub_ords = cur.get("orders")
+            if (
+                isinstance(sub_ords, list)
+                and sub_ords
+                and cls._wb_pos_float(cur, fq_keys) <= 0.0
+            ):
+                for sub_it in reversed(sub_ords):
+                    if isinstance(sub_it, dict):
+                        stack.append(sub_it)
+            else:
+                out.append(cur)
+        return out
+
     def has_non_ignored_closing_fills_since(
         self, since_epoch, was_flat_at_save=True, until_epoch=None
     ):
@@ -16616,42 +20761,22 @@ class WebullAdapter:
             for o in orders:
                 if not isinstance(o, dict):
                     continue
-                st = str(
-                    o.get("status") or o.get("order_status") or ""
-                ).upper()
-                try:
-                    fq = float(
-                        o.get("filled_quantity")
-                        or o.get("filled_qty")
-                        or o.get("total_filled_quantity")
-                        or o.get("filledQuantity")
-                        or 0.0
-                    )
-                except Exception:
-                    fq = 0.0
+                wb_f = self._extract_wb_single_leg_fields(o)
+                st = wb_f["status"]
+                fq = float(wb_f["fq"])
                 if fq <= 0.0 and st not in (
                     "FILLED",
                     "PARTIAL_FILLED",
                     "PARTIALLY_FILLED",
                 ):
                     continue
-                raw_t = (
-                    o.get("filled_time")
-                    or o.get("update_time")
-                    or o.get("create_time")
-                    or o.get("placed_time")
-                )
+                raw_t = wb_f["raw_ts"]
                 ep = self._webull_ts_to_epoch(raw_t)
                 if ep <= 0.0 or ep < cutoff:
                     continue
                 if ceil_ep is not None and ep > ceil_ep:
                     continue
-                o_itype = str(
-                    o.get("instrument_type")
-                    or o.get("asset_type")
-                    or "EQUITY"
-                ).upper()
-                o_is_opt = ("OPT" in o_itype) or bool(o.get("legs"))
+                o_is_opt = self._is_wb_option_order(o)
                 if o_is_opt:
                     o_meta = self._parse_option_contract_meta(o)
                     o_sym = (
@@ -16659,18 +20784,12 @@ class WebullAdapter:
                         or o_meta.get("raw_symbol", "")
                     )
                 else:
-                    o_sym = (
-                        o.get("symbol")
-                        or (o.get("ticker") or {}).get("symbol")
-                        or ""
-                    )
+                    o_sym = wb_f["eq_sym"]
                 o_sym = str(o_sym or "").strip()
                 if not o_sym or is_position_ignored(o_sym, is_opt=o_is_opt):
                     continue
-                o_side = str(o.get("side") or o.get("action") or "").upper()
-                o_intent = str(
-                    o.get("position_intent") or o.get("intent") or ""
-                ).upper()
+                o_side = wb_f["side"]
+                o_intent = wb_f["intent"]
                 is_closing = (
                     o_side == "SELL"
                     or "CLOSE" in o_intent
@@ -16737,19 +20856,11 @@ class WebullAdapter:
             wb_out = []
             wb_seq = 0
             for o_idx, o in enumerate(wb_raw_orders):
-                st = str(
-                    o.get("status") or o.get("order_status") or ""
-                ).upper()
-                try:
-                    fq = float(
-                        o.get("filled_quantity")
-                        or o.get("filled_qty")
-                        or o.get("total_filled_quantity")
-                        or o.get("filledQuantity")
-                        or 0.0
-                    )
-                except Exception:
-                    fq = 0.0
+                if not isinstance(o, dict):
+                    continue
+                wb_f = self._extract_wb_single_leg_fields(o)
+                st = wb_f["status"]
+                fq = float(wb_f["fq"])
                 if fq <= 0.0 and st not in (
                     "FILLED",
                     "PARTIAL_FILLED",
@@ -16757,21 +20868,11 @@ class WebullAdapter:
                 ):
                     continue
                 if fq <= 0.0:
-                    try:
-                        fq = float(
-                            o.get("quantity") or o.get("total_quantity") or 0.0
-                        )
-                    except Exception:
-                        fq = 0.0
+                    fq = float(wb_f["orig_q"])
                 if fq <= 0.0:
                     continue
 
-                raw_t = (
-                    o.get("filled_time")
-                    or o.get("update_time")
-                    or o.get("create_time")
-                    or o.get("placed_time")
-                )
+                raw_t = wb_f["raw_ts"]
                 ep = self._webull_ts_to_epoch(raw_t)
                 if ep <= 0.0 or ep < cutoff:
                     continue
@@ -16827,17 +20928,14 @@ class WebullAdapter:
                             "price": None,
                             "fill_epoch": ep,
                             "multi_leg_unknown": True,
+                            "order_status": st,
+                            "exec_type": "WB_MULTI",
                             "_seq": wb_seq,
                         }
                     )
                     continue
 
-                o_itype = str(
-                    o.get("instrument_type")
-                    or o.get("asset_type")
-                    or "EQUITY"
-                ).upper()
-                o_is_opt = ("OPT" in o_itype) or bool(legs_arr)
+                o_is_opt = self._is_wb_option_order(o)
                 if o_is_opt:
                     o_meta = self._parse_option_contract_meta(o)
                     disp_sym = (
@@ -16851,39 +20949,17 @@ class WebullAdapter:
                         else f"{disp_sym} (OPT)"
                     )
                 else:
-                    disp_sym = str(
-                        o.get("symbol")
-                        or (o.get("ticker") or {}).get("symbol")
-                        or ""
-                    ).strip()
+                    disp_sym = str(wb_f["eq_sym"] or "").strip()
                     raw_sym = disp_sym
                     tag_sym = disp_sym
                 if not disp_sym or is_position_ignored(disp_sym, is_opt=o_is_opt):
                     continue
 
-                o_side = str(o.get("side") or o.get("action") or "").upper()
+                o_side = wb_f["side"]
                 if o_side not in ("BUY", "SELL"):
                     continue
-                o_intent = str(
-                    o.get("position_intent") or o.get("intent") or o_side
-                ).upper()
-
-                wb_px = None
-                for px_k in (
-                    "avg_filled_price",
-                    "filled_price",
-                    "avg_price",
-                    "average_price",
-                    "deal_avg_price",
-                ):
-                    if o.get(px_k) is not None and str(o.get(px_k)).strip() != "":
-                        try:
-                            c_px = float(o.get(px_k))
-                            if c_px > 0.0:
-                                wb_px = c_px
-                                break
-                        except Exception:
-                            pass
+                o_intent = wb_f["intent"] or o_side
+                wb_px = wb_f["avg_px"]
 
                 synth_id = oid_raw or f"SYNTH:{raw_sym}:{o_side}:{raw_t}"
                 wb_seq += 1
@@ -16901,6 +20977,8 @@ class WebullAdapter:
                         "price": wb_px,
                         "fill_epoch": ep,
                         "multi_leg_unknown": False,
+                        "order_status": st,
+                        "exec_type": "WB_LEG" if wb_f["used_leg_px"] else "WB_TOP",
                         "_seq": wb_seq,
                     }
                 )
@@ -17075,12 +21153,7 @@ class WebullAdapter:
         if pace_for_verify:
             self._pace_position_verify_call()
         else:
-            with self._pos_pace_lock:
-                now_u = time.time()
-                self._last_pos_call_ts = now_u
-                self._next_pos_slot_ts = max(
-                    self._next_pos_slot_ts, now_u + WEBULL_POS_MIN_INTERVAL_SEC
-                )
+            self._debit_unpaced_pos_token()
         try:
             res = self._call_get_positions()
             if res.status_code == 200:
@@ -17146,23 +21219,31 @@ class WebullAdapter:
                         self._last_open_opt[self.account_id] = (now_t, list(open_opt))
                 return open_eq
             if res.status_code == 429:
-                self._rate_limit_until = max(
-                    self._rate_limit_until, time.time() + 2.5
+                c10, c60 = self._record_pos_429_and_stats()
+                log_event(
+                    "ERROR",
+                    f"Webull get_open_equity_positions HTTP {res.status_code} "
+                    f"(pos_calls_10s={c10}, pos_calls_60s={c60})",
                 )
-            log_event(
-                "ERROR",
-                f"Webull get_open_equity_positions HTTP {res.status_code}"
-            )
+            else:
+                log_event(
+                    "ERROR",
+                    f"Webull get_open_equity_positions HTTP {res.status_code}"
+                )
         except Exception as e:
             err_s = str(e)
             if "429" in err_s or "too many requests" in err_s.lower():
-                self._rate_limit_until = max(
-                    self._rate_limit_until, time.time() + 2.5
+                c10, c60 = self._record_pos_429_and_stats()
+                log_event(
+                    "ERROR",
+                    f"Webull get_open_equity_positions exception: {e} "
+                    f"(pos_calls_10s={c10}, pos_calls_60s={c60})",
                 )
-            log_event(
-                "ERROR",
-                f"Webull get_open_equity_positions exception: {e}"
-            )
+            else:
+                log_event(
+                    "ERROR",
+                    f"Webull get_open_equity_positions exception: {e}"
+                )
         self.last_positions_fetch_ok = False
         if allow_stale_cache:
             with self._cache_lock:
@@ -17222,12 +21303,7 @@ class WebullAdapter:
         if pace_for_verify:
             self._pace_position_verify_call()
         else:
-            with self._pos_pace_lock:
-                now_u = time.time()
-                self._last_pos_call_ts = now_u
-                self._next_pos_slot_ts = max(
-                    self._next_pos_slot_ts, now_u + WEBULL_POS_MIN_INTERVAL_SEC
-                )
+            self._debit_unpaced_pos_token()
         try:
             res = self._call_get_positions()
             if res.status_code == 200:
@@ -17293,23 +21369,31 @@ class WebullAdapter:
                         self._last_open_opt[self.account_id] = (now_t, list(open_opt))
                 return open_opt
             if res.status_code == 429:
-                self._rate_limit_until = max(
-                    self._rate_limit_until, time.time() + 2.5
+                c10, c60 = self._record_pos_429_and_stats()
+                log_event(
+                    "ERROR",
+                    f"Webull get_open_option_positions HTTP {res.status_code} "
+                    f"(pos_calls_10s={c10}, pos_calls_60s={c60})",
                 )
-            log_event(
-                "ERROR",
-                f"Webull get_open_option_positions HTTP {res.status_code}"
-            )
+            else:
+                log_event(
+                    "ERROR",
+                    f"Webull get_open_option_positions HTTP {res.status_code}"
+                )
         except Exception as e:
             err_s = str(e)
             if "429" in err_s or "too many requests" in err_s.lower():
-                self._rate_limit_until = max(
-                    self._rate_limit_until, time.time() + 2.5
+                c10, c60 = self._record_pos_429_and_stats()
+                log_event(
+                    "ERROR",
+                    f"Webull get_open_option_positions exception: {e} "
+                    f"(pos_calls_10s={c10}, pos_calls_60s={c60})",
                 )
-            log_event(
-                "ERROR",
-                f"Webull get_open_option_positions exception: {e}"
-            )
+            else:
+                log_event(
+                    "ERROR",
+                    f"Webull get_open_option_positions exception: {e}"
+                )
         self.last_positions_fetch_ok = False
         if allow_stale_cache:
             with self._cache_lock:
@@ -17933,6 +22017,22 @@ class WebullAdapter:
             self.last_error = "HTTP 429"
             return None, True, 0.0, {}, False
 
+        if not pace_as_verify:
+            self._ensure_pos_bucket_attrs()
+            if _manual_flatten_in_flight or now_ts < float(
+                getattr(self, "_verify_active_until", 0.0) or 0.0
+            ):
+                with self._cache_lock:
+                    cached_snap = (
+                        self._last_good_snapshot.get(start_acct_id)
+                        if self._snapshot_gen == snap_gen_at_start
+                        else None
+                    )
+                if cached_snap and (now_ts - cached_snap[0]) <= 15.0:
+                    self.last_snapshot_was_cached = True
+                    return cached_snap[1]
+
+        in_pos_call = False
         try:
             if pace_as_verify:
                 self._reserve_pos_slot(
@@ -17940,18 +22040,19 @@ class WebullAdapter:
                 )
             else:
                 self._reserve_pos_slot(own_gap=2.10, owner="dl")
+            in_pos_call = True
             p_res = self._call_get_positions(acct_id=start_acct_id)
+            in_pos_call = False
             if self.account_id != start_acct_id or broker_reconfig_in_progress:
                 return None, True, 0.0, {}, False
             if p_res.status_code == 429:
-                self._rate_limit_until = max(
-                    self._rate_limit_until, time.time() + 2.5
-                )
+                c10, c60 = self._record_pos_429_and_stats()
                 if (time.time() - self._last_429_log_ts) >= 30.0:
                     self._last_429_log_ts = time.time()
                     log_event(
                         "WARN",
-                        "Webull rate limit (HTTP 429) — backing off 2.5s and holding last snapshot."
+                        f"Webull rate limit (HTTP 429) — backing off 2.5s and holding last snapshot "
+                        f"(pos_calls_10s={c10}, pos_calls_60s={c60})."
                     )
                 with self._cache_lock:
                     cached_snap = (
@@ -18319,14 +22420,19 @@ class WebullAdapter:
         except Exception as e:
             err_s = str(e)
             if "429" in err_s or "too many requests" in err_s.lower():
-                self._rate_limit_until = max(
-                    self._rate_limit_until, time.time() + 2.5
-                )
+                if in_pos_call:
+                    c10_ex, c60_ex = self._record_pos_429_and_stats()
+                    stats_ex_sfx = f" (pos_calls_10s={c10_ex}, pos_calls_60s={c60_ex})"
+                else:
+                    self._rate_limit_until = max(
+                        self._rate_limit_until, time.time() + 2.5
+                    )
+                    stats_ex_sfx = ""
                 if (time.time() - self._last_429_log_ts) >= 30.0:
                     self._last_429_log_ts = time.time()
                     log_event(
                         "WARN",
-                        "Webull rate limit (HTTP 429) — backing off 2.5s and holding last snapshot."
+                        f"Webull rate limit (HTTP 429) — backing off 2.5s and holding last snapshot{stats_ex_sfx}."
                     )
                 with self._cache_lock:
                     cached_snap = (
@@ -20225,15 +24331,14 @@ def _get_halt_breach_lockout_info(hb_dict=None):
         else (pending_halt_breach or {})
     )
     b_type = str(hb_d.get("type") or "OPEN_PNL").upper()
+    ao_eff, _, _, _, los_eff, dl_m_eff = apply_commit_week_action_clamps(config)
     if (
         b_type in ("DONE_TODAY", "COOLDOWN_STRAGGLER", "SESSION_PACING")
-        or config.get("alarms_only_mode", False)
+        or ao_eff
     ):
         return False, 0.0, ""
     if b_type == "DAILY":
-        en = bool(config.get("enable_lock_os", False))
-        mins = float(config.get("daily_lock_mins", 15.0))
-        return en, mins, "Daily Breach OS Lockout"
+        return bool(los_eff), float(dl_m_eff), "Daily Breach OS Lockout"
     en = bool(config.get("enable_open_cooldown", False))
     mins = float(config.get("open_cooldown_mins", 1.0))
     return en, mins, "Penalty Box OS Lockout"
@@ -20242,7 +24347,8 @@ def _get_halt_breach_lockout_info(hb_dict=None):
 def _is_halt_breach_auto_flatten_armed(hb_dict=None):
     """Returns True when the active pending_halt_breach was triggered by (or
     upgraded to) a guardrail rule with automated equity flattening enabled."""
-    if config.get("alarms_only_mode", False) and not done_for_today:
+    ao_eff, flat_eff, _, _, _, _ = apply_commit_week_action_clamps(config)
+    if ao_eff and not done_for_today:
         return False
     if done_for_today:
         return True
@@ -20257,9 +24363,9 @@ def _is_halt_breach_auto_flatten_armed(hb_dict=None):
     if b_type == "COOLDOWN_STRAGGLER":
         return True
     if b_type == "SESSION_PACING":
-        return not bool(config.get("alarms_only_mode", False))
+        return not bool(ao_eff)
     if b_type == "DAILY":
-        return bool(config.get("enable_auto_flatten", False))
+        return bool(flat_eff)
     if b_type == "CONSEC_LOSS":
         return bool(config.get("enable_consec_loss_cooldown", False))
     return bool(config.get("enable_open_flatten", False))
@@ -20319,6 +24425,22 @@ def _with_mute_idle_prefix(txt, compact=False):
         return f"🔇 {txt}"
     lbl = "MUTED" if s_tag == "Muted" else "VOL 0%"
     return f"🔇 {lbl} · {txt}"
+
+
+def _is_active_breach_weekly(cfg=None):
+    c = cfg if isinstance(cfg, dict) else config
+    if str(active_breach_source or "").strip().upper() == "WEEKLY_CARRYOVER":
+        return True
+    snap = get_live_weekly_status_snapshot(cfg=c)
+    if snap.get("enabled") and (
+        snap.get("weekly_breached_latched") or snap.get("is_weekly_breached")
+    ):
+        try:
+            if describe_active_floor(c)[2] == "WK CAP":
+                return True
+        except Exception:
+            return True
+    return False
 
 
 def get_full_idle_button_text():
@@ -20385,6 +24507,16 @@ def get_full_idle_button_text():
             f"⚠️ PRE-EXISTING POSITION ({g_lbl}): STOP EXEMPT UNTIL CLOSED OR ADDED"
         )
     if is_post_breach_force_flatten_active():
+        if _is_active_breach_weekly(config):
+            if is_weekly_limit_committed(cfg=config):
+                return _with_mute_idle_prefix(
+                    f"🚨 WEEKLY STOP BREACHED ({b_name}): NEW TRADES AUTO-FLATTENED — "
+                    f"LOCKED UNTIL MON 12:00 AM ET"
+                )
+            return _with_mute_idle_prefix(
+                f"🚨 WEEKLY STOP BREACHED ({b_name}): NEW TRADES AUTO-FLATTENED — "
+                f"ADJUST WEEKLY LIMIT IN SETTINGS"
+            )
         return _with_mute_idle_prefix(
             f"🚨 BREACH LOCKOUT ({b_name}): NEW TRADES AUTO-FLATTENED — "
             f"RAISE LIMITS OR RE-ZERO IN SETTINGS"
@@ -20414,6 +24546,8 @@ def get_full_idle_button_text():
     pills = [b_name]
     if is_committed_for_today():
         pills.append("🔒 COMMITTED")
+    elif is_weekly_limit_committed(cfg=config):
+        pills.append("🔒 WK LOCKED")
     if pst_full["window_on"]:
         pills.append(f"WIN({pst_full['win_compact']} ET)")
     if pst_full["max_on"]:
@@ -20435,7 +24569,11 @@ def get_full_idle_button_text():
         else:
             pills.append(f"TILT STOP (0/{c_cnt} · {c_win:g}m)")
     if is_locked_down:
-        pills.append("DAY STOP: BREACHED (DISARMED)")
+        pills.append(
+            "WEEKLY STOP: BREACHED (DISARMED)"
+            if _is_active_breach_weekly(config)
+            else "DAY STOP: BREACHED (DISARMED)"
+        )
     else:
         daily_parts = []
         if config.get("enable_auto_flatten", False):
@@ -20452,6 +24590,10 @@ def get_full_idle_button_text():
             dl_m = config.get("daily_lock_mins", 15.0)
             daily_parts.append(
                 f"LOCK OS ({dl_m:g}m)" if dl_m > 0 else "LOCK OS (1x)"
+            )
+        if config.get("enable_weekly_loss_limit", False):
+            daily_parts.append(
+                f"WK(-${abs(float(config.get('weekly_max_loss', 3000.0))):,.0f})"
             )
         if daily_parts:
             pills.append(" + ".join(daily_parts))
@@ -20524,6 +24666,10 @@ def get_medium_idle_button_text():
             f"⚠️ PRE-EXISTING ({g_lbl}): STOP EXEMPT UNTIL CLOSED"
         )
     if is_post_breach_force_flatten_active():
+        if _is_active_breach_weekly(config):
+            return _with_mute_idle_prefix(
+                "🚨 WEEKLY BREACH: NEW TRADES AUTO-FLATTENED"
+            )
         return _with_mute_idle_prefix(
             "🚨 BREACH LOCKOUT: NEW TRADES AUTO-FLATTENED"
         )
@@ -20550,6 +24696,8 @@ def get_medium_idle_button_text():
     pills = [b_name]
     if is_committed_for_today():
         pills.append("🔒 COMMIT")
+    elif is_weekly_limit_committed(cfg=config):
+        pills.append("🔒 WK")
     if pst_med["window_on"]:
         pills.append(f"WIN({pst_med['win_compact']})")
     if pst_med["max_on"]:
@@ -20571,7 +24719,11 @@ def get_medium_idle_button_text():
         else:
             pills.append(f"TILT(0/{c_cnt} {c_win:g}m)")
     if is_locked_down:
-        pills.append("DAY STOP: BREACHED")
+        pills.append(
+            "WEEKLY STOP: BREACHED"
+            if _is_active_breach_weekly(config)
+            else "DAY STOP: BREACHED"
+        )
     else:
         daily_parts = []
         if config.get("enable_auto_flatten", False):
@@ -20584,6 +24736,10 @@ def get_medium_idle_button_text():
             dl_m = config.get("daily_lock_mins", 15.0)
             daily_parts.append(
                 f"LOCK({dl_m:g}m)" if dl_m > 0 else "LOCK(1x)"
+            )
+        if config.get("enable_weekly_loss_limit", False):
+            daily_parts.append(
+                f"WK(-${abs(float(config.get('weekly_max_loss', 3000.0))):,.0f})"
             )
         if daily_parts:
             pills.extend(daily_parts)
@@ -20641,13 +24797,23 @@ def get_idle_button_text():
             return _with_mute_idle_prefix("● ALARMS ONLY", compact=True)
         if base_full.startswith("PACING LOCK"):
             return _with_mute_idle_prefix(
-                "🔒 PACING LOCK" if is_committed_for_today() else "PACING LOCK",
+                "🔒 PACING LOCK"
+                if (is_committed_for_today() or is_weekly_limit_committed(cfg=config))
+                else "PACING LOCK",
                 compact=True,
             )
         if is_locked_down:
-            return _with_mute_idle_prefix("⚠️ DAY BREACHED", compact=True)
+            return _with_mute_idle_prefix(
+                "⚠️ WK BREACHED"
+                if _is_active_breach_weekly(config)
+                else "⚠️ DAY BREACHED",
+                compact=True,
+            )
         return _with_mute_idle_prefix(
-            "🔒 ARMED" if is_committed_for_today() else "● ARMED", compact=True
+            "🔒 ARMED"
+            if (is_committed_for_today() or is_weekly_limit_committed(cfg=config))
+            else "● ARMED",
+            compact=True,
         )
     if n_cols == 4:
         return get_medium_idle_button_text()
@@ -22556,7 +26722,7 @@ def _run_post_lock_watchdog(
                 adapter,
                 allow_stale_cache=False,
                 pace_for_verify=True,
-                reuse_paired_eq_read=True,
+                reuse_paired_eq_read=(p_eq is not None),
             )
             if opt_armed and hasattr(adapter, "get_open_option_positions")
             else []
@@ -22592,10 +26758,12 @@ def _run_post_lock_watchdog(
                 not is_one_shot and not cooldown_active and not _is_seq_superseded()
             ):
                 return False
+            eq_refreshed_wd = False
             if post_pos is None:
                 post_pos = _call_adapter_open_eq(
                     adapter, allow_stale_cache=False, pace_for_verify=True
                 )
+                eq_refreshed_wd = post_pos is not None
             if (
                 opt_armed
                 and post_opt is None
@@ -22605,7 +26773,7 @@ def _run_post_lock_watchdog(
                     adapter,
                     allow_stale_cache=False,
                     pace_for_verify=True,
-                    reuse_paired_eq_read=True,
+                    reuse_paired_eq_read=eq_refreshed_wd,
                 )
             if _should_abort_wd():
                 return False
@@ -22620,7 +26788,7 @@ def _run_post_lock_watchdog(
                 log_event(
                     "GUARDRAIL",
                     f"POST-LOCK WATCHDOG STAGE 1 (2.0s | {lock_context}){seq_note}: "
-                    f"Triple-confirmed 0 open equity shares"
+                    f"Confirmed 0 open equity shares"
                     + (" and 0 open option contracts." if opt_armed else ".")
                 )
                 if (
@@ -24662,6 +28830,66 @@ def flatten_equities(
                 )
                 return [x for x in pos_list if x[0] not in confirmed_closed_set]
 
+            def _fetch_triple_confirm_step(clean_results=True):
+                _touch_data_loop_heartbeat()
+                time.sleep(_triple_sleep_s)
+                _touch_data_loop_heartbeat()
+                eq_c = _call_adapter_open_eq(
+                    adapter,
+                    allow_stale_cache=False,
+                    pace_for_verify=True,
+                )
+                opt_c = (
+                    _call_adapter_open_opt(
+                        adapter,
+                        allow_stale_cache=False,
+                        pace_for_verify=True,
+                        reuse_paired_eq_read=(eq_c is not None),
+                    )
+                    if include_options
+                    and hasattr(adapter, "get_open_option_positions")
+                    else []
+                )
+                if clean_results:
+                    eq_c = _clean_pos(eq_c)
+                    opt_c = _clean_pos(opt_c)
+                if eq_c is None or (include_options and opt_c is None):
+                    if not _is_demo_ad and getattr(adapter, "name", "") != "WEBULL":
+                        retry_sl = min(
+                            2.5,
+                            max(
+                                0.35,
+                                float(
+                                    getattr(adapter, "_rate_limit_until", 0.0)
+                                    or 0.0
+                                )
+                                - time.time(),
+                            ),
+                        )
+                        _touch_data_loop_heartbeat()
+                        time.sleep(retry_sl)
+                        _touch_data_loop_heartbeat()
+                    eq_c = _call_adapter_open_eq(
+                        adapter,
+                        allow_stale_cache=False,
+                        pace_for_verify=True,
+                    )
+                    opt_c = (
+                        _call_adapter_open_opt(
+                            adapter,
+                            allow_stale_cache=False,
+                            pace_for_verify=True,
+                            reuse_paired_eq_read=(eq_c is not None),
+                        )
+                        if include_options
+                        and hasattr(adapter, "get_open_option_positions")
+                        else []
+                    )
+                    if clean_results:
+                        eq_c = _clean_pos(eq_c)
+                        opt_c = _clean_pos(opt_c)
+                return eq_c, opt_c
+
             if should_exec:
                 log_event(
                     "FLATTEN",
@@ -24695,9 +28923,11 @@ def flatten_equities(
                     initial_abs_opt.setdefault(item[0], abs(float(item[1])))
 
                 _t_cn0 = time.monotonic()
-                adapter.cancel_all_working_orders(
-                    preserve_market_close_map=init_preserve_map,
-                    cancel_options=include_options,
+                cancelled_any = bool(
+                    adapter.cancel_all_working_orders(
+                        preserve_market_close_map=init_preserve_map,
+                        cancel_options=include_options,
+                    )
                 )
                 cancel_ms = (time.monotonic() - _t_cn0) * 1000.0
                 _notify_status(
@@ -24708,16 +28938,72 @@ def flatten_equities(
                 )
 
                 _t_rf0 = time.monotonic()
-                open_pos = _clean_pos(
-                    _call_adapter_open_eq(adapter, cache_empty_ok=True)
+                pend_after_cancel = bool(
+                    getattr(adapter, "last_pending_cancel_syms", None)
+                    or getattr(adapter, "last_cancel_failed_syms", None)
+                    or getattr(adapter, "last_preserved_close_qty", None)
                 )
+                need_live_post_cancel_refetch = bool(
+                    peek_pos is None
+                    or len(peek_pos) > 0
+                    or (include_options and (peek_opt is None or len(peek_opt) > 0))
+                    or cancelled_any
+                    or pend_after_cancel
+                )
+                if need_live_post_cancel_refetch:
+                    open_pos = _clean_pos(
+                        _call_adapter_open_eq(
+                            adapter,
+                            allow_stale_cache=False,
+                            pace_for_verify=False,
+                        )
+                    )
+                    if open_pos is None:
+                        open_pos = _clean_pos(
+                            _call_adapter_open_eq(
+                                adapter,
+                                allow_stale_cache=False,
+                                pace_for_verify=True,
+                            )
+                        )
+                    open_opt = _clean_pos(
+                        _call_adapter_open_opt(
+                            adapter,
+                            allow_stale_cache=False,
+                            pace_for_verify=False,
+                            reuse_paired_eq_read=(open_pos is not None),
+                        )
+                        if include_options
+                        and hasattr(adapter, "get_open_option_positions")
+                        else []
+                    )
+                    if (
+                        include_options
+                        and open_opt is None
+                        and hasattr(adapter, "get_open_option_positions")
+                    ):
+                        open_opt = _clean_pos(
+                            _call_adapter_open_opt(
+                                adapter,
+                                allow_stale_cache=False,
+                                pace_for_verify=True,
+                                reuse_paired_eq_read=False,
+                            )
+                        )
+                else:
+                    open_pos = _clean_pos(
+                        _call_adapter_open_eq(adapter, cache_empty_ok=True)
+                    )
+                    open_opt = _clean_pos(
+                        _call_adapter_open_opt(
+                            adapter, reuse_paired_eq_read=(open_pos is not None)
+                        )
+                        if include_options
+                        and hasattr(adapter, "get_open_option_positions")
+                        else []
+                    )
                 if open_pos is None and peek_pos is not None:
                     open_pos = peek_pos
-                open_opt = _clean_pos(
-                    _call_adapter_open_opt(adapter, reuse_paired_eq_read=True)
-                    if include_options and hasattr(adapter, "get_open_option_positions")
-                    else []
-                )
                 if include_options and open_opt is None and peek_opt is not None:
                     open_opt = peek_opt
                 refetch_ms = (time.monotonic() - _t_rf0) * 1000.0
@@ -24756,23 +29042,8 @@ def flatten_equities(
                     )
                     triple_init_ok = True
                     for _chk_idx in (2, 3):
-                        time.sleep(_triple_sleep_s)
-                        open_pos = _clean_pos(
-                            _call_adapter_open_eq(
-                                adapter,
-                                allow_stale_cache=False,
-                                pace_for_verify=True,
-                            )
-                        )
-                        open_opt = _clean_pos(
-                            _call_adapter_open_opt(
-                                adapter,
-                                allow_stale_cache=False,
-                                pace_for_verify=True,
-                                reuse_paired_eq_read=True,
-                            )
-                            if include_options and hasattr(adapter, "get_open_option_positions")
-                            else []
+                        open_pos, open_opt = _fetch_triple_confirm_step(
+                            clean_results=True
                         )
                         if not (
                             open_pos is not None
@@ -24887,7 +29158,7 @@ def flatten_equities(
                             adapter,
                             allow_stale_cache=False,
                             pace_for_verify=True,
-                            reuse_paired_eq_read=True,
+                            reuse_paired_eq_read=(post_eq is not None),
                         )
                         if include_options
                         and hasattr(adapter, "get_open_option_positions")
@@ -24922,24 +29193,8 @@ def flatten_equities(
                         )
                         triple_post_ok = True
                         for _chk_idx in (2, 3):
-                            time.sleep(_triple_sleep_s)
-                            open_pos = _clean_pos(
-                                _call_adapter_open_eq(
-                                    adapter,
-                                    allow_stale_cache=False,
-                                    pace_for_verify=True,
-                                )
-                            )
-                            open_opt = _clean_pos(
-                                _call_adapter_open_opt(
-                                    adapter,
-                                    allow_stale_cache=False,
-                                    pace_for_verify=True,
-                                    reuse_paired_eq_read=True,
-                                )
-                                if include_options
-                                and hasattr(adapter, "get_open_option_positions")
-                                else []
+                            open_pos, open_opt = _fetch_triple_confirm_step(
+                                clean_results=True
                             )
                             if not (
                                 open_pos is not None
@@ -24988,7 +29243,7 @@ def flatten_equities(
                         adapter,
                         allow_stale_cache=False,
                         pace_for_verify=True,
-                        reuse_paired_eq_read=True,
+                        reuse_paired_eq_read=(open_pos is not None),
                     )
                     if include_options and hasattr(adapter, "get_open_option_positions")
                     else []
@@ -25000,21 +29255,8 @@ def flatten_equities(
                 ):
                     triple_noexec_ok = True
                     for _chk_idx in (2, 3):
-                        time.sleep(_triple_sleep_s)
-                        open_pos = _call_adapter_open_eq(
-                            adapter,
-                            allow_stale_cache=False,
-                            pace_for_verify=True,
-                        )
-                        open_opt = (
-                            _call_adapter_open_opt(
-                                adapter,
-                                allow_stale_cache=False,
-                                pace_for_verify=True,
-                                reuse_paired_eq_read=True,
-                            )
-                            if include_options and hasattr(adapter, "get_open_option_positions")
-                            else []
+                        open_pos, open_opt = _fetch_triple_confirm_step(
+                            clean_results=False
                         )
                         if not (
                             open_pos is not None
@@ -25072,7 +29314,7 @@ def flatten_equities(
                         adapter,
                         allow_stale_cache=False,
                         pace_for_verify=True,
-                        reuse_paired_eq_read=True,
+                        reuse_paired_eq_read=(rem_pos is not None),
                     )
                     if include_options and hasattr(adapter, "get_open_option_positions")
                     else []
@@ -25134,23 +29376,8 @@ def flatten_equities(
                     opt_confirm = []
                     triple_loop_ok = True
                     for _chk_idx in (2, 3):
-                        time.sleep(_triple_sleep_s)
-                        rem_confirm = _clean_pos(
-                            _call_adapter_open_eq(
-                                adapter,
-                                allow_stale_cache=False,
-                                pace_for_verify=True,
-                            )
-                        )
-                        opt_confirm = _clean_pos(
-                            _call_adapter_open_opt(
-                                adapter,
-                                allow_stale_cache=False,
-                                pace_for_verify=True,
-                                reuse_paired_eq_read=True,
-                            )
-                            if include_options and hasattr(adapter, "get_open_option_positions")
-                            else []
+                        rem_confirm, opt_confirm = _fetch_triple_confirm_step(
+                            clean_results=True
                         )
                         if not (
                             rem_confirm is not None
@@ -25277,7 +29504,7 @@ def flatten_equities(
                             adapter,
                             allow_stale_cache=False,
                             pace_for_verify=True,
-                            reuse_paired_eq_read=True,
+                            reuse_paired_eq_read=(rem_pos is not None),
                         )
                         if include_options and hasattr(adapter, "get_open_option_positions")
                         else []
@@ -25312,23 +29539,8 @@ def flatten_equities(
                         opt_confirm = []
                         triple_sweep_ok = True
                         for _chk_idx in (2, 3):
-                            time.sleep(_triple_sleep_s)
-                            rem_confirm = _clean_pos(
-                                _call_adapter_open_eq(
-                                    adapter,
-                                    allow_stale_cache=False,
-                                    pace_for_verify=True,
-                                )
-                            )
-                            opt_confirm = _clean_pos(
-                                _call_adapter_open_opt(
-                                    adapter,
-                                    allow_stale_cache=False,
-                                    pace_for_verify=True,
-                                    reuse_paired_eq_read=True,
-                                )
-                                if include_options and hasattr(adapter, "get_open_option_positions")
-                                else []
+                            rem_confirm, opt_confirm = _fetch_triple_confirm_step(
+                                clean_results=True
                             )
                             if not (
                                 rem_confirm is not None
@@ -26220,6 +30432,11 @@ def activate_done_for_today(
     _clear_launch_grace_state()
     save_session_state()
     target_adapter = adapter if adapter is not None else active_adapter
+    sync_active_session_to_ledger(
+        adapter=target_adapter,
+        discipline_updates={"done_for_today": True},
+        flush_disk=True,
+    )
     log_event(
         "GUARDRAIL",
         "USER ACTIVATED 'DONE FOR TODAY' SESSION LOCKOUT — canceling working orders, "
@@ -26451,6 +30668,12 @@ def activate_commit_for_today(
     config["committed_account_id"] = a_id
     save_session_state()
     save_config(config)
+    sync_active_session_to_ledger(
+        s_key=get_session_key(b_up, a_id),
+        today_str=today_s,
+        discipline_updates={"committed_rulebook": True},
+        flush_disk=True,
+    )
     log_event(
         "GUARDRAIL",
         f"USER ACTIVATED 'COMMIT RULEBOOK FOR TODAY' (until Midnight ET on {today_s}) — "
@@ -26570,6 +30793,307 @@ def _prev_snapshot_has_no_equities():
     return has_opt
 
 
+def _preview_open_wave(
+    prev_snap,
+    pos_map,
+    realized_now,
+    cursor,
+    acc_map,
+    grace_syms=None,
+    last_reducers=None,
+    acted_syms=None,
+    cold_launch=False,
+    in_desync_streak=0,
+    scale_out_tol=0.0,
+):
+    """Pure, side-effect-free evaluator for per-symbol active-trade realized PnL waves.
+
+    - Attributes realized PnL deltas (`realized_now - cursor`) across symbols that
+      reduced, closed flat, flipped sign, or round-tripped same-qty (`avg` changed).
+    - Excludes any closing/reducing leg belonging to `grace_syms` (`_launch_grace_syms`).
+    - Clamps per symbol BEFORE summing (`sum(min(0.0, wave[s]))`) so profitable
+      scale-outs on one open ticker never subsidize scale-out losses on another.
+    - Guards single-poll scale-out cash anomalies when price-delta math disagrees.
+    """
+    prev_d = prev_snap if isinstance(prev_snap, dict) else {}
+    curr_d = pos_map if isinstance(pos_map, dict) else {}
+    g_set = set(grace_syms or ())
+    new_acc = dict(acc_map or {})
+    new_reducers = dict(last_reducers or {})
+    new_acted = set(acted_syms or ())
+    r_now = _round_cents(float(realized_now or 0.0))
+
+    open_curr_syms = {
+        k_p
+        for k_p, d_p in curr_d.items()
+        if isinstance(d_p, dict) and abs(float(d_p.get("qty", 0.0) or 0.0)) > 1e-6
+    }
+
+    if cold_launch or cursor is None:
+        seeded_acc = (
+            {k_p: 0.0 for k_p in open_curr_syms if k_p not in g_set}
+            if cold_launch
+            else {
+                k_p: float(new_acc.get(k_p, 0.0) or 0.0)
+                for k_p in open_curr_syms
+                if k_p not in g_set
+            }
+        )
+        clamped_seed_loss = _round_cents(
+            sum(min(0.0, float(v_s)) for v_s in seeded_acc.values())
+        )
+        raw_seed_sum = _round_cents(sum(float(v_s) for v_s in seeded_acc.values()))
+        return {
+            "acc": seeded_acc,
+            "cursor": r_now,
+            "last_reducers": {},
+            "acted_syms": {s for s in new_acted if s in open_curr_syms and s not in g_set},
+            "clamped_open_wave_loss": clamped_seed_loss,
+            "raw_open_wave_sum": raw_seed_sum,
+            "closed_waves": [],
+        }
+
+    delta = _round_cents(r_now - float(cursor))
+    new_cursor = r_now
+    closed_waves = []
+    events = []
+
+    all_syms = sorted(set(prev_d.keys()) | set(curr_d.keys()))
+    for sym in all_syms:
+        old_info = prev_d.get(sym)
+        new_info = curr_d.get(sym)
+        old_q = (
+            float(old_info.get("qty", 0.0) or 0.0)
+            if isinstance(old_info, dict)
+            else 0.0
+        )
+        new_q = (
+            float(new_info.get("qty", 0.0) or 0.0)
+            if isinstance(new_info, dict)
+            else 0.0
+        )
+        old_avg = (
+            float(old_info.get("avg", old_info.get("avg_price", 0.0)) or 0.0)
+            if isinstance(old_info, dict)
+            else 0.0
+        )
+        new_avg = (
+            float(new_info.get("avg", new_info.get("avg_price", 0.0)) or 0.0)
+            if isinstance(new_info, dict)
+            else 0.0
+        )
+        old_open = (
+            float(old_info.get("open_pnl", 0.0) or 0.0)
+            if isinstance(old_info, dict)
+            else 0.0
+        )
+        old_last = (
+            float(old_info.get("last", 0.0) or 0.0)
+            if isinstance(old_info, dict)
+            else 0.0
+        )
+        new_last = (
+            float(new_info.get("last", old_last) or 0.0)
+            if isinstance(new_info, dict)
+            else old_last
+        )
+        ref_info = old_info if isinstance(old_info, dict) else (new_info or {})
+        mult = 100.0 if (ref_info.get("asset_type") == "OPTION") else 1.0
+        old_leg_graced = sym in g_set
+
+        if abs(old_q) <= 1e-6 and abs(new_q) > 1e-6:
+            if sym not in g_set:
+                new_acc.setdefault(sym, 0.0)
+            continue
+
+        if abs(old_q) > 1e-6 and abs(new_q) <= 1e-6:
+            events.append(
+                {
+                    "sym": sym,
+                    "kind": "CLOSED_FLAT",
+                    "est_d": old_open,
+                    "notional": abs(old_q) * max(0.01, old_last or old_avg) * mult,
+                    "graced": old_leg_graced,
+                }
+            )
+        elif abs(old_q) > 1e-6 and abs(new_q) > 1e-6 and (old_q * new_q) < 0.0:
+            if new_last > 0.0 and old_avg > 0.0:
+                est_f = (
+                    (new_last - old_avg) if old_q > 0.0 else (old_avg - new_last)
+                ) * abs(old_q) * mult
+            else:
+                est_f = old_open
+            events.append(
+                {
+                    "sym": sym,
+                    "kind": "FLIPPED",
+                    "est_d": est_f,
+                    "notional": abs(old_q) * max(0.01, new_last or old_last or old_avg) * mult,
+                    "graced": old_leg_graced,
+                }
+            )
+        elif (
+            abs(old_q) > 1e-6
+            and abs(new_q - old_q) <= 1e-6
+            and abs(new_avg - old_avg) >= 0.0001
+        ):
+            events.append(
+                {
+                    "sym": sym,
+                    "kind": "REENTERED",
+                    "est_d": old_open,
+                    "notional": abs(old_q) * max(0.01, new_last or old_last or old_avg) * mult,
+                    "graced": old_leg_graced,
+                }
+            )
+        elif (
+            abs(old_q) > 1e-6
+            and 1e-6 < abs(new_q) < (abs(old_q) - 1e-6)
+            and (old_q * new_q) > 0.0
+        ):
+            closed_sh = abs(old_q) - abs(new_q)
+            if new_last > 0.0 and old_avg > 0.0:
+                est_r = (
+                    (new_last - old_avg) if old_q > 0.0 else (old_avg - new_last)
+                ) * closed_sh * mult
+            else:
+                est_r = old_open * (closed_sh / abs(old_q))
+            events.append(
+                {
+                    "sym": sym,
+                    "kind": "REDUCED",
+                    "est_d": est_r,
+                    "notional": closed_sh * max(0.01, new_last or old_last or old_avg) * mult,
+                    "graced": old_leg_graced,
+                }
+            )
+
+    if events:
+        est_sum = sum(float(ev["est_d"]) for ev in events)
+        tot_notional = sum(max(1.0, float(ev["notional"])) for ev in events)
+        only_reduced = all(ev["kind"] == "REDUCED" for ev in events)
+        eff_delta = delta
+        if (
+            only_reduced
+            and int(in_desync_streak or 0) == 0
+            and float(scale_out_tol or 0.0) <= 0.0
+            and est_sum >= -10.0
+            and delta < (est_sum - max(60.0, 0.15 * tot_notional))
+        ):
+            eff_delta = _round_cents(est_sum)
+            new_cursor = _round_cents(float(cursor) + eff_delta)
+
+        residual = eff_delta - est_sum
+        new_reducers = {}
+        running_alloc = 0.0
+        for idx_e, ev in enumerate(events):
+            if idx_e == len(events) - 1:
+                share_i = _round_cents(eff_delta - running_alloc)
+            else:
+                w_frac = max(1.0, float(ev["notional"])) / max(1.0, tot_notional)
+                share_i = _round_cents(float(ev["est_d"]) + (residual * w_frac))
+                running_alloc = _round_cents(running_alloc + share_i)
+
+            sym_e = ev["sym"]
+            kind_e = ev["kind"]
+            if ev["graced"]:
+                new_acc.pop(sym_e, None)
+                new_acted.discard(sym_e)
+                if kind_e in ("FLIPPED", "REENTERED"):
+                    new_acc[sym_e] = 0.0
+                continue
+
+            prior_w = float(new_acc.get(sym_e, 0.0) or 0.0)
+            wave_tot = _round_cents(prior_w + share_i)
+            if kind_e == "REDUCED":
+                new_acc[sym_e] = wave_tot
+                new_reducers[sym_e] = max(1.0, float(ev["notional"]))
+            else:
+                was_acted = sym_e in new_acted
+                closed_waves.append(
+                    {
+                        "sym": sym_e,
+                        "wave_pnl": wave_tot,
+                        "kind": kind_e,
+                        "acted": was_acted,
+                    }
+                )
+                new_acted.discard(sym_e)
+                if kind_e in ("FLIPPED", "REENTERED"):
+                    new_acc[sym_e] = 0.0
+                else:
+                    new_acc.pop(sym_e, None)
+    elif abs(delta) >= 0.01:
+        if len(prev_d) == 0 and len(open_curr_syms) == 0:
+            closed_waves.append(
+                {
+                    "sym": "(sub-poll)",
+                    "wave_pnl": delta,
+                    "kind": "SUBPOLL_FLAT",
+                    "acted": False,
+                }
+            )
+        elif open_curr_syms and new_reducers:
+            active_red = {
+                s_r: float(w_r)
+                for s_r, w_r in new_reducers.items()
+                if s_r in open_curr_syms and s_r not in g_set
+            }
+            if active_red:
+                sum_rw = sum(max(1.0, w_r) for w_r in active_red.values())
+                red_items = sorted(active_red.items())
+                alloc_r = 0.0
+                for idx_r, (s_r, w_r) in enumerate(red_items):
+                    if idx_r == len(red_items) - 1:
+                        sh_r = _round_cents(delta - alloc_r)
+                    else:
+                        sh_r = _round_cents(delta * (max(1.0, w_r) / max(1.0, sum_rw)))
+                        alloc_r = _round_cents(alloc_r + sh_r)
+                    new_acc[s_r] = _round_cents(float(new_acc.get(s_r, 0.0) or 0.0) + sh_r)
+            if float(scale_out_tol or 0.0) <= 0.0:
+                new_reducers = {}
+        elif float(scale_out_tol or 0.0) <= 0.0:
+            new_reducers = {}
+    elif float(scale_out_tol or 0.0) <= 0.0 and not events:
+        new_reducers = {}
+
+    for stale_s in list(new_acc.keys()):
+        if stale_s not in open_curr_syms or stale_s in g_set:
+            new_acc.pop(stale_s, None)
+    for stale_r in list(new_reducers.keys()):
+        if stale_r not in open_curr_syms or stale_r in g_set:
+            new_reducers.pop(stale_r, None)
+    new_acted = {s for s in new_acted if s in open_curr_syms and s not in g_set}
+
+    for open_s in open_curr_syms:
+        if open_s not in g_set:
+            new_acc.setdefault(open_s, 0.0)
+
+    clamped_loss = _round_cents(
+        sum(
+            min(0.0, float(new_acc.get(s_o, 0.0) or 0.0))
+            for s_o in open_curr_syms
+            if s_o not in g_set
+        )
+    )
+    raw_wave_sum = _round_cents(
+        sum(
+            float(new_acc.get(s_o, 0.0) or 0.0)
+            for s_o in open_curr_syms
+            if s_o not in g_set
+        )
+    )
+    return {
+        "acc": new_acc,
+        "cursor": new_cursor,
+        "last_reducers": new_reducers,
+        "acted_syms": new_acted,
+        "clamped_open_wave_loss": clamped_loss,
+        "raw_open_wave_sum": raw_wave_sum,
+        "closed_waves": closed_waves,
+    }
+
+
 def _enter_halt_breach_watch(
     breach_type,
     reason,
@@ -26580,6 +31104,9 @@ def _enter_halt_breach_watch(
     force_armed=False,
     manual_options_only=False,
     seed_from_prev_snapshot=False,
+    is_weekly_breach=False,
+    wtd_net_pnl=None,
+    also_daily_breach=False,
 ):
     """Transitions an unflattened breach (e.g. a stock stuck in an LULD volatility
     halt with a working Market close order queued, or unflattened options) into
@@ -26642,6 +31169,21 @@ def _enter_halt_breach_watch(
         if isinstance(pending_halt_breach, dict)
         else None
     )
+    prev_wk_b = bool(
+        pending_halt_breach.get("is_weekly_breach", False)
+        if isinstance(pending_halt_breach, dict)
+        else False
+    )
+    prev_wtd_p = (
+        pending_halt_breach.get("wtd_net_pnl")
+        if isinstance(pending_halt_breach, dict)
+        else None
+    )
+    prev_also_d = bool(
+        pending_halt_breach.get("also_daily_breach", False)
+        if isinstance(pending_halt_breach, dict)
+        else False
+    )
     curr_af = _is_halt_breach_auto_flatten_armed({"type": breach_type})
     auto_flatten_armed = bool(force_armed or prev_af or curr_af)
     eff_type = "DAILY" if (prev_type == "DAILY" or breach_type == "DAILY") else breach_type
@@ -26660,6 +31202,25 @@ def _enter_halt_breach_watch(
         getattr(adapter, "_last_flatten_halted_with_working_exit", False)
         and not has_options
     )
+    if prev_pre_flat is not None:
+        eff_pre_watch_flat_r = float(prev_pre_flat)
+    elif eff_type == "OPEN_PNL" and eff_manual_opt:
+        raw_watched_w = sum(
+            float(_open_wave_realized.get(wk, 0.0) or 0.0) for wk in watched
+        )
+        clamped_watched_w = sum(
+            min(0.0, float(_open_wave_realized.get(wk, 0.0) or 0.0))
+            for wk in watched
+        )
+        if abs(raw_watched_w) > 1e-6 and _open_wave_cursor is not None:
+            eff_pre_watch_flat_r = _round_cents(
+                float(_open_wave_cursor) - clamped_watched_w
+            )
+        else:
+            eff_pre_watch_flat_r = float(prev_flat_realized_pnl or 0.0)
+    else:
+        eff_pre_watch_flat_r = float(prev_flat_realized_pnl or 0.0)
+
     now_hb_init = time.time()
     pending_halt_breach = {
         "type": eff_type,
@@ -26669,11 +31230,10 @@ def _enter_halt_breach_watch(
         "halted_with_working_exit": halted_with_working_exit,
         "auto_flatten_armed": auto_flatten_armed,
         "manual_options_only": eff_manual_opt,
-        "pre_watch_flat_realized": float(
-            prev_pre_flat
-            if prev_pre_flat is not None
-            else (prev_flat_realized_pnl or 0.0)
-        ),
+        "is_weekly_breach": bool(is_weekly_breach or prev_wk_b),
+        "wtd_net_pnl": wtd_net_pnl if wtd_net_pnl is not None else prev_wtd_p,
+        "also_daily_breach": bool(also_daily_breach or prev_also_d),
+        "pre_watch_flat_realized": eff_pre_watch_flat_r,
         "saw_increase": prev_saw_inc,
         "watched_positions": watched,
         "started_ts": now_hb_init,
@@ -26876,14 +31436,11 @@ def _handle_pending_halt_breach(
                     pass
             return True
         if hb_type == "DAILY":
+            ao_hb, flat_hb, ktos_hb, kwb_hb, los_hb, _ = (
+                apply_commit_week_action_clamps(config)
+            )
             daily_actions_armed = (
-                not config.get("alarms_only_mode", False)
-                and (
-                    config.get("enable_auto_flatten", False)
-                    or config.get("enable_kill_tos", False)
-                    or config.get("enable_kill_webull", False)
-                    or config.get("enable_lock_os", False)
-                )
+                not ao_hb and (flat_hb or ktos_hb or kwb_hb or los_hb)
             )
             if not is_locked_down and (
                 current_eq <= active_floor_now
@@ -26898,6 +31455,9 @@ def _handle_pending_halt_breach(
                     has_opt_flag,
                     hb_orig_ctx,
                     deferred_from_halt=True,
+                    is_weekly_breach=bool(hb.get("is_weekly_breach", False)),
+                    wtd_net_pnl=hb.get("wtd_net_pnl"),
+                    also_daily_breach=bool(hb.get("also_daily_breach", False)),
                 )
             else:
                 alarm_active = False
@@ -26974,7 +31534,7 @@ def _handle_pending_halt_breach(
                     pass
         elif hb_type == "CONSEC_LOSS":
             _purge_manual_options_deferred_alarms()
-            if config.get("enable_open_cooldown", True):
+            if config.get("enable_open_cooldown", False):
                 alarm_active = False
                 cd_mins = float(config.get("open_cooldown_mins", 1.0))
                 start_cooldown_lock(
@@ -27010,18 +31570,39 @@ def _handle_pending_halt_breach(
         and current_eq <= active_floor_now
     ):
         _, _, _, tier_short_u, _, _ = describe_active_floor(config, rth_now)
+        d_only_fl = describe_active_floor(config, rth_now, include_weekly=False)[0]
+        wk_up_snap = get_live_weekly_status_snapshot(
+            cfg=config,
+            start_eq=start_equity,
+            live_seg_net_pnl=net_pnl,
+            live_seg_flat_high=seg_flat_realized_high_pnl,
+        )
+        hb_wk_hit = bool(
+            wk_up_snap["enabled"]
+            and wk_up_snap["weekly_floor_eq"] is not None
+            and current_eq <= wk_up_snap["weekly_floor_eq"] + 1e-9
+        )
         hb["type"] = "DAILY"
         hb_type = "DAILY"
         hb["manual_options_only"] = False
+        hb["is_weekly_breach"] = bool(hb.get("is_weekly_breach", False) or hb_wk_hit)
+        if hb_wk_hit:
+            hb["wtd_net_pnl"] = wk_up_snap["wtd_true_net_pnl"]
+            if wk_up_snap.get("s_key"):
+                sync_weekly_guard_checkpoint(
+                    wk_up_snap["s_key"],
+                    mark_breached=True,
+                    breach_wtd_pnl=wk_up_snap["wtd_true_net_pnl"],
+                )
+        if d_only_fl is not None and current_eq <= float(d_only_fl) + 1e-9:
+            hb["also_daily_breach"] = True
         hb["reason"] = (
             f"Breached {tier_short_u} "
             f"({format_dollar(round(active_floor_now - (start_equity or 0.0), 2))})"
         )
         hb_reason = hb["reason"]
-        if (
-            not config.get("alarms_only_mode", False)
-            and config.get("enable_auto_flatten", False)
-        ):
+        ao_up, flat_up, _, _, _, _ = apply_commit_week_action_clamps(config)
+        if (not ao_up) and flat_up:
             if not _is_halt_breach_auto_flatten_armed(hb):
                 newly_armed_auto_flatten = True
             hb["auto_flatten_armed"] = True
@@ -27039,7 +31620,23 @@ def _handle_pending_halt_breach(
                 pass
 
     if not _is_halt_breach_auto_flatten_armed(hb):
-        if (open_flat_on and not is_flat and open_pnl <= -open_max) or (
+        ng_hb_open = round(
+            sum(
+                float(d_h.get("open_pnl", 0.0) or 0.0)
+                for k_h, d_h in (pos_details or {}).items()
+                if k_h not in _launch_grace_syms and isinstance(d_h, dict)
+            ),
+            2,
+        )
+        eff_hb_open_pnl = _round_cents(
+            ng_hb_open
+            + sum(
+                min(0.0, float(_open_wave_realized.get(k_h, 0.0) or 0.0))
+                for k_h in (pos_details or {})
+                if k_h not in _launch_grace_syms
+            )
+        )
+        if (open_flat_on and not is_flat and eff_hb_open_pnl <= -open_max) or (
             not is_locked_down
             and current_eq <= active_floor_now
             and not config.get("alarms_only_mode", False)
@@ -27086,6 +31683,7 @@ def _handle_pending_halt_breach(
             for wk in orig_watched_keys
         }
         matched_vals = []
+        matched_watch_keys = []
         for pk_w, dv_w in (pos_details or {}).items():
             if not isinstance(dv_w, dict):
                 continue
@@ -27099,10 +31697,19 @@ def _handle_pending_halt_breach(
                 or pk_norm in watched_norm
             ) and dv_w.get("open_pnl") is not None:
                 matched_vals.append(float(dv_w.get("open_pnl") or 0.0))
+                matched_watch_keys.append(str(pk_w))
         watched_open_pnl = (
             round(sum(matched_vals), 2) if matched_vals else float(open_pnl)
         )
-        eff_rec_open_pnl = min(float(open_pnl), watched_open_pnl)
+        watched_wave_loss = _round_cents(
+            sum(
+                min(0.0, float(_open_wave_realized.get(k_mw, 0.0) or 0.0))
+                for k_mw in (matched_watch_keys or orig_watched_keys)
+            )
+        )
+        eff_rec_open_pnl = _round_cents(
+            min(float(open_pnl), watched_open_pnl) + watched_wave_loss
+        )
         rec_thresh = _compute_open_pnl_recovery_threshold(open_max)
         recovered_now = bool(eff_rec_open_pnl >= rec_thresh)
         if recovered_now and not bool(hb.get("saw_increase", False)):
@@ -27333,7 +31940,21 @@ def trigger_open_pnl_flatten(
     if _is_breach_epoch_superseded(adapter, eff_epoch):
         return
     _close_active_settings_window_on_breach(ui_button)
+    sync_active_session_to_ledger(
+        adapter=adapter,
+        discipline_updates={"open_stop_triggered_count": 1},
+        flush_disk=True,
+    )
     cd_on = config.get("enable_open_cooldown", False)
+    if cd_on and _launch_grace_syms:
+        if any(
+            isinstance(d_g, dict)
+            and d_g.get("asset_type") == "OPTION"
+            and abs(float(d_g.get("qty", 0.0) or 0.0)) > 1e-6
+            for d_g in (prev_pos_snapshot or {}).values()
+        ):
+            has_options = True
+        _clear_launch_grace_state()
     opt_armed = is_options_flatten_armed(config)
     rth_now = is_market_hours()
     opt_exec_now = bool(opt_armed and rth_now)
@@ -27489,6 +32110,207 @@ def trigger_open_pnl_flatten(
         )
 
 
+def trigger_open_loss_cooldown(
+    adapter,
+    reason,
+    ui_button,
+    has_options=False,
+    context_str="",
+    breach_epoch=None,
+):
+    """Executes Penalty Box Cooldown when a single-trade wave closes flat (or
+    flips/re-enters) at or beyond `-open_max_loss`:
+    - Preserves `recent_loss_timestamps` (`TiltStreak`) intact.
+    - Sweeps ALL non-ignored open positions (equities + RTH-armed options) and
+      verifies 100% flat BEFORE locking Windows OS so a second held ticker is
+      never stranded live behind a locked screen.
+    - Defers via `pending_halt_breach` (`manual_options_only=False`) if another
+      held ticker is halted or is an un-armed / after-hours option.
+    """
+    global alarm_active, pending_halt_breach
+    eff_epoch = (
+        get_adapter_epoch() if breach_epoch is None else breach_epoch
+    )
+    if _is_breach_epoch_superseded(adapter, eff_epoch):
+        return
+    _close_active_settings_window_on_breach(ui_button)
+    sync_active_session_to_ledger(
+        adapter=adapter,
+        discipline_updates={"open_stop_triggered_count": 1},
+        flush_disk=True,
+    )
+    ao_open, _, _, _, _, _ = apply_commit_week_action_clamps(config)
+    if ao_open:
+        trigger_alarm(reason, ui_button, context_str)
+        log_event(
+            "GUARDRAIL",
+            f"Closed single-trade Open PnL Stop reached ({reason}), but Alarms Only Mode is ON "
+            f"(Observation Mode — Siren Only).",
+        )
+        return
+
+    cd_on = bool(config.get("enable_open_cooldown", False))
+    if not cd_on:
+        return
+    if _launch_grace_syms:
+        if any(
+            isinstance(d_g, dict)
+            and d_g.get("asset_type") == "OPTION"
+            and abs(float(d_g.get("qty", 0.0) or 0.0)) > 1e-6
+            for d_g in (prev_pos_snapshot or {}).values()
+        ):
+            has_options = True
+        _clear_launch_grace_state()
+
+    opt_armed = is_options_flatten_armed(config)
+    rth_now = is_market_hours()
+    opt_exec_now = bool(opt_armed and rth_now)
+
+    if has_options and not opt_armed:
+        opt_reason = f"{reason} — MANUAL OPTIONS EXIT REQUIRED!"
+        log_event(
+            "GUARDRAIL",
+            f"Closed-trade Open PnL Cooldown triggered while OPTIONS remain open ({context_str}). "
+            f"Options Auto-Flatten (BETA) is OFF; flattening any equities and "
+            f"waiting for manual options exit before Penalty Box Lock.",
+        )
+        if _prev_snapshot_has_no_equities():
+            _enter_halt_breach_watch(
+                "OPEN_PNL",
+                opt_reason,
+                context_str,
+                True,
+                adapter,
+                ui_button,
+                manual_options_only=False,
+                seed_from_prev_snapshot=True,
+                force_armed=True,
+            )
+            if adapter is not None and hasattr(adapter, "cancel_all_working_orders"):
+                try:
+                    adapter.cancel_all_working_orders(
+                        preserve_market_close_map={},
+                        cancel_options=False,
+                    )
+                except Exception:
+                    pass
+        else:
+            flatten_equities(adapter, force_flatten=True, include_options=False)
+            _enter_halt_breach_watch(
+                "OPEN_PNL",
+                opt_reason,
+                context_str,
+                True,
+                adapter,
+                ui_button,
+                manual_options_only=False,
+                force_armed=True,
+            )
+        return
+
+    if has_options and opt_armed and not rth_now:
+        opt_reason = f"{reason} — OPTIONS MARKET CLOSED (EXIT MANUALLY!)"
+        log_event(
+            "GUARDRAIL",
+            f"Closed-trade Open PnL Cooldown triggered while OPTIONS remain open outside RTH ({context_str}). "
+            f"Options cannot be market-flattened outside 9:30–16:00 ET; "
+            f"flattening any equities and waiting for manual options exit before Penalty Box Lock.",
+        )
+        if _prev_snapshot_has_no_equities():
+            _enter_halt_breach_watch(
+                "OPEN_PNL",
+                opt_reason,
+                context_str,
+                True,
+                adapter,
+                ui_button,
+                manual_options_only=False,
+                seed_from_prev_snapshot=True,
+                force_armed=True,
+            )
+            if adapter is not None and hasattr(adapter, "cancel_all_working_orders"):
+                try:
+                    adapter.cancel_all_working_orders(
+                        preserve_market_close_map={},
+                        cancel_options=False,
+                    )
+                except Exception:
+                    pass
+        else:
+            flatten_equities(adapter, force_flatten=True, include_options=False)
+            _enter_halt_breach_watch(
+                "OPEN_PNL",
+                opt_reason,
+                context_str,
+                True,
+                adapter,
+                ui_button,
+                manual_options_only=False,
+                force_armed=True,
+            )
+        return
+
+    alarm_active = False
+    cd_mins = float(config.get("open_cooldown_mins", 1.0))
+
+    enqueue_mobile_push(
+        "mobile_push_stops",
+        f"🛑 {reason} — Penalty Box Cooldown",
+        f"{reason} | {context_str}" if context_str else reason,
+        prio_rank=0,
+        dedup_key=f"open_cd_{eff_epoch}",
+        cooldown_s=5.0,
+    )
+    log_event(
+        "GUARDRAIL",
+        f"OPEN PnL CLOSED-TRADE COOLDOWN TRIGGERED: {reason} | {context_str}",
+    )
+    all_flat = flatten_equities(
+        adapter,
+        force_flatten=True,
+        include_options=opt_exec_now,
+    )
+    with _in_flight_poll_lock:
+        if _is_breach_epoch_superseded(adapter, eff_epoch):
+            return
+        if all_flat:
+            pending_halt_breach = None
+    if all_flat:
+        log_event(
+            "GUARDRAIL",
+            "Open PnL Closed-Trade Cooldown confirmed 100% flat.",
+        )
+        alarm_active = False
+        start_cooldown_lock(
+            cd_mins,
+            ui_button,
+            label_prefix="PENALTY BOX LOCK",
+            adapter=adapter,
+            overlay=None,
+            reason_text=reason,
+            context_str=context_str,
+            expected_epoch=eff_epoch,
+        )
+    else:
+        if _is_breach_epoch_superseded(adapter, eff_epoch):
+            return
+        log_event(
+            "CRITICAL",
+            "Open PnL Closed-Trade Cooldown flatten timed out — Cool-Down Lock DEFERRED "
+            "until halted/unfilled shares close!",
+        )
+        _enter_halt_breach_watch(
+            "OPEN_PNL",
+            reason,
+            context_str,
+            bool(has_options or opt_exec_now),
+            adapter,
+            ui_button,
+            manual_options_only=False,
+            force_armed=True,
+        )
+
+
 def trigger_consec_loss_cooldown(
     adapter,
     reason,
@@ -27510,7 +32332,13 @@ def trigger_consec_loss_cooldown(
     _close_active_settings_window_on_breach(ui_button)
     recent_loss_timestamps.clear()
     save_session_state()
-    if config.get("alarms_only_mode", False):
+    sync_active_session_to_ledger(
+        adapter=adapter,
+        discipline_updates={"tilt_cooldown_triggered_count": 1},
+        flush_disk=True,
+    )
+    ao_consec, _, _, _, _, _ = apply_commit_week_action_clamps(config)
+    if ao_consec:
         trigger_alarm(reason, ui_button, context_str)
         log_event(
             "GUARDRAIL",
@@ -27519,7 +32347,16 @@ def trigger_consec_loss_cooldown(
         )
         return
 
-    cd_on = config.get("enable_open_cooldown", True)
+    cd_on = config.get("enable_open_cooldown", False)
+    if cd_on and _launch_grace_syms:
+        if any(
+            isinstance(d_g, dict)
+            and d_g.get("asset_type") == "OPTION"
+            and abs(float(d_g.get("qty", 0.0) or 0.0)) > 1e-6
+            for d_g in (prev_pos_snapshot or {}).values()
+        ):
+            has_options = True
+        _clear_launch_grace_state()
     opt_armed = is_options_flatten_armed(config)
     rth_now = is_market_hours()
     opt_exec_now = bool(opt_armed and rth_now)
@@ -27657,8 +32494,17 @@ def trigger_consec_loss_cooldown(
 
 
 def terminate_selected_apps(adapter=None):
-    kill_tos = bool(config.get("enable_kill_tos", False))
-    kill_wb = bool(config.get("enable_kill_webull", False))
+    s_k_term = (
+        get_session_key(adapter.name, adapter.account_id)
+        if (adapter is not None and getattr(adapter, "account_id", None))
+        else None
+    )
+    ao_term, _, kill_tos, kill_wb, _, _ = apply_commit_week_action_clamps(
+        config, s_key=s_k_term
+    )
+    if ao_term:
+        kill_tos = False
+        kill_wb = False
     if not kill_tos and not kill_wb:
         return "DISABLED"
     if adapter is not None:
@@ -27718,18 +32564,15 @@ def _is_done_today_display_active():
 
 
 def is_post_breach_force_flatten_active(cfg=None):
-    """Returns True when the Daily Stop has been breached today, Auto-Flatten
+    """Returns True when the Daily/Weekly Stop has been breached, Auto-Flatten
     is ON, and Alarms-Only Mode is OFF — or when voluntary 'Done for Today'
     lockout is active, or local HUD Breach Mode visual simulation is ON —
     meaning any new tracked position opened will be immediately force-flattened."""
     if breach_visual_sim_active or done_for_today:
         return True
     c = cfg if isinstance(cfg, dict) else config
-    return bool(
-        is_locked_down
-        and not c.get("alarms_only_mode", False)
-        and c.get("enable_auto_flatten", False)
-    )
+    ao_ff, flat_ff, _, _, _, _ = apply_commit_week_action_clamps(c)
+    return bool(is_locked_down and (not ao_ff) and flat_ff)
 
 
 def _extract_breach_trigger_net_pnl(context_str="", adapter=None):
@@ -27769,6 +32612,9 @@ def trigger_lockdown(
     context_str="",
     deferred_from_halt=False,
     breach_epoch=None,
+    is_weekly_breach=False,
+    wtd_net_pnl=None,
+    also_daily_breach=False,
 ):
     global is_locked_down, active_breach_source, last_breach_trigger_net_pnl
     global _breach_pin_rt_pending, _breach_pin_retired, _lock_from_presync_save
@@ -27785,14 +32631,49 @@ def trigger_lockdown(
     _launch_grace_syms.clear()
     _close_active_settings_window_on_breach(ui_button)
 
-    alarms_only = config.get("alarms_only_mode", False)
-    flat_on = (not alarms_only) and config.get("enable_auto_flatten", False)
+    s_key_lk = (
+        get_session_key(adapter.name, adapter.account_id)
+        if (adapter is not None and getattr(adapter, "account_id", None))
+        else (
+            get_session_key(active_adapter.name, active_adapter.account_id)
+            if (active_adapter is not None and getattr(active_adapter, "account_id", None))
+            else None
+        )
+    )
+    alarms_only, flat_raw, ktos_raw, kwb_raw, los_raw, dl_mins = (
+        apply_commit_week_action_clamps(config, s_key=s_key_lk)
+    )
+    flat_on = (not alarms_only) and flat_raw
     opt_armed = flat_on and is_options_flatten_armed(config)
-    kill_tos = (not alarms_only) and config.get("enable_kill_tos", False)
-    kill_wb = (not alarms_only) and config.get("enable_kill_webull", False)
-    lock_on = (not alarms_only) and config.get("enable_lock_os", False)
+    kill_tos = (not alarms_only) and ktos_raw
+    kill_wb = (not alarms_only) and kwb_raw
+    lock_on = (not alarms_only) and los_raw
 
     trig_net_captured = _extract_breach_trigger_net_pnl(context_str, adapter=adapter)
+    wk_start_lk = get_week_start_str()
+    already_pushed_wk = False
+    if is_weekly_breach and s_key_lk:
+        g_pre = get_weekly_guard_entry(s_key_lk)
+        already_pushed_wk = bool(g_pre.get("breach_pushed_week_start") == wk_start_lk)
+        sync_weekly_guard_checkpoint(
+            s_key_lk,
+            mark_breached=True,
+            breach_wtd_pnl=wtd_net_pnl,
+            persist=False,
+        )
+    disc_lk = {}
+    if is_weekly_breach:
+        disc_lk["weekly_stop_breached"] = True
+        if also_daily_breach:
+            disc_lk["daily_stop_breached"] = True
+    else:
+        disc_lk["daily_stop_breached"] = True
+    sync_active_session_to_ledger(
+        adapter=adapter,
+        s_key=s_key_lk,
+        discipline_updates=disc_lk,
+        flush_disk=True,
+    )
 
     if not flat_on and not kill_tos and not kill_wb and not lock_on:
         is_locked_down = True
@@ -27813,35 +32694,57 @@ def trigger_lockdown(
         )
         log_event(
             "GUARDRAIL",
-            f"Daily floor breached ({reason}), but {mode_desc} "
+            f"{'[WEEKLY] Weekly' if is_weekly_breach else 'Daily'} floor breached ({reason}), but {mode_desc} "
             f"(Observation Mode — Siren Only)."
         )
-        enqueue_mobile_push(
-            "mobile_push_stops",
-            f"🚨 DAILY STOP BREACHED (Observation Only)",
-            f"{reason} | {context_str}" if context_str else reason,
-            prio_rank=0,
-            dedup_key=f"daily_obs_{eff_epoch}",
-            cooldown_s=30.0,
-        )
+        if not (is_weekly_breach and already_pushed_wk):
+            enqueue_mobile_push(
+                "mobile_push_stops",
+                (
+                    "🚨 WEEKLY LOSS LIMIT BREACHED (Observation Only)"
+                    if is_weekly_breach
+                    else "🚨 DAILY STOP BREACHED (Observation Only)"
+                ),
+                f"{reason} | {context_str}" if context_str else reason,
+                prio_rank=0,
+                dedup_key=(
+                    f"weekly_obs_{wk_start_lk}_{s_key_lk}"
+                    if is_weekly_breach
+                    else f"daily_obs_{eff_epoch}"
+                ),
+                cooldown_s=30.0,
+            )
+            if is_weekly_breach and s_key_lk:
+                sync_weekly_guard_checkpoint(s_key_lk, mark_breach_pushed=True)
         return
 
     rth_now = is_market_hours()
     opt_exec_now = bool(opt_armed and rth_now)
-    dl_mins = float(config.get("daily_lock_mins", 15.0))
 
     if not (has_options and not opt_exec_now and _prev_snapshot_has_no_equities()):
-        enqueue_mobile_push(
-            "mobile_push_stops",
-            "🔒 DAILY STOP BREACHED — Flattening & Locking",
-            f"{reason} | {context_str}" if context_str else reason,
-            prio_rank=0,
-            dedup_key=f"daily_lock_{eff_epoch}",
-            cooldown_s=15.0,
-        )
+        if not (is_weekly_breach and already_pushed_wk):
+            enqueue_mobile_push(
+                "mobile_push_stops",
+                (
+                    "🔒 WEEKLY LOSS LIMIT BREACHED — Flattening & Locking"
+                    if is_weekly_breach
+                    else "🔒 DAILY STOP BREACHED — Flattening & Locking"
+                ),
+                f"{reason} | {context_str}" if context_str else reason,
+                prio_rank=0,
+                dedup_key=(
+                    f"weekly_lock_{wk_start_lk}_{s_key_lk}"
+                    if is_weekly_breach
+                    else f"daily_lock_{eff_epoch}"
+                ),
+                cooldown_s=15.0,
+            )
+            if is_weekly_breach and s_key_lk:
+                sync_weekly_guard_checkpoint(s_key_lk, mark_breach_pushed=True)
     log_event(
         "LOCKDOWN",
-        f"DAILY TERMINATION BREACHED: {reason} | {context_str}"
+        f"{'[WEEKLY] WEEKLY LOSS LIMIT' if is_weekly_breach else 'DAILY TERMINATION'} BREACHED: "
+        f"{reason} | {context_str}"
     )
 
     all_flat = flatten_equities(
@@ -27864,6 +32767,9 @@ def trigger_lockdown(
             True,
             adapter,
             ui_button,
+            is_weekly_breach=is_weekly_breach,
+            wtd_net_pnl=wtd_net_pnl,
+            also_daily_breach=also_daily_breach,
         )
         return
 
@@ -27878,7 +32784,15 @@ def trigger_lockdown(
             "Holding off on App Kill / OS Lock until shares close!"
         )
         _enter_halt_breach_watch(
-            "DAILY", reason, context_str, opt_flag, adapter, ui_button
+            "DAILY",
+            reason,
+            context_str,
+            opt_flag,
+            adapter,
+            ui_button,
+            is_weekly_breach=is_weekly_breach,
+            wtd_net_pnl=wtd_net_pnl,
+            also_daily_breach=also_daily_breach,
         )
         return
 
@@ -27898,6 +32812,9 @@ def trigger_lockdown(
                 True,
                 adapter,
                 ui_button,
+                is_weekly_breach=is_weekly_breach,
+                wtd_net_pnl=wtd_net_pnl,
+                also_daily_breach=also_daily_breach,
             )
             return
         if rem_eq_final is not None and len(rem_eq_final) > 0:
@@ -27906,7 +32823,15 @@ def trigger_lockdown(
                 f"OS ACTIONS ABORTED: Unflattened equity position(s) detected on final pre-lock check ({rem_eq_final})!",
             )
             _enter_halt_breach_watch(
-                "DAILY", reason, context_str, False, adapter, ui_button
+                "DAILY",
+                reason,
+                context_str,
+                False,
+                adapter,
+                ui_button,
+                is_weekly_breach=is_weekly_breach,
+                wtd_net_pnl=wtd_net_pnl,
+                also_daily_breach=also_daily_breach,
             )
             return
         if rem_eq_final is None or rem_opts_final is None:
@@ -27922,6 +32847,9 @@ def trigger_lockdown(
                 bool(has_options),
                 adapter,
                 ui_button,
+                is_weekly_breach=is_weekly_breach,
+                wtd_net_pnl=wtd_net_pnl,
+                also_daily_breach=also_daily_breach,
             )
             return
 
@@ -27957,6 +32885,9 @@ def trigger_lockdown(
             bool(has_options),
             adapter,
             ui_button,
+            is_weekly_breach=is_weekly_breach,
+            wtd_net_pnl=wtd_net_pnl,
+            also_daily_breach=also_daily_breach,
         )
         return
 
@@ -28108,7 +33039,7 @@ def trigger_lockdown(
 # ==========================================
 # 7. MAIN POLLING LOOP
 # ==========================================
-def _classify_round_trip_delta(delta, cfg=None):
+def _classify_round_trip_delta(delta, cfg=None, now_ts_override=None):
     """Scores a closed round-trip PnL delta for W/L trade counters and Tilt
     Streak Cooldown. Returns (streak_note, consec_trigger_reason)."""
     global win_trades, loss_trades, recent_loss_timestamps, _off_session_peak_reconstructed
@@ -28132,7 +33063,11 @@ def _classify_round_trip_delta(delta, cfg=None):
     win_mins = max(
         0.5, float(eff_cfg.get("consec_loss_window_mins", 15.0))
     )
-    now_ts = time.time()
+    now_ts = (
+        float(now_ts_override)
+        if now_ts_override is not None
+        else time.time()
+    )
     recent_loss_timestamps[:] = [
         ts
         for ts in recent_loss_timestamps
@@ -28202,6 +33137,103 @@ def _classify_round_trip_delta(delta, cfg=None):
     return streak_note, consec_trigger_reason
 
 
+def _reconcile_flat_settle_round_trip(realized_pnl_now, ig_flat_tol=0.0, cfg=None):
+    """Re-scores the immediately preceding flat round-trip when a post-close
+    `[POS_SETTLE]` settlement drift arrives within 30s (e.g., broker realized
+    cash arriving 2s after position qty dropped to 0). Updates `win_trades`,
+    `loss_trades`, `recent_loss_timestamps`, and `_pending_subpoll_consec_reason`
+    idempotently, while freezing streak history if a cooldown lock already fired."""
+    global win_trades, loss_trades, recent_loss_timestamps
+    global _pending_subpoll_consec_reason, _last_flat_rt_score_ctx
+    ctx = _last_flat_rt_score_ctx
+    if not isinstance(ctx, dict):
+        return ""
+    if ctx.get("epoch") != get_adapter_epoch():
+        _last_flat_rt_score_ctx = None
+        return ""
+    scored_ts = float(ctx.get("scored_ts", 0.0) or 0.0)
+    if (
+        abs(scored_ts - float(_last_round_trip_close_ts or 0.0)) > 1e-3
+        or abs(
+            float(ctx.get("post_realized", 0.0) or 0.0)
+            - float(prev_flat_realized_pnl or 0.0)
+        )
+        > 0.02
+        or int(ctx.get("post_w", -1)) != int(win_trades)
+        or int(ctx.get("post_l", -1)) != int(loss_trades)
+    ):
+        _last_flat_rt_score_ctx = None
+        return ""
+    age_s = time.time() - scored_ts
+    if age_s < 0.0 or age_s > 30.0:
+        _last_flat_rt_score_ctx = None
+        return ""
+
+    eff_cfg = cfg if isinstance(cfg, dict) else config
+    combined_delta = _round_cents(
+        float(realized_pnl_now) - float(ctx.get("pre_realized", 0.0) or 0.0)
+    )
+    if abs(combined_delta - float(ctx.get("last_scored_delta", 0.0) or 0.0)) < 0.005:
+        return ""
+
+    old_w = int(win_trades)
+    old_l = int(loss_trades)
+
+    if bool(ctx.get("lock_already_fired", False)) or bool(cooldown_active):
+        ig_tol = (
+            float(active_adapter.get_flat_rounding_tolerance())
+            if (
+                _has_active_open_ignored_positions(active_adapter)
+                and active_adapter is not None
+                and hasattr(active_adapter, "get_flat_rounding_tolerance")
+            )
+            else float(ig_flat_tol or 0.0)
+        )
+        win_trades = int(ctx["pre_w"]) + (
+            1 if combined_delta > (ig_tol + 1e-9) else 0
+        )
+        loss_trades = int(ctx["pre_l"]) + (
+            1 if combined_delta < -(ig_tol + 1e-9) else 0
+        )
+        ctx["lock_already_fired"] = True
+        ctx["last_scored_delta"] = combined_delta
+        ctx["post_realized"] = float(realized_pnl_now)
+        ctx["post_w"] = int(win_trades)
+        ctx["post_l"] = int(loss_trades)
+        wl_sfx = (
+            f" | {format_trades_wl_inline(win_trades, loss_trades)}"
+            if (win_trades != old_w or loss_trades != old_l)
+            else ""
+        )
+        lock_sfx = (
+            " | TiltStreak: lock already active — streak not rewound"
+            if eff_cfg.get("enable_consec_loss_cooldown", False)
+            else ""
+        )
+        return f"{wl_sfx}{lock_sfx}"
+
+    win_trades = int(ctx["pre_w"])
+    loss_trades = int(ctx["pre_l"])
+    recent_loss_timestamps[:] = list(ctx.get("pre_loss_ts") or [])
+    s_note, c_reason = _classify_round_trip_delta(
+        combined_delta, cfg=eff_cfg, now_ts_override=scored_ts
+    )
+    ctx["last_scored_delta"] = combined_delta
+    ctx["post_realized"] = float(realized_pnl_now)
+    ctx["post_w"] = int(win_trades)
+    ctx["post_l"] = int(loss_trades)
+    if c_reason:
+        _pending_subpoll_consec_reason = c_reason
+        ctx["lock_already_fired"] = True
+        s_note = f"{s_note} -> TRIGGERING COOLDOWN" if s_note else " | TiltStreak: TRIGGERING COOLDOWN"
+    wl_sfx = (
+        f" | {format_trades_wl_inline(win_trades, loss_trades)}"
+        if (win_trades != old_w or loss_trades != old_l)
+        else ""
+    )
+    return f"{wl_sfx}{s_note}"
+
+
 def _retire_stale_breach_trigger_pin(source_label="subsequent trade"):
     """Clears `last_breach_trigger_net_pnl` once any subsequent round-trip
     closes after the breach trade has already settled flat, so an earlier
@@ -28229,7 +33261,9 @@ def log_position_transitions(
     pos_details, realized_pnl, open_pnl, net_pnl, session_high_pnl
 ):
     global prev_pos_snapshot, prev_flat_realized_pnl
+    global win_trades, loss_trades, recent_loss_timestamps
     global _last_round_trip_close_ts, _pending_subpoll_consec_reason
+    global _last_flat_rt_score_ctx
     global _breach_pin_rt_pending, _pending_flat_recap
     pending_sub = _pending_subpoll_consec_reason
     _pending_subpoll_consec_reason = None
@@ -28280,11 +33314,29 @@ def log_position_transitions(
     streak_note = ""
     if completed_round_trip:
         prev_realized_before = float(prev_flat_realized_pnl or 0.0)
+        pre_w_rt = int(win_trades)
+        pre_l_rt = int(loss_trades)
+        pre_lts_rt = list(recent_loss_timestamps)
         delta = _round_cents(realized_pnl - prev_flat_realized_pnl)
         streak_note, consec_trigger_reason = _classify_round_trip_delta(delta)
         _last_round_trip_close_ts = time.time()
         prev_flat_realized_pnl = realized_pnl
         if len(curr_sig_map) == 0 and not first_poll_of_launch:
+            _last_flat_rt_score_ctx = {
+                "pre_realized": prev_realized_before,
+                "pre_w": pre_w_rt,
+                "pre_l": pre_l_rt,
+                "pre_loss_ts": pre_lts_rt,
+                "post_realized": float(realized_pnl),
+                "post_w": int(win_trades),
+                "post_l": int(loss_trades),
+                "scored_ts": _last_round_trip_close_ts,
+                "epoch": get_adapter_epoch(),
+                "lock_already_fired": bool(
+                    consec_trigger_reason or cooldown_active
+                ),
+                "last_scored_delta": float(delta),
+            }
             _pending_flat_recap = {
                 "syms": list(closed_syms),
                 "prev_realized": prev_realized_before,
@@ -28293,6 +33345,7 @@ def log_position_transitions(
                 "ts": _last_round_trip_close_ts,
             }
         else:
+            _last_flat_rt_score_ctx = None
             _pending_flat_recap = None
         if _breach_pin_rt_pending:
             if len(curr_sig_map) == 0:
@@ -28300,7 +33353,13 @@ def log_position_transitions(
         elif is_locked_down and last_breach_trigger_net_pnl is not None:
             _retire_stale_breach_trigger_pin("live round-trip")
         save_session_state()
+        sync_active_session_to_ledger(
+            open_pnl_val=open_pnl,
+            is_flat_override=(len(curr_sig_map) == 0),
+            flush_disk=True,
+        )
     elif len(curr_sig_map) > 0:
+        _last_flat_rt_score_ctx = None
         _pending_flat_recap = None
 
     prev_pos_snapshot = pos_details.copy()
@@ -28317,9 +33376,10 @@ def log_position_transitions(
 
 def _is_untouched_fee_drift_candidate(eq_now, is_fl_now, adapter_override=None):
     """Returns True ONLY when the account is flat with 0 trades and 0 streak
-    losses today AND current flat equity differs from start_equity by a
-    fee-plausible amount ($0.01–$2,500), meaning has_any_filled_orders_today()
-    could actually enable untouched baseline fee-drift absorption."""
+    losses today AND 0 closed Re-Zero segments today AND current flat equity
+    differs from start_equity by a fee-plausible amount ($0.01–$2,500), meaning
+    has_any_filled_orders_today() could actually enable untouched baseline
+    fee-drift absorption."""
     ad_ref = adapter_override if adapter_override is not None else active_adapter
     if (
         not is_fl_now
@@ -28332,6 +33392,11 @@ def _is_untouched_fee_drift_candidate(eq_now, is_fl_now, adapter_override=None):
         or len(recent_loss_timestamps) > 0
         or ad_ref is None
     ):
+        return False
+    s_k_fd = get_session_key(
+        getattr(ad_ref, "name", ""), getattr(ad_ref, "account_id", "")
+    )
+    if s_k_fd and get_today_unmerged_segments_summary(s_k_fd)[4] > 0:
         return False
     drift = round(float(eq_now) - float(start_equity), 2)
     return 0.01 <= abs(drift) <= 2500.0
@@ -28358,7 +33423,8 @@ def _maybe_absorb_untouched_flat_fee_drift(
     trader does not start their day with a phantom fee PnL."""
     global start_equity, max_equity, daily_max_equity, daily_min_equity, last_flat_equity
     global prev_flat_realized_pnl, settled_realized_pnl
-    global _last_round_trip_close_ts, _pending_subpoll_consec_reason
+    global _last_round_trip_close_ts, _pending_subpoll_consec_reason, _last_flat_rt_score_ctx
+    global seg_flat_realized_high_pnl, _pending_seg_flat_high_cand
     if not _is_untouched_fee_drift_candidate(eq_now, is_fl_now):
         return False
     drift = round(float(eq_now) - float(start_equity), 2)
@@ -28378,17 +33444,24 @@ def _maybe_absorb_untouched_flat_fee_drift(
     last_flat_equity = new_start
     prev_flat_realized_pnl = 0.0
     settled_realized_pnl = 0.0
+    seg_flat_realized_high_pnl = 0.0
+    _pending_seg_flat_high_cand = None
     _last_round_trip_close_ts = 0.0
     _pending_subpoll_consec_reason = None
+    _last_flat_rt_score_ctx = None
+    _reset_open_wave_state(cold_launch=True)
     save_session_state()
     b_lbl = getattr(
         active_adapter, "name", config.get("active_broker", "SCHWAB")
+    )
+    acct_sfx_fd = _format_session_acct_suffix(
+        b_lbl, getattr(active_adapter, "account_id", None)
     )
     log_event(
         "SESSION",
         f"Auto-aligned {b_lbl} starting baseline from ${old_start:,.2f} to "
         f"${new_start:,.2f} ({format_dollar(drift)} overnight broker "
-        f"fee/settlement adjustment; 0 trades filled today).",
+        f"fee/settlement adjustment; 0 trades filled today){acct_sfx_fd}.",
     )
     return True
 
@@ -28421,11 +33494,13 @@ def _reconcile_off_session_activity(
     global last_flat_equity, max_equity, daily_max_equity, daily_min_equity
     global prev_flat_realized_pnl, settled_realized_pnl
     global win_trades, loss_trades, recent_loss_timestamps
+    global _last_flat_rt_score_ctx
     global _off_session_reconciled, _off_session_pending_boundary
     global _reconciled_through_epoch, _reconciled_order_qty
     global _restored_session_was_flat, _restored_open_positions_at_save
     global _restored_has_open_pos_snapshot, _off_session_peak_reconstructed
     global last_breach_trigger_net_pnl, _breach_pin_rt_pending
+    global seg_flat_realized_high_pnl, _pending_seg_flat_high_cand
 
     pend_bnd = (
         _off_session_pending_boundary
@@ -28573,8 +33648,13 @@ def _reconcile_off_session_activity(
                 out_inc.append(rec_copy)
         return out_inc, out_roq, out_max_ep
 
-    def _record_pending_deferral():
+    had_36h_closing_fallback = bool(
+        isinstance(pend_bnd, dict) and pend_bnd.get("had_36h_closing", False)
+    )
+
+    def _record_pending_deferral(cooldown_skipped=False):
         global _off_session_pending_boundary
+        now_m_def = time.monotonic()
         if not isinstance(_off_session_pending_boundary, dict):
             _off_session_pending_boundary = {
                 "ref_flat": ref_flat,
@@ -28588,12 +33668,22 @@ def _reconcile_off_session_activity(
                 "restored_has_pos": bool(restored_has_pos_seed),
                 "eff_since": eff_since,
                 "retries": 1,
+                "first_defer_mono": now_m_def,
                 "live_advanced": False,
+                "had_36h_closing": bool(had_36h_closing_fallback),
             }
-            return 1
-        nxt_r = int(_off_session_pending_boundary.get("retries", 0) or 0) + 1
+            return 1, False
+        if had_36h_closing_fallback:
+            _off_session_pending_boundary["had_36h_closing"] = True
+        first_m = float(
+            _off_session_pending_boundary.get("first_defer_mono", now_m_def)
+            or now_m_def
+        )
+        wall_expired = (now_m_def - first_m) >= float(OFF_SESSION_DEFER_MAX_WALL_SEC)
+        cur_r = int(_off_session_pending_boundary.get("retries", 1) or 1)
+        nxt_r = cur_r if cooldown_skipped else (cur_r + 1)
         _off_session_pending_boundary["retries"] = nxt_r
-        return nxt_r
+        return nxt_r, wall_expired
 
     if (
         eff_since > 0.0
@@ -28619,12 +33709,10 @@ def _reconcile_off_session_activity(
             c_tot_opt = 0.0
             c_sold_eq_shares = 0.0
             c_sell_notional = 0.0
-            if not (
-                isinstance(raw_list_ref, list)
-                and len(cand_fills) > 0
-                and restored_has_pos_seed
-            ):
-                return False, c_rts, c_ledger
+            if not isinstance(raw_list_ref, list) or len(cand_fills) == 0:
+                return False, c_rts, c_ledger, "empty_fills"
+            if not restored_has_pos_seed:
+                return False, c_rts, c_ledger, "no_pos_seed"
             for sp_k, sp_v in (restored_pos_seed or {}).items():
                 if not isinstance(sp_v, dict):
                     continue
@@ -28633,7 +33721,7 @@ def _reconcile_off_session_activity(
                 if abs(sq) <= 1e-6:
                     continue
                 if savg <= 0.0:
-                    return False, [], {}
+                    return False, [], {}, "bad_seed_avg"
                 satype = str(sp_v.get("asset_type") or "EQUITY").upper()
                 c_ledger[str(sp_k)] = {
                     "qty": sq,
@@ -28645,10 +33733,10 @@ def _reconcile_off_session_activity(
                 }
             for f_rec in cand_fills:
                 if f_rec.get("multi_leg_unknown"):
-                    return False, [], {}
+                    return False, [], {}, "multi_leg_unknown"
                 f_px = f_rec.get("price")
                 if f_px is None or float(f_px or 0.0) <= 0.0:
-                    return False, [], {}
+                    return False, [], {}, "missing_price"
             sorted_fills = sorted(
                 cand_fills,
                 key=lambda r: (float(r.get("fill_epoch", 0.0)), int(r["_idx"])),
@@ -28750,7 +33838,7 @@ def _reconcile_off_session_activity(
                 and abs(float(pv.get("qty", 0.0) or 0.0)) > 1e-6
             }
             if end_ledger_map != end_live_map:
-                return False, [], {}
+                return False, [], {}, "qty_mismatch"
             open_partial_realized = sum(
                 float(lv.get("rt_pnl", 0.0))
                 for lv in c_ledger.values()
@@ -28768,7 +33856,7 @@ def _reconcile_off_session_activity(
             )
             if strict_36h_fees:
                 if fee_res > 0.02:
-                    return False, [], {}
+                    return False, [], {}, f"strict_pos_fee({fee_res:+.2f})"
                 strict_neg_tol = round(
                     0.06
                     + (0.000035 * c_sell_notional)
@@ -28776,40 +33864,107 @@ def _reconcile_off_session_activity(
                     + (0.80 * c_tot_opt),
                     2,
                 )
-                if abs(fee_res) > min(max_fee_tol, strict_neg_tol):
-                    return False, [], {}
+                eff_strict_cap = min(max_fee_tol, strict_neg_tol)
+                if abs(fee_res) > eff_strict_cap:
+                    return (
+                        False,
+                        [],
+                        {},
+                        f"strict_fee_tol({fee_res:+.2f}>{eff_strict_cap:.2f})",
+                    )
             elif abs(fee_res) > max_fee_tol:
-                return False, [], {}
-            if c_rts and abs(fee_res) >= 0.01 and abs(open_partial_realized) <= 1e-6:
-                tot_w = sum(
-                    max(1.0, float(rt["closed_qty"])) for rt in c_rts
+                return (
+                    False,
+                    [],
+                    {},
+                    f"max_fee_tol({fee_res:+.2f}>{max_fee_tol:.2f})",
                 )
-                adj_pnls = []
-                running_adj = 0.0
-                for r_i, rt in enumerate(c_rts):
-                    if r_i < len(c_rts) - 1:
-                        share_f = _round_cents(
-                            fee_res
-                            * (max(1.0, float(rt["closed_qty"])) / tot_w)
-                        )
-                        running_adj = _round_cents(running_adj + share_f)
+            if c_rts and abs(fee_res) >= 0.01 and abs(open_partial_realized) <= 1e-6:
+                orig_c = [int(round(float(rt["pnl"]) * 100)) for rt in c_rts]
+                weights = [max(1.0, float(rt["closed_qty"])) for rt in c_rts]
+                fee_c = int(round(fee_res * 100))
+                guard_c = max(1, int(round(ig_scratch_tol * 100)) + 1)
+                alloc_c = [0] * len(c_rts)
+                rem_c = fee_c
+                # Pass 1: Sign-preserving weighted fee distribution across non-scratch trades
+                caps = []
+                for oc in orig_c:
+                    if rem_c < 0:
+                        if oc <= -guard_c:
+                            caps.append(abs(rem_c))
+                        elif oc >= guard_c:
+                            caps.append(oc - guard_c)
+                        else:
+                            caps.append(0)
                     else:
-                        share_f = _round_cents(fee_res - running_adj)
-                    cand_p = _round_cents(float(rt["pnl"]) + share_f)
-                    orig_p = _round_cents(float(rt["pnl"]))
-                    if (orig_p > 0.01 and cand_p <= 0.0) or (
-                        orig_p < -0.01 and cand_p >= 0.0
-                    ):
-                        return False, [], {}
-                    adj_pnls.append(cand_p)
-                for rt, ap in zip(c_rts, adj_pnls):
-                    rt["pnl"] = ap
-            return True, c_rts, c_ledger
+                        if oc >= guard_c:
+                            caps.append(rem_c)
+                        elif oc <= -guard_c:
+                            caps.append(abs(oc) - guard_c)
+                        else:
+                            caps.append(0)
+                elig_idx = [i for i, cp in enumerate(caps) if cp > 0]
+                if elig_idx:
+                    w_sum = sum(weights[i] for i in elig_idx)
+                    target_rem = rem_c
+                    for i in elig_idx:
+                        raw_sh = int(round(target_rem * (weights[i] / w_sum)))
+                        clamped_sh = (
+                            max(-caps[i], min(0, raw_sh))
+                            if target_rem < 0
+                            else min(caps[i], max(0, raw_sh))
+                        )
+                        if abs(clamped_sh) > abs(rem_c):
+                            clamped_sh = rem_c
+                        alloc_c[i] += clamped_sh
+                        rem_c -= clamped_sh
+                    if rem_c != 0:
+                        for i in sorted(
+                            elig_idx, key=lambda k: weights[k], reverse=True
+                        ):
+                            avail = caps[i] - abs(alloc_c[i])
+                            if avail <= 0:
+                                continue
+                            step_c = (
+                                -min(avail, abs(rem_c))
+                                if rem_c < 0
+                                else min(avail, rem_c)
+                            )
+                            alloc_c[i] += step_c
+                            rem_c -= step_c
+                            if rem_c == 0:
+                                break
+                # Pass 2: Allow scratch trades in (-guard_c, +guard_c) to absorb remaining cents
+                if rem_c != 0:
+                    scr_idx = [
+                        i for i, oc in enumerate(orig_c) if abs(oc) < guard_c
+                    ]
+                    if scr_idx:
+                        sw_sum = sum(weights[i] for i in scr_idx)
+                        target_scr = rem_c
+                        for pos_k, i in enumerate(scr_idx):
+                            sh_s = (
+                                rem_c
+                                if pos_k == len(scr_idx) - 1
+                                else int(round(target_scr * (weights[i] / sw_sum)))
+                            )
+                            if abs(sh_s) > abs(rem_c):
+                                sh_s = rem_c
+                            alloc_c[i] += sh_s
+                            rem_c -= sh_s
+                # Pass 3: Never-reject fallback onto largest closed_qty trade so sum matches actual_off_delta exactly
+                if rem_c != 0:
+                    big_i = max(range(len(c_rts)), key=lambda k: weights[k])
+                    alloc_c[big_i] += rem_c
+                    rem_c = 0
+                for idx_rt, rt in enumerate(c_rts):
+                    rt["pnl"] = round((orig_c[idx_rt] + alloc_c[idx_rt]) / 100.0, 2)
+            return True, c_rts, c_ledger, "ok"
 
         def _attempt_reconstruct_with_trim(
-            inc_list, raw_list_ref, strict_36h_fees=False
+            inc_list, raw_list_ref, strict_36h_fees=False, win_lbl="36h"
         ):
-            ok_r, rts_r, led_r = _try_reconstruct(
+            ok_r, rts_r, led_r, rsn_r = _try_reconstruct(
                 inc_list, raw_list_ref, strict_36h_fees=strict_36h_fees
             )
             if not ok_r and inc_list:
@@ -28832,15 +33987,104 @@ def _reconcile_off_session_activity(
                     )
                 for trimmed in trim_cands:
                     if trimmed and len(trimmed) < len(inc_list):
-                        ok_tr, rts_tr, led_tr = _try_reconstruct(
+                        ok_tr, rts_tr, led_tr, _rsn_tr = _try_reconstruct(
                             trimmed,
                             raw_list_ref,
                             strict_36h_fees=strict_36h_fees,
                         )
                         if ok_tr:
-                            return True, rts_tr, led_tr
-            return ok_r, rts_r, led_r
+                            return True, rts_tr, led_tr, "ok"
+            if (
+                not ok_r
+                and allow_network
+                and inc_list
+                and rsn_r not in ("empty_fills", "no_pos_seed")
+            ):
+                rej_k = (
+                    getattr(active_adapter, "account_id", ""),
+                    round(float(eff_since), 1),
+                    win_lbl,
+                    rsn_r,
+                )
+                if len(_off_session_reject_logged_keys) > 64:
+                    _off_session_reject_logged_keys.clear()
+                if rej_k not in _off_session_reject_logged_keys:
+                    _off_session_reject_logged_keys.add(rej_k)
+                    diag_sfx = ""
+                    if rsn_r == "missing_price":
+                        no_px_counts = {}
+                        for f_diag in inc_list:
+                            if not isinstance(f_diag, dict):
+                                continue
+                            f_px_d = f_diag.get("price")
+                            try:
+                                has_px_d = f_px_d is not None and float(f_px_d) > 0.0
+                            except Exception:
+                                has_px_d = False
+                            if has_px_d:
+                                continue
+                            okey_d = str(f_diag.get("order_key") or "UNK")
+                            pref_d = okey_d.split(":", 1)[0].strip() or "UNK"
+                            ost_d = (
+                                str(f_diag.get("order_status") or "UNK")
+                                .strip()
+                                .upper()
+                                or "UNK"
+                            )
+                            ext_d = (
+                                str(f_diag.get("exec_type") or "NONE")
+                                .strip()
+                                .upper()
+                                or "NONE"
+                            )
+                            dk = (pref_d, ost_d, ext_d)
+                            no_px_counts[dk] = no_px_counts.get(dk, 0) + 1
+                        if no_px_counts:
+                            parts_d = ", ".join(
+                                f"{k[0]}/{k[1]}/{k[2]}={v}"
+                                for k, v in sorted(no_px_counts.items())
+                            )
+                            diag_sfx = f", no_px=[{parts_d}]"
+                    log_event(
+                        "OFF_SESSION",
+                        f"Off-session {win_lbl} round-trip reconstruction skipped "
+                        f"(reason={rsn_r}, fills={len(inc_list)}, delta={format_dollar(actual_off_delta)}{diag_sfx}).",
+                    )
+            return ok_r, rts_r, led_r, rsn_r
 
+        SUPERSET_INVARIANT_REASONS = {
+            "no_pos_seed",
+            "bad_seed_avg",
+            "multi_leg_unknown",
+            "missing_price",
+        }
+
+        def _has_closing_fill_36(f_list):
+            for _f36 in f_list or ():
+                _i36 = str(_f36.get("instruction") or "").upper()
+                _s36 = str(_f36.get("side") or "").upper()
+                _is_cl36 = (
+                    _s36 == "SELL"
+                    or "CLOSE" in _i36
+                    or "COVER" in _i36
+                )
+                if (
+                    (not was_flat_before_reconcile)
+                    or _is_cl36
+                    or _f36.get("multi_leg_unknown")
+                ):
+                    return True
+            return False
+
+        def _did_58d_skip_on_cooldown():
+            cd_map = getattr(active_adapter, "_last_orders_cooldown_skipped", None)
+            if not isinstance(cd_map, dict):
+                return False
+            acct_k = str(getattr(active_adapter, "account_id", "") or "")
+            gen_k = int(getattr(active_adapter, "_snapshot_gen", 0))
+            return bool(cd_map.get((acct_k, gen_k, "58d"), False))
+
+        reconcile_58d_cd_skipped = False
         gap_under_30h = bool((time.time() - eff_since) < (30.0 * 3600.0))
         eligible_36h_zero_delta = bool(
             was_flat_before_reconcile
@@ -28865,8 +34109,8 @@ def _reconcile_off_session_activity(
                     max_ep_36,
                 )
             else:
-                ok_36, rts_36, led_36 = _attempt_reconstruct_with_trim(
-                    inc_36, raw_fills, strict_36h_fees=True
+                ok_36, rts_36, led_36, rsn_36 = _attempt_reconstruct_with_trim(
+                    inc_36, raw_fills, strict_36h_fees=True, win_lbl="36h"
                 )
                 if ok_36:
                     inc_fills, new_roq_updates, max_fill_ep = (
@@ -28877,25 +34121,46 @@ def _reconcile_off_session_activity(
                     full_reconstruct_ok = True
                     completed_rts = rts_36
                     ledger = led_36
+                elif (
+                    allow_network
+                    and is_fl_now
+                    and inc_36
+                    and rsn_36 in SUPERSET_INVARIANT_REASONS
+                    and _has_closing_fill_36(inc_36)
+                ):
+                    inc_fills, new_roq_updates, max_fill_ep = (
+                        inc_36,
+                        roq_36,
+                        max_ep_36,
+                    )
                 elif allow_network and hasattr(
                     active_adapter, "fetch_filled_orders_since"
                 ):
                     try:
-                        raw_fills = _call_fetch_filled_orders_since(
+                        raw_58 = _call_fetch_filled_orders_since(
                             active_adapter, eff_since, fast_recent_only=False
                         )
+                        reconcile_58d_cd_skipped = _did_58d_skip_on_cooldown()
                     except Exception:
+                        raw_58 = None
+                    if isinstance(raw_58, list):
+                        raw_fills = raw_58
+                        inc_fills, new_roq_updates, max_fill_ep = _filter_inc_fills(
+                            raw_fills
+                        )
+                        (
+                            full_reconstruct_ok,
+                            completed_rts,
+                            ledger,
+                            _,
+                        ) = _attempt_reconstruct_with_trim(
+                            inc_fills, raw_fills, strict_36h_fees=False, win_lbl="58d"
+                        )
+                    elif inc_36 and _has_closing_fill_36(inc_36):
+                        had_36h_closing_fallback = True
                         raw_fills = None
-                    inc_fills, new_roq_updates, max_fill_ep = _filter_inc_fills(
-                        raw_fills
-                    )
-                    (
-                        full_reconstruct_ok,
-                        completed_rts,
-                        ledger,
-                    ) = _attempt_reconstruct_with_trim(
-                        inc_fills, raw_fills, strict_36h_fees=False
-                    )
+                    else:
+                        raw_fills = None
                 else:
                     return False
         elif (
@@ -28918,9 +34183,9 @@ def _reconcile_off_session_activity(
                                 max_ep_36,
                             )
                         else:
-                            ok_36, rts_36, led_36 = (
+                            ok_36, rts_36, led_36, rsn_36 = (
                                 _attempt_reconstruct_with_trim(
-                                    inc_36, cand_36h, strict_36h_fees=True
+                                    inc_36, cand_36h, strict_36h_fees=True, win_lbl="36h"
                                 )
                             )
                             if ok_36:
@@ -28934,23 +34199,12 @@ def _reconcile_off_session_activity(
                                 completed_rts = rts_36
                                 ledger = led_36
                             else:
-                                _skip_58d_futile = False
-                                if (not restored_has_pos_seed) and is_fl_now and inc_36:
-                                    for _f36 in inc_36:
-                                        _i36 = str(_f36.get("instruction") or "").upper()
-                                        _s36 = str(_f36.get("side") or "").upper()
-                                        _is_cl36 = (
-                                            _s36 == "SELL"
-                                            or "CLOSE" in _i36
-                                            or "COVER" in _i36
-                                        )
-                                        if (
-                                            (not was_flat_before_reconcile)
-                                            or _is_cl36
-                                            or _f36.get("multi_leg_unknown")
-                                        ):
-                                            _skip_58d_futile = True
-                                            break
+                                _skip_58d_futile = bool(
+                                    is_fl_now
+                                    and inc_36
+                                    and rsn_36 in SUPERSET_INVARIANT_REASONS
+                                    and _has_closing_fill_36(inc_36)
+                                )
                                 if _skip_58d_futile:
                                     raw_fills = cand_36h
                                     inc_fills, new_roq_updates, max_fill_ep = (
@@ -28959,29 +34213,42 @@ def _reconcile_off_session_activity(
                                         max_ep_36,
                                     )
                                 else:
-                                    raw_fills = _call_fetch_filled_orders_since(
+                                    raw_58 = _call_fetch_filled_orders_since(
                                         active_adapter,
                                         eff_since,
                                         fast_recent_only=False,
                                     )
-                                    (
-                                        inc_fills,
-                                        new_roq_updates,
-                                        max_fill_ep,
-                                    ) = _filter_inc_fills(raw_fills)
-                                    (
-                                        full_reconstruct_ok,
-                                        completed_rts,
-                                        ledger,
-                                    ) = _attempt_reconstruct_with_trim(
-                                        inc_fills, raw_fills, strict_36h_fees=False
-                                    )
+                                    reconcile_58d_cd_skipped = _did_58d_skip_on_cooldown()
+                                    if isinstance(raw_58, list):
+                                        raw_fills = raw_58
+                                        (
+                                            inc_fills,
+                                            new_roq_updates,
+                                            max_fill_ep,
+                                        ) = _filter_inc_fills(raw_fills)
+                                        (
+                                            full_reconstruct_ok,
+                                            completed_rts,
+                                            ledger,
+                                            _,
+                                        ) = _attempt_reconstruct_with_trim(
+                                            inc_fills,
+                                            raw_fills,
+                                            strict_36h_fees=False,
+                                            win_lbl="58d",
+                                        )
+                                    elif inc_36 and _has_closing_fill_36(inc_36):
+                                        had_36h_closing_fallback = True
+                                        raw_fills = None
+                                    else:
+                                        raw_fills = None
                     else:
                         raw_fills = None
                 else:
                     raw_fills = _call_fetch_filled_orders_since(
                         active_adapter, eff_since, fast_recent_only=False
                     )
+                    reconcile_58d_cd_skipped = _did_58d_skip_on_cooldown()
                     inc_fills, new_roq_updates, max_fill_ep = _filter_inc_fills(
                         raw_fills
                     )
@@ -28989,8 +34256,9 @@ def _reconcile_off_session_activity(
                         full_reconstruct_ok,
                         completed_rts,
                         ledger,
+                        _,
                     ) = _attempt_reconstruct_with_trim(
-                        inc_fills, raw_fills, strict_36h_fees=False
+                        inc_fills, raw_fills, strict_36h_fees=False, win_lbl="58d"
                     )
             except Exception:
                 raw_fills = None
@@ -29006,8 +34274,9 @@ def _reconcile_off_session_activity(
                 full_reconstruct_ok,
                 completed_rts,
                 ledger,
+                _,
             ) = _attempt_reconstruct_with_trim(
-                inc_fills, raw_fills, strict_36h_fees=False
+                inc_fills, raw_fills, strict_36h_fees=False, win_lbl="58d"
             )
 
         if full_reconstruct_ok:
@@ -29192,16 +34461,18 @@ def _reconcile_off_session_activity(
                         was_flat_at_save=was_flat_before_reconcile,
                     )
                 if closing_res is None:
-                    cur_def_cnt = _record_pending_deferral()
-                    if cur_def_cnt <= OFF_SESSION_DEFER_MAX_RETRIES:
+                    cur_def_cnt, wall_exp_def = _record_pending_deferral(
+                        cooldown_skipped=reconcile_58d_cd_skipped
+                    )
+                    if cur_def_cnt <= OFF_SESSION_DEFER_MAX_RETRIES and not wall_exp_def:
                         return False
                     log_event(
                         "WARN",
-                        f"Off-session order history unavailable after {OFF_SESSION_DEFER_MAX_RETRIES} "
-                        f"retries — committing flat delta ({format_dollar(actual_off_delta)}) "
+                        f"Off-session order history unavailable after {cur_def_cnt} "
+                        f"attempt(s) — committing flat delta ({format_dollar(actual_off_delta)}) "
                         f"without order-level W/L verification.",
                     )
-                    closing_confirmed = False
+                    closing_confirmed = bool(had_36h_closing_fallback)
                 else:
                     closing_confirmed = bool(closing_res)
             _off_session_reconciled = True
@@ -29238,8 +34509,10 @@ def _reconcile_off_session_activity(
             if raw_fills is None and abs(actual_off_delta) >= 0.01:
                 if not allow_network:
                     return False
-                cur_def_cnt = _record_pending_deferral()
-                if cur_def_cnt <= OFF_SESSION_DEFER_MAX_RETRIES:
+                cur_def_cnt, wall_exp_def = _record_pending_deferral(
+                    cooldown_skipped=reconcile_58d_cd_skipped
+                )
+                if cur_def_cnt <= OFF_SESSION_DEFER_MAX_RETRIES and not wall_exp_def:
                     return False
             _off_session_reconciled = True
             _off_session_pending_boundary = None
@@ -29253,13 +34526,15 @@ def _reconcile_off_session_activity(
         elif not is_fl_now:
             if raw_fills is None:
                 if allow_network and not _off_session_reconciled:
-                    cur_def_cnt = _record_pending_deferral()
-                    if cur_def_cnt <= OFF_SESSION_DEFER_MAX_RETRIES:
+                    cur_def_cnt, wall_exp_def = _record_pending_deferral(
+                        cooldown_skipped=reconcile_58d_cd_skipped
+                    )
+                    if cur_def_cnt <= OFF_SESSION_DEFER_MAX_RETRIES and not wall_exp_def:
                         return False
                     log_event(
                         "WARN",
-                        f"Off-session order history unavailable after {OFF_SESSION_DEFER_MAX_RETRIES} "
-                        f"retries — syncing mid-trade delta ({format_dollar(actual_off_delta)}) "
+                        f"Off-session order history unavailable after {cur_def_cnt} "
+                        f"attempt(s) — syncing mid-trade delta ({format_dollar(actual_off_delta)}) "
                         f"from live positions.",
                     )
                 else:
@@ -29310,7 +34585,24 @@ def _reconcile_off_session_activity(
         _restored_open_positions_at_save.update(_build_pos_seed_from_live(live_pos_map))
     prev_flat_realized_pnl = _round_cents(last_flat_equity - start_equity)
     settled_realized_pnl = prev_flat_realized_pnl
+    _last_flat_rt_score_ctx = None
+    if is_fl_now:
+        seg_flat_realized_high_pnl = max(
+            seg_flat_realized_high_pnl, max(0.0, prev_flat_realized_pnl)
+        )
+        _pending_seg_flat_high_cand = None
     save_session_state()
+    if abs(actual_off_delta) >= 0.01:
+        sync_active_session_to_ledger(
+            open_pnl_val=0.0 if is_fl_now else live_open_pnl,
+            is_flat_override=is_fl_now,
+            flush_disk=True,
+        )
+        if active_adapter is not None and getattr(active_adapter, "account_id", None):
+            sync_weekly_guard_checkpoint(
+                get_session_key(active_adapter.name, active_adapter.account_id),
+                persist=True,
+            )
     return True
 
 
@@ -29340,6 +34632,7 @@ def _recheck_presync_save_lock_after_sync(
             or is_committed_for_today()
             or start_equity is None
             or settled_flat_eq is None
+            or get_live_weekly_status_snapshot(cfg=config)["weekly_breached_latched"]
         ):
             return False
         fl_eq, _, _, tier_short, _, _ = describe_active_floor(config)
@@ -29382,6 +34675,7 @@ def _recheck_presync_save_lock_after_sync(
         or is_committed_for_today()
         or start_equity is None
         or settled_flat_eq is None
+        or get_live_weekly_status_snapshot(cfg=config)["weekly_breached_latched"]
     ):
         return False
     fl_eq, _, _, tier_short, _, _ = describe_active_floor(config)
@@ -29426,7 +34720,12 @@ def _recheck_presync_save_lock_after_sync(
 
 
 def _stabilize_mid_fill_realized_and_equity(
-    current_eq, is_flat, live_open_pnl, pos_details, is_reverify=False
+    current_eq,
+    is_flat,
+    live_open_pnl,
+    pos_details,
+    is_reverify=False,
+    reverify_live_replace=False,
 ):
     """ Guard against 1-to-2 poll cross-endpoint cash vs. position fill
         desynchronization (e.g. Webull/Schwab deducting cash for a buy fill
@@ -29435,8 +34734,10 @@ def _stabilize_mid_fill_realized_and_equity(
     global last_flat_equity, max_equity, daily_max_equity, daily_min_equity
     global settled_realized_pnl, prev_flat_realized_pnl, flat_desync_streak
     global in_trade_desync_streak, pending_scale_out_tol, _launch_fee_drift_checked
-    global _last_round_trip_close_ts, _pending_subpoll_consec_reason
+    global _last_round_trip_close_ts, _pending_subpoll_consec_reason, _last_flat_rt_score_ctx
     global _breach_pin_rt_pending, _launch_live_sync_deferred
+    global seg_flat_realized_high_pnl, _pending_seg_flat_high_cand
+    quiet_reverify = bool(is_reverify or reverify_live_replace)
 
     if first_poll_of_launch or settled_realized_pnl is None or _launch_live_sync_deferred:
         if is_reverify:
@@ -29471,6 +34772,24 @@ def _stabilize_mid_fill_realized_and_equity(
                 current_eq = last_flat_equity
             if not _launch_fee_drift_checked:
                 _launch_fee_drift_checked = True
+                _eff_s_p1 = (
+                    float(_reconciled_through_epoch)
+                    if float(_reconciled_through_epoch or 0.0) > 0.0
+                    else float(_restored_session_saved_epoch or 0.0)
+                )
+                if (
+                    not _off_session_reconciled
+                    and _eff_s_p1 > 0.0
+                    and (time.time() - _eff_s_p1) < (30.0 * 3600.0)
+                    and isinstance(active_adapter, SchwabAdapter)
+                    and _is_untouched_fee_drift_candidate(current_eq, is_flat)
+                ):
+                    try:
+                        _call_fetch_filled_orders_since(
+                            active_adapter, _eff_s_p1, fast_recent_only=True
+                        )
+                    except Exception:
+                        pass
                 if not _maybe_absorb_untouched_flat_fee_drift(current_eq, is_flat):
                     if (
                         not _reconcile_off_session_activity(
@@ -29492,6 +34811,13 @@ def _stabilize_mid_fill_realized_and_equity(
             save_session_state()
             realized_pnl = _round_cents(last_flat_equity - start_equity)
             prev_flat_realized_pnl = realized_pnl
+            if len(prev_pos_snapshot) > 0:
+                _pending_seg_flat_high_cand = max(0.0, realized_pnl)
+            else:
+                seg_flat_realized_high_pnl = max(
+                    seg_flat_realized_high_pnl, max(0.0, realized_pnl)
+                )
+                _pending_seg_flat_high_cand = None
             open_pnl = 0.0
             for k in list(triggered_alarms.keys()):
                 if k.startswith("Open PnL -"):
@@ -29553,6 +34879,13 @@ def _stabilize_mid_fill_realized_and_equity(
             save_session_state()
             realized_pnl = _round_cents(last_flat_equity - start_equity)
             settled_realized_pnl = realized_pnl
+            seg_flat_realized_high_pnl = max(
+                seg_flat_realized_high_pnl, max(0.0, realized_pnl)
+            )
+            _pending_seg_flat_high_cand = None
+            sync_active_session_to_ledger(
+                is_flat_override=True, flush_disk=False
+            )
             for k in list(triggered_alarms.keys()):
                 if k.startswith("Open PnL -"):
                     del triggered_alarms[k]
@@ -29592,6 +34925,29 @@ def _stabilize_mid_fill_realized_and_equity(
                 realized_pnl = _round_cents(last_flat_equity - start_equity)
                 prev_flat_realized_pnl = realized_pnl
                 settled_realized_pnl = realized_pnl
+                if not is_reverify:
+                    prev_fhi_ig = seg_flat_realized_high_pnl
+                    seg_flat_realized_high_pnl = max(
+                        seg_flat_realized_high_pnl, max(0.0, realized_pnl)
+                    )
+                    if (
+                        _pending_seg_flat_high_cand is not None
+                        or seg_flat_realized_high_pnl > prev_fhi_ig + 0.005
+                    ):
+                        _pending_seg_flat_high_cand = None
+                        save_session_state()
+                        sync_active_session_to_ledger(
+                            is_flat_override=True, flush_disk=True
+                        )
+                        if active_adapter is not None and getattr(
+                            active_adapter, "account_id", None
+                        ):
+                            sync_weekly_guard_checkpoint(
+                                get_session_key(
+                                    active_adapter.name, active_adapter.account_id
+                                ),
+                                persist=True,
+                            )
             elif (
                 last_flat_equity is not None
                 and abs(raw_flat_realized - settled_realized_pnl) > 25.0
@@ -29599,13 +34955,14 @@ def _stabilize_mid_fill_realized_and_equity(
             ):
                 if not is_reverify:
                     flat_desync_streak += 1
-                    log_event(
-                        "GUARDRAIL",
-                        f"Filtered transient pre-position cash desync while flat "
-                        f"(Raw Realized: {format_dollar(raw_flat_realized)} vs "
-                        f"Settled: {format_dollar(settled_realized_pnl)} | "
-                        f"Streak: {flat_desync_streak}/2)."
-                    )
+                    if not quiet_reverify:
+                        log_event(
+                            "GUARDRAIL",
+                            f"Filtered transient pre-position cash desync while flat "
+                            f"(Raw Realized: {format_dollar(raw_flat_realized)} vs "
+                            f"Settled: {format_dollar(settled_realized_pnl)} | "
+                            f"Streak: {flat_desync_streak}/2)."
+                        )
                 current_eq = last_flat_equity
                 realized_pnl = settled_realized_pnl
             else:
@@ -29621,20 +34978,33 @@ def _stabilize_mid_fill_realized_and_equity(
                     daily_min_equity = current_eq
                 realized_pnl = _round_cents(last_flat_equity - start_equity)
                 drift = _round_cents(realized_pnl - prev_flat_realized_pnl)
-                if not is_reverify and abs(drift) > (ig_flat_tol + 1e-9):
+                if abs(drift) > (ig_flat_tol + 1e-9):
                     now_f = time.time()
-                    if (
+                    settle_reconcile_sfx = ""
+                    in_90s_settle = bool(
                         _last_round_trip_close_ts > 0.0
                         and 0.0 <= (now_f - _last_round_trip_close_ts) <= 90.0
-                    ):
-                        log_event(
-                            "POS_SETTLE",
-                            f"Post-close settlement drift while flat "
-                            f"({format_dollar(drift)}: "
-                            f"{format_dollar(prev_flat_realized_pnl)} -> "
-                            f"{format_dollar(realized_pnl)}) — baseline synced.",
-                        )
-                    elif not first_poll_of_launch:
+                    )
+                    if in_90s_settle:
+                        if not is_reverify and not first_poll_of_launch:
+                            if (now_f - _last_round_trip_close_ts) <= 30.0:
+                                settle_reconcile_sfx = (
+                                    _reconcile_flat_settle_round_trip(
+                                        realized_pnl, ig_flat_tol=ig_flat_tol
+                                    )
+                                )
+                            else:
+                                _last_flat_rt_score_ctx = None
+                        if not quiet_reverify:
+                            log_event(
+                                "POS_SETTLE",
+                                f"Post-close settlement drift while flat "
+                                f"({format_dollar(drift)}: "
+                                f"{format_dollar(prev_flat_realized_pnl)} -> "
+                                f"{format_dollar(realized_pnl)}) — baseline synced.{settle_reconcile_sfx}",
+                            )
+                    elif not quiet_reverify and not first_poll_of_launch:
+                        _last_flat_rt_score_ctx = None
                         min_loss_mag = abs(
                             float(config.get("consec_loss_min_dollars", 25.0))
                         )
@@ -29668,7 +35038,34 @@ def _stabilize_mid_fill_realized_and_equity(
                             )
                 prev_flat_realized_pnl = realized_pnl
                 settled_realized_pnl = realized_pnl
-                save_session_state()
+                if not is_reverify:
+                    prev_fhi_fl = seg_flat_realized_high_pnl
+                    seg_flat_realized_high_pnl = max(
+                        seg_flat_realized_high_pnl, max(0.0, realized_pnl)
+                    )
+                    was_pend_cand = _pending_seg_flat_high_cand is not None
+                    _pending_seg_flat_high_cand = None
+                    save_session_state()
+                    if (
+                        was_pend_cand
+                        or reverify_live_replace
+                        or seg_flat_realized_high_pnl > prev_fhi_fl + 0.005
+                        or abs(drift) > (ig_flat_tol + 1e-9)
+                    ):
+                        sync_active_session_to_ledger(
+                            is_flat_override=True, flush_disk=True
+                        )
+                        if active_adapter is not None and getattr(
+                            active_adapter, "account_id", None
+                        ):
+                            sync_weekly_guard_checkpoint(
+                                get_session_key(
+                                    active_adapter.name, active_adapter.account_id
+                                ),
+                                persist=True,
+                            )
+                else:
+                    save_session_state()
         else:
             est_open_sum = sum(
                 float(d.get("open_pnl", 0.0))
@@ -29690,12 +35087,13 @@ def _stabilize_mid_fill_realized_and_equity(
             ):
                 if not is_reverify:
                     flat_desync_streak += 1
-                    log_event(
-                        "GUARDRAIL",
-                        f"Filtered transient exit-settlement cash desync on flat "
-                        f"transition (Raw Realized: {format_dollar(raw_flat_realized)} "
-                        f"vs Expected: {format_dollar(expected_flat_realized)})."
-                    )
+                    if not quiet_reverify:
+                        log_event(
+                            "GUARDRAIL",
+                            f"Filtered transient exit-settlement cash desync on flat "
+                            f"transition (Raw Realized: {format_dollar(raw_flat_realized)} "
+                            f"vs Expected: {format_dollar(expected_flat_realized)})."
+                        )
                 realized_pnl = expected_flat_realized
                 settled_realized_pnl = realized_pnl
                 current_eq = round(start_equity + realized_pnl, 2)
@@ -29715,6 +35113,8 @@ def _stabilize_mid_fill_realized_and_equity(
                 save_session_state()
                 realized_pnl = round(last_flat_equity - start_equity, 2)
                 settled_realized_pnl = realized_pnl
+                if not is_reverify:
+                    _pending_seg_flat_high_cand = max(0.0, realized_pnl)
 
         for k in list(triggered_alarms.keys()):
             if k.startswith("Open PnL -"):
@@ -29808,7 +35208,7 @@ def _stabilize_mid_fill_realized_and_equity(
                 settled_realized_pnl = realized_pnl
         else:
             if (
-                not is_reverify
+                not quiet_reverify
                 and qty_changed_now
                 and abs(raw_realized_pnl - settled_realized_pnl) > 50.0
             ):
@@ -29834,13 +35234,14 @@ def _stabilize_mid_fill_realized_and_equity(
                     in_trade_desync_streak = 0
                 else:
                     in_trade_desync_streak += 1
-                log_event(
-                    "GUARDRAIL",
-                    f"Filtered mid-scale-out cash/position desync "
-                    f"(Raw Realized: {format_dollar(raw_realized_pnl)} vs "
-                    f"Expected: {format_dollar(expected_realized)} | "
-                    f"Open: {format_dollar(open_pnl)})."
-                )
+                if not quiet_reverify:
+                    log_event(
+                        "GUARDRAIL",
+                        f"Filtered mid-scale-out cash/position desync "
+                        f"(Raw Realized: {format_dollar(raw_realized_pnl)} vs "
+                        f"Expected: {format_dollar(expected_realized)} | "
+                        f"Open: {format_dollar(open_pnl)})."
+                    )
             pending_scale_out_tol = tol
             realized_pnl = expected_realized
             settled_realized_pnl = realized_pnl
@@ -29850,6 +35251,9 @@ def _stabilize_mid_fill_realized_and_equity(
             pending_scale_out_tol = 0.0
             realized_pnl = raw_realized_pnl
             settled_realized_pnl = realized_pnl
+
+    if not is_reverify and _pending_seg_flat_high_cand is not None:
+        _pending_seg_flat_high_cand = None
 
     return current_eq, realized_pnl, open_pnl
 
@@ -29953,6 +35357,7 @@ def evaluate_stop_decisions(
     on_before_stop_checks=None,
     suppress_mutations=False,
     defer_alarm_seeds=False,
+    reverify_deferred=False,
 ):
     """Evaluates position transitions, RTH / Extended-Hours tier floors, Open PnL
     Stop, Consecutive Loss Cooldown, Post-Breach Force-Flatten, Cooldown sweeps,
@@ -29974,14 +35379,29 @@ def evaluate_stop_decisions(
     global _launch_grace_ref_opnl, _launch_grace_ref_net
     global last_rth_mode, current_upside_tier
     global win_trades, loss_trades, recent_loss_timestamps, triggered_alarms
-    global _last_round_trip_close_ts, _pending_subpoll_consec_reason
+    global _last_round_trip_close_ts, _pending_subpoll_consec_reason, _last_flat_rt_score_ctx
     global _pacing_launch_seed_pending, _pacing_exempt_qty, _pacing_tainted_syms
     global _pacing_prev_gates_clear, _pacing_window_end_swept_key, _pacing_alarm_dedup
+    global seg_flat_realized_high_pnl, _pending_seg_flat_high_cand, active_seg_id
+    global _open_wave_realized, _open_wave_cursor, _open_wave_last_reducers
+    global _open_wave_acted_syms, _pending_closed_open_wave
+    global _last_unacted_closed_wave, _last_acted_wave_close_ts, _wave_cold_launch_pending
 
     if cfg is None:
         cfg = config
 
+    state_s_key = None
     if isinstance(state, dict):
+        if "s_key" in state:
+            state_s_key = state["s_key"]
+        if "active_seg_id" in state:
+            active_seg_id = str(state["active_seg_id"] or "")
+        if "seg_flat_realized_high_pnl" in state:
+            seg_flat_realized_high_pnl = float(
+                state["seg_flat_realized_high_pnl"] or 0.0
+            )
+        if "_pending_seg_flat_high_cand" in state:
+            _pending_seg_flat_high_cand = state["_pending_seg_flat_high_cand"]
         if "start_equity" in state:
             start_equity = state["start_equity"]
         if "max_equity" in state:
@@ -30004,6 +35424,13 @@ def evaluate_stop_decisions(
             _pending_subpoll_consec_reason = state[
                 "_pending_subpoll_consec_reason"
             ]
+        if "_last_flat_rt_score_ctx" in state:
+            _raw_rt_ctx = state["_last_flat_rt_score_ctx"]
+            _last_flat_rt_score_ctx = (
+                json.loads(json.dumps(_raw_rt_ctx))
+                if isinstance(_raw_rt_ctx, dict)
+                else None
+            )
         if "settled_realized_pnl" in state:
             settled_realized_pnl = float(state["settled_realized_pnl"])
         if "is_locked_down" in state:
@@ -30071,6 +35498,37 @@ def evaluate_stop_decisions(
         if "_pacing_alarm_dedup" in state:
             _pacing_alarm_dedup.clear()
             _pacing_alarm_dedup.update(set(state["_pacing_alarm_dedup"]))
+        _open_wave_realized.clear()
+        if "_open_wave_realized" in state and isinstance(state["_open_wave_realized"], dict):
+            _open_wave_realized.update(dict(state["_open_wave_realized"]))
+        _open_wave_last_reducers.clear()
+        if "_open_wave_last_reducers" in state and isinstance(state["_open_wave_last_reducers"], dict):
+            _open_wave_last_reducers.update(dict(state["_open_wave_last_reducers"]))
+        _open_wave_acted_syms.clear()
+        if "_open_wave_acted_syms" in state:
+            _open_wave_acted_syms.update(set(state["_open_wave_acted_syms"]))
+        _pending_closed_open_wave = state.get("_pending_closed_open_wave", None)
+        _last_unacted_closed_wave = state.get("_last_unacted_closed_wave", None)
+        _last_acted_wave_close_ts = float(state.get("_last_acted_wave_close_ts", 0.0) or 0.0)
+        if "_open_wave_cursor" in state:
+            _open_wave_cursor = (
+                float(state["_open_wave_cursor"])
+                if state["_open_wave_cursor"] is not None
+                else None
+            )
+        elif "settled_realized_pnl" in state and state["settled_realized_pnl"] is not None:
+            _open_wave_cursor = float(state["settled_realized_pnl"])
+        elif "prev_flat_realized_pnl" in state and state["prev_flat_realized_pnl"] is not None:
+            _open_wave_cursor = float(state["prev_flat_realized_pnl"])
+        else:
+            _open_wave_cursor = None
+        if "_wave_cold_launch_pending" in state:
+            _wave_cold_launch_pending = bool(state["_wave_cold_launch_pending"])
+        else:
+            _wave_cold_launch_pending = bool(
+                state.get("first_poll_of_launch", False)
+                and state.get("_launch_grace_pending", False)
+            )
 
     if pos_details is None:
         pos_details = {}
@@ -30105,9 +35563,22 @@ def evaluate_stop_decisions(
     max_realized_profit = round(eff_max_eq - start_equity, 2)
     session_high_pnl = round(eff_dmax_eq - start_equity, 2)
 
-    alarms_only = cfg.get("alarms_only_mode", False)
+    eff_s_key = state_s_key
+    if eff_s_key is None and active_adapter is not None and getattr(active_adapter, "account_id", None):
+        eff_s_key = get_session_key(active_adapter.name, active_adapter.account_id)
+
+    alarms_only, auto_flatten_eff, _, _, _, _ = apply_commit_week_action_clamps(
+        cfg, s_key=eff_s_key
+    )
     open_flat_on = (not alarms_only) and cfg.get("enable_open_flatten", False)
     open_max = cfg.get("open_max_loss", 500.0)
+    wk_snap = get_live_weekly_status_snapshot(
+        cfg=cfg,
+        s_key=eff_s_key,
+        start_eq=start_equity,
+        live_seg_net_pnl=net_pnl,
+        live_seg_flat_high=seg_flat_realized_high_pnl,
+    )
 
     pm_w1 = cfg["pm_warn_1"]
     pm_w2 = cfg["pm_warn_2"]
@@ -30168,6 +35639,8 @@ def evaluate_stop_decisions(
                 else start_equity - t1_max
             )
         )
+        if wk_snap["enabled"] and wk_snap["weekly_floor_eq"] is not None:
+            floor_equity = max(floor_equity, wk_snap["weekly_floor_eq"])
         terminate_pnl_level = round(floor_equity - start_equity, 2)
         distance_to_terminate = round(current_eq - floor_equity, 2)
         full_leash, base_leash, leash_pct = _compute_leash_metrics(
@@ -30188,13 +35661,44 @@ def evaluate_stop_decisions(
             max_realized_profit=max_realized_profit,
             locked_down=is_locked_down,
         )
+        sup_ng_pos = (
+            pos_details
+            if done_for_today
+            else {k: d for k, d in pos_details.items() if k not in _launch_grace_syms}
+        )
+        sup_wv = _preview_open_wave(
+            prev_pos_snapshot,
+            pos_details,
+            realized_pnl,
+            _open_wave_cursor,
+            _open_wave_realized,
+            grace_syms=(set() if done_for_today else set(_launch_grace_syms.keys())),
+            last_reducers=_open_wave_last_reducers,
+            acted_syms=_open_wave_acted_syms,
+            cold_launch=_wave_cold_launch_pending,
+            in_desync_streak=in_trade_desync_streak,
+            scale_out_tol=pending_scale_out_tol,
+        )
+        sup_eff_open = _round_cents(
+            sum(
+                float(d.get("open_pnl", 0.0) or 0.0)
+                for d in sup_ng_pos.values()
+                if isinstance(d, dict)
+            )
+            + float(sup_wv["clamped_open_wave_loss"])
+        )
         return {
             "actions": [],
             "action_types": [],
             "current_eq": current_eq,
             "realized_pnl": realized_pnl,
             "open_pnl": open_pnl,
+            "eff_open_pnl_for_stop": sup_eff_open,
+            "open_wave_realized": dict(_open_wave_realized),
+            "open_wave_cursor": _open_wave_cursor,
             "net_pnl": net_pnl,
+            "wtd_net_pnl": wk_snap["wtd_true_net_pnl"],
+            "weekly_snap": wk_snap,
             "max_realized_profit": max_realized_profit,
             "session_high_pnl": session_high_pnl,
             "floor_equity": floor_equity,
@@ -30207,6 +35711,18 @@ def evaluate_stop_decisions(
             "is_locked_down": is_locked_down,
             "ctx": ctx,
         }
+
+    pre_trans_pos_snap = {
+        k_ps: (dict(v_ps) if isinstance(v_ps, dict) else v_ps)
+        for k_ps, v_ps in (prev_pos_snapshot or {}).items()
+    }
+    pre_trans_grace_syms = (
+        set()
+        if (done_for_today or _manual_flatten_in_flight)
+        else set(_launch_grace_syms.keys())
+    )
+    was_cold_wave_launch = bool(_wave_cold_launch_pending)
+    was_first_poll_of_launch = bool(first_poll_of_launch)
 
     consec_reason = log_position_transitions(
         pos_details,
@@ -30313,7 +35829,7 @@ def evaluate_stop_decisions(
             rth_now, ref_hwm_for_init, cfg
         )
 
-    active_floor = (
+    daily_active_floor = (
         (
             max(start_equity - pm_max, eff_max_eq - pm_trail)
             if (pm_lock_on and max_realized_profit >= pm_trig)
@@ -30329,6 +35845,11 @@ def evaluate_stop_decisions(
             if (t2_on and max_realized_profit >= t2_trig)
             else start_equity - t1_max
         )
+    )
+    active_floor = (
+        max(daily_active_floor, wk_snap["weekly_floor_eq"])
+        if (wk_snap["enabled"] and wk_snap["weekly_floor_eq"] is not None)
+        else daily_active_floor
     )
 
     def _seed_already_crossed_warn_alarms():
@@ -30354,26 +35875,42 @@ def evaluate_stop_decisions(
             triggered_alarms[f"Hit -${t1_w1:,.0f} (Tier 1)"] = time.time()
         if t1_w2_on and current_eq <= (start_equity - t1_w2):
             triggered_alarms[f"Hit -${t1_w2:,.0f} (Tier 1)"] = time.time()
+        if (
+            eff_s_key
+            and wk_snap["enabled"]
+            and (wk_snap["is_weekly_warn"] or wk_snap["is_weekly_breached"])
+        ):
+            sync_weekly_guard_checkpoint(
+                eff_s_key, mark_warn_fired=True, persist=False
+            )
 
     if first_poll_of_launch and is_flat:
         first_poll_of_launch = False
         _launch_grace_pending = False
         _seed_already_crossed_warn_alarms()
-        if current_eq <= active_floor:
+        if current_eq <= active_floor or wk_snap["is_weekly_breached"]:
             if not is_locked_down:
                 is_locked_down = True
                 last_breach_trigger_net_pnl = net_pnl
                 _breach_pin_rt_pending = False
                 _breach_pin_retired = False
                 if not active_breach_source:
-                    active_breach_source = (
-                        "DONE_RESTORE" if done_for_today else "OFF_SESSION"
-                    )
+                    if done_for_today:
+                        active_breach_source = "DONE_RESTORE"
+                    elif (
+                        wk_snap["is_weekly_breached"]
+                        and current_eq > daily_active_floor + 1e-6
+                    ):
+                        active_breach_source = "WEEKLY_CARRYOVER"
+                    else:
+                        active_breach_source = "OFF_SESSION"
     elif first_poll_of_launch and _launch_grace_pending and not is_flat:
         _launch_grace_pending = False
         first_poll_of_launch = False
         _seed_already_crossed_warn_alarms()
-        past_daily_at_launch = current_eq <= active_floor
+        past_daily_at_launch = bool(
+            current_eq <= active_floor or wk_snap["is_weekly_breached"]
+        )
         past_open_at_launch = bool(open_flat_on and open_pnl <= -open_max)
         if past_daily_at_launch and not is_locked_down:
             is_locked_down = True
@@ -30381,7 +35918,14 @@ def evaluate_stop_decisions(
             _breach_pin_rt_pending = False
             _breach_pin_retired = False
             if not active_breach_source:
-                active_breach_source = "OFF_SESSION"
+                active_breach_source = (
+                    "WEEKLY_CARRYOVER"
+                    if (
+                        wk_snap["is_weekly_breached"]
+                        and current_eq > daily_active_floor + 1e-6
+                    )
+                    else "OFF_SESSION"
+                )
         if (
             (past_daily_at_launch or past_open_at_launch)
             and active_breach_source != "LIVE"
@@ -30417,24 +35961,33 @@ def evaluate_stop_decisions(
         first_poll_of_launch = False
         _launch_grace_pending = False
 
-    ctx = (
-        f"Realized={format_dollar(realized_pnl)}, "
-        f"Open={format_dollar(open_pnl)}, "
-        f"Net={format_dollar(net_pnl)}"
+    _wave_cold_launch_pending = False
+    eff_wave_grace_syms = (
+        set()
+        if (done_for_today or _manual_flatten_in_flight)
+        else (pre_trans_grace_syms | set(_launch_grace_syms.keys()))
     )
-
-    if callable(on_before_stop_checks):
-        on_before_stop_checks(ctx)
-
-    actions = []
-    post_breach_ff = bool(
-        done_for_today
-        or (
-            is_locked_down
-            and not cfg.get("alarms_only_mode", False)
-            and cfg.get("enable_auto_flatten", False)
-        )
+    wv_res = _preview_open_wave(
+        pre_trans_pos_snap,
+        pos_details,
+        realized_pnl,
+        _open_wave_cursor,
+        _open_wave_realized,
+        grace_syms=eff_wave_grace_syms,
+        last_reducers=_open_wave_last_reducers,
+        acted_syms=_open_wave_acted_syms,
+        cold_launch=was_cold_wave_launch,
+        in_desync_streak=in_trade_desync_streak,
+        scale_out_tol=pending_scale_out_tol,
     )
+    _open_wave_realized.clear()
+    _open_wave_realized.update(wv_res["acc"])
+    _open_wave_cursor = wv_res["cursor"]
+    _open_wave_last_reducers.clear()
+    _open_wave_last_reducers.update(wv_res["last_reducers"])
+    _open_wave_acted_syms.clear()
+    _open_wave_acted_syms.update(wv_res["acted_syms"])
+
     non_grace_pos = (
         pos_details
         if done_for_today
@@ -30450,13 +36003,50 @@ def evaluate_stop_decisions(
         and abs(float(d.get("qty", 0.0) or 0.0)) > 1e-6
         for d in non_grace_pos.values()
     )
-    eff_open_pnl_for_stop = round(
+    raw_ng_open_pnl = round(
         sum(
             float(d.get("open_pnl", 0.0) or 0.0)
             for d in non_grace_pos.values()
             if isinstance(d, dict)
         ),
         2,
+    )
+    clamped_wave_loss_now = _round_cents(
+        sum(
+            min(0.0, float(_open_wave_realized.get(k_ng_w, 0.0) or 0.0))
+            for k_ng_w, d_ng_w in non_grace_pos.items()
+            if isinstance(d_ng_w, dict)
+            and abs(float(d_ng_w.get("qty", 0.0) or 0.0)) > 1e-6
+        )
+    )
+    eff_open_pnl_for_stop = _round_cents(raw_ng_open_pnl + clamped_wave_loss_now)
+    open_ng_wave_syms = [
+        k_ng_w
+        for k_ng_w, d_ng_w in non_grace_pos.items()
+        if isinstance(d_ng_w, dict)
+        and abs(float(d_ng_w.get("qty", 0.0) or 0.0)) > 1e-6
+    ]
+
+    wave_ctx_sfx = (
+        f", TradeRealized={format_dollar(clamped_wave_loss_now)} "
+        f"(TradeNet={format_dollar(eff_open_pnl_for_stop)})"
+        if (has_non_grace_open and clamped_wave_loss_now < -0.005)
+        else ""
+    )
+    ctx = (
+        f"Realized={format_dollar(realized_pnl)}, "
+        f"Open={format_dollar(open_pnl)}, "
+        f"Net={format_dollar(net_pnl)}{wave_ctx_sfx}"
+    )
+
+    was_pending_halt_before_checks = pending_halt_breach is not None
+    if callable(on_before_stop_checks):
+        on_before_stop_checks(ctx)
+
+    actions = []
+    post_breach_ff = bool(
+        done_for_today
+        or (is_locked_down and (not alarms_only) and auto_flatten_eff)
     )
 
     if pending_halt_breach is None and not is_flat:
@@ -30481,18 +36071,18 @@ def evaluate_stop_decisions(
             and is_options_flatten_armed(cfg)
             and bool(rth_now)
         )
-        if cooldown_active and not alarms_only:
-            if has_eq_open or opt_can_flatten:
+        if cooldown_active and not alarms_only and has_non_grace_open:
+            if ng_has_eq_open or ng_opt_can_flatten:
                 actions.append(
                     {
                         "action": "COOLDOWN_FLATTEN",
-                        "include_options": opt_can_flatten,
-                        "has_options": has_options,
+                        "include_options": ng_opt_can_flatten,
+                        "has_options": ng_has_opt,
                         "ctx": ctx,
-                        "symbols": list(pos_details.keys()),
+                        "symbols": list(non_grace_pos.keys()),
                     }
                 )
-            elif has_options:
+            elif ng_has_opt:
                 actions.append(
                     {
                         "action": "COOLDOWN_STRAGGLER_ALERT",
@@ -30517,7 +36107,14 @@ def evaluate_stop_decisions(
                         "reason": (
                             "DONE FOR TODAY LOCKOUT — CLOSE OPTIONS MANUALLY!"
                             if _is_done_today_display_active()
-                            else "DAILY STOP BREACHED — CLOSE OPTIONS MANUALLY!"
+                            else (
+                                "WEEKLY LOSS LIMIT BREACHED — CLOSE OPTIONS MANUALLY!"
+                                if (
+                                    active_breach_source == "WEEKLY_CARRYOVER"
+                                    or wk_snap["weekly_breached_latched"]
+                                )
+                                else "DAILY STOP BREACHED — CLOSE OPTIONS MANUALLY!"
+                            )
                         ),
                         "ctx": ctx,
                     }
@@ -30587,6 +36184,7 @@ def evaluate_stop_decisions(
                     "reason": r_open,
                     "has_options": ng_has_opt,
                     "ctx": ctx,
+                    "acted_wave_syms": list(open_ng_wave_syms),
                     "seed_alarms": _seed_alarms_for_act(
                         r_pm_w2 if (pm_w2_on and net_pnl <= -pm_w2) else None,
                         r_pm_w1 if (pm_w1_on and net_pnl <= -pm_w1) else None,
@@ -30638,6 +36236,7 @@ def evaluate_stop_decisions(
                         "reason": r_open,
                         "has_options": ng_has_opt,
                         "ctx": ctx,
+                        "acted_wave_syms": list(open_ng_wave_syms),
                         "seed_alarms": [],
                     }
                 )
@@ -30668,6 +36267,7 @@ def evaluate_stop_decisions(
                         "reason": r_open,
                         "has_options": ng_has_opt,
                         "ctx": ctx,
+                        "acted_wave_syms": list(open_ng_wave_syms),
                         "seed_alarms": _seed_alarms_for_act(
                             r_t3 if (eff_t3_max < 0 and current_eq <= start_equity) else None
                         ),
@@ -30708,6 +36308,7 @@ def evaluate_stop_decisions(
                         "reason": r_open,
                         "has_options": ng_has_opt,
                         "ctx": ctx,
+                        "acted_wave_syms": list(open_ng_wave_syms),
                         "seed_alarms": _seed_alarms_for_act(
                             r_t2 if (eff_t2_max < 0 and current_eq <= start_equity) else None
                         ),
@@ -30753,6 +36354,7 @@ def evaluate_stop_decisions(
                         "reason": r_open,
                         "has_options": ng_has_opt,
                         "ctx": ctx,
+                        "acted_wave_syms": list(open_ng_wave_syms),
                         "seed_alarms": _seed_alarms_for_act(
                             r_t1_w2 if (t1_w2_on and current_eq <= (start_equity - t1_w2)) else None,
                             r_t1_w1 if (t1_w1_on and current_eq <= (start_equity - t1_w1)) else None,
@@ -30781,6 +36383,109 @@ def evaluate_stop_decisions(
                     {"action": "ALARM", "reason": r_t1_w1, "ctx": ctx, "seed_alarms": []}
                 )
 
+    # --- WEEKLY LOSS LIMIT CLAMP & EARLY WARNING ---
+    daily_floor_equity = floor_equity
+    if wk_snap["enabled"] and wk_snap["weekly_floor_eq"] is not None:
+        w_fl_eq = wk_snap["weekly_floor_eq"]
+        floor_equity = max(daily_floor_equity, w_fl_eq)
+        wk_stop_label = (
+            f"Weekly Trailing Cap ({format_dollar(wk_snap['stop_wtd_pnl'])} WTD | "
+            f"Banked Peak {format_dollar(wk_snap['banked_wtd_peak'])} - ${wk_snap['max_loss']:,.0f})"
+            if wk_snap["mode"] == "trailing"
+            else f"Weekly Max Loss (-${wk_snap['max_loss']:,.0f} WTD)"
+        )
+        wtd_ctx = f"{ctx}, WTD={format_dollar(wk_snap['wtd_true_net_pnl'])}"
+        warn_wtd_v = wk_snap["warn_wtd_pnl"]
+        g_wk_ev = (
+            get_weekly_guard_entry(eff_s_key, cfg=cfg)
+            if eff_s_key
+            else {}
+        )
+        if (
+            eff_s_key
+            and warn_wtd_v is not None
+            and g_wk_ev.get("warn_fired_week_start") == wk_snap["week_start"]
+            and wk_snap["wtd_true_net_pnl"]
+            >= (warn_wtd_v + RECOVERY_BUFFER_DOLLARS)
+        ):
+            sync_weekly_guard_checkpoint(
+                eff_s_key, clear_warn_fired=True, persist=False
+            )
+            g_wk_ev = get_weekly_guard_entry(eff_s_key, cfg=cfg)
+
+        existing_lk = next(
+            (a for a in actions if a.get("action") == "LOCKDOWN"), None
+        )
+        if existing_lk is not None and current_eq <= (w_fl_eq + 1e-9):
+            existing_lk["is_weekly_breach"] = True
+            existing_lk["wtd_net_pnl"] = wk_snap["wtd_true_net_pnl"]
+            existing_lk["also_daily_breach"] = True
+            existing_lk["ctx"] = wtd_ctx
+            existing_lk["seed_weekly_warn_skey"] = eff_s_key or ""
+            if w_fl_eq >= (daily_floor_equity - 1e-6):
+                existing_lk["reason"] = f"Breached {wk_stop_label}"
+        elif (
+            existing_lk is None
+            and pending_halt_breach is None
+            and not is_locked_down
+            and current_eq <= w_fl_eq
+        ):
+            collected_seeds = []
+            kept_pre_acts = []
+            for pre_a in actions:
+                if pre_a.get("action") in ("OPEN_PNL_FLATTEN", "ALARM") and pre_a.get("ctx") == ctx:
+                    collected_seeds.extend(pre_a.get("seed_alarms") or [])
+                    if pre_a.get("action") == "ALARM" and pre_a.get("reason"):
+                        collected_seeds.extend(
+                            _seed_alarms_for_act(pre_a.get("reason"))
+                        )
+                else:
+                    kept_pre_acts.append(pre_a)
+            actions = kept_pre_acts
+            actions.append(
+                {
+                    "action": "LOCKDOWN",
+                    "reason": f"Breached {wk_stop_label}",
+                    "has_options": has_options,
+                    "ctx": wtd_ctx,
+                    "is_weekly_breach": True,
+                    "wtd_net_pnl": wk_snap["wtd_true_net_pnl"],
+                    "also_daily_breach": False,
+                    "seed_alarms": collected_seeds,
+                    "seed_weekly_warn_skey": eff_s_key or "",
+                }
+            )
+        elif (
+            pending_halt_breach is None
+            and not is_locked_down
+            and warn_wtd_v is not None
+            and wk_snap["wtd_true_net_pnl"] <= warn_wtd_v
+            and g_wk_ev.get("warn_fired_week_start") != wk_snap["week_start"]
+        ):
+            open_fl_act = next(
+                (a for a in actions if a.get("action") == "OPEN_PNL_FLATTEN"),
+                None,
+            )
+            if open_fl_act is not None:
+                open_fl_act["seed_weekly_warn_skey"] = eff_s_key or ""
+            else:
+                wk_warn_reason = (
+                    f"Weekly Trailing Warning ({format_dollar(warn_wtd_v)} WTD)"
+                    if wk_snap["mode"] == "trailing"
+                    else f"Weekly -{format_dollar(abs(warn_wtd_v)).lstrip('+-')} Warning"
+                )
+                actions.append(
+                    {
+                        "action": "WEEKLY_WARN",
+                        "reason": wk_warn_reason,
+                        "ctx": wtd_ctx,
+                        "wtd_net_pnl": wk_snap["wtd_true_net_pnl"],
+                        "warn_wtd_pnl": warn_wtd_v,
+                        "s_key": eff_s_key or "",
+                        "week_start": wk_snap["week_start"],
+                    }
+                )
+
     if (
         consec_reason
         and not cooldown_active
@@ -30794,6 +36499,189 @@ def evaluate_stop_decisions(
                 "ctx": ctx,
             }
         )
+
+    for _act_chk in actions:
+        if _act_chk.get("action") == "OPEN_PNL_FLATTEN" and not defer_alarm_seeds:
+            _open_wave_acted_syms.update(_act_chk.get("acted_wave_syms") or ())
+
+    # --- CLOSED SINGLE-TRADE WAVE BREACH (OPEN_LOSS_COOLDOWN & SETTLEMENT HOLD) ---
+    cand_closed_breaches = []
+    consumed_subpoll_delta = False
+    if has_non_grace_open:
+        _last_unacted_closed_wave = None
+        _last_acted_wave_close_ts = 0.0
+
+    if _pending_closed_open_wave is not None and not (
+        is_flat and int(flat_desync_streak or 0) >= 1
+    ):
+        pend_cw = _pending_closed_open_wave
+        _pending_closed_open_wave = None
+        settled_adj = (
+            _round_cents(float(realized_pnl) - float(pend_cw.get("est_cursor", realized_pnl)))
+            if len(pre_trans_pos_snap) == 0
+            else 0.0
+        )
+        resolved_cw_pnl = _round_cents(
+            float(pend_cw.get("est_wave_pnl", 0.0)) + settled_adj
+        )
+        consumed_subpoll_delta = True
+        if resolved_cw_pnl <= -open_max:
+            cand_closed_breaches.append(
+                {
+                    "sym": str(pend_cw.get("sym") or "(closed)"),
+                    "wave_pnl": resolved_cw_pnl,
+                    "kind": "SETTLED_CLOSE",
+                    "acted": False,
+                }
+            )
+        elif is_flat and resolved_cw_pnl < 0.0:
+            _last_unacted_closed_wave = {
+                "sym": str(pend_cw.get("sym") or "(closed)"),
+                "pnl": resolved_cw_pnl,
+                "ts": time.time(),
+            }
+
+    if not was_cold_wave_launch:
+        for cw_item in wv_res["closed_waves"]:
+            if cw_item.get("acted"):
+                _last_unacted_closed_wave = None
+                _last_acted_wave_close_ts = time.time()
+                continue
+            cw_kind = cw_item.get("kind", "")
+            cw_pnl = float(cw_item.get("wave_pnl", 0.0) or 0.0)
+            cw_sym = str(cw_item.get("sym") or "(closed)")
+            if cw_kind == "SUBPOLL_FLAT":
+                if consumed_subpoll_delta or was_first_poll_of_launch:
+                    continue
+                now_sub_t = time.time()
+                if (
+                    isinstance(_last_unacted_closed_wave, dict)
+                    and 0.0
+                    <= (now_sub_t - float(_last_unacted_closed_wave.get("ts", 0.0)))
+                    <= 15.0
+                    and cw_pnl < 0.0
+                ):
+                    comb_pnl = _round_cents(
+                        float(_last_unacted_closed_wave.get("pnl", 0.0)) + cw_pnl
+                    )
+                    comb_sym = str(_last_unacted_closed_wave.get("sym") or "(sub-poll)")
+                    if comb_pnl <= -open_max:
+                        _last_unacted_closed_wave = None
+                        cand_closed_breaches.append(
+                            {
+                                "sym": comb_sym,
+                                "wave_pnl": comb_pnl,
+                                "kind": "POS_SETTLE_CLOSE",
+                                "acted": False,
+                            }
+                        )
+                    else:
+                        _last_unacted_closed_wave["pnl"] = comb_pnl
+                elif (
+                    _last_acted_wave_close_ts > 0.0
+                    and 0.0 <= (now_sub_t - float(_last_acted_wave_close_ts)) <= 15.0
+                ):
+                    pass
+                elif cw_pnl <= -open_max:
+                    cand_closed_breaches.append(cw_item)
+            else:
+                if is_flat and int(flat_desync_streak or 0) >= 1:
+                    if (
+                        _pending_closed_open_wave is None
+                        or cw_pnl < float(_pending_closed_open_wave.get("est_wave_pnl", 0.0))
+                    ):
+                        _pending_closed_open_wave = {
+                            "sym": cw_sym,
+                            "est_wave_pnl": cw_pnl,
+                            "est_cursor": float(wv_res["cursor"]),
+                        }
+                elif cw_pnl <= -open_max:
+                    _last_unacted_closed_wave = None
+                    cand_closed_breaches.append(cw_item)
+                elif is_flat and cw_pnl < 0.0:
+                    _last_unacted_closed_wave = {
+                        "sym": cw_sym,
+                        "pnl": cw_pnl,
+                        "ts": time.time(),
+                    }
+
+    if cand_closed_breaches:
+        breached_cw = min(
+            cand_closed_breaches, key=lambda x: float(x.get("wave_pnl", 0.0))
+        )
+        _pending_closed_open_wave = None
+        _last_unacted_closed_wave = None
+        if reverify_deferred:
+            _pending_closed_open_wave = {
+                "sym": str(breached_cw.get("sym") or "(sub-poll)"),
+                "est_wave_pnl": float(breached_cw.get("wave_pnl", 0.0)),
+                "est_cursor": float(wv_res["cursor"]),
+            }
+        elif (
+            open_flat_on
+            and not was_pending_halt_before_checks
+            and pending_halt_breach is None
+            and not is_locked_down
+            and not done_for_today
+        ):
+            higher_in_poll = any(
+                a.get("action")
+                in (
+                    "LOCKDOWN",
+                    "OPEN_PNL_FLATTEN",
+                    "CONSEC_LOSS_COOLDOWN",
+                    "COOLDOWN_FLATTEN",
+                    "POST_BREACH_FLATTEN",
+                )
+                for a in actions
+            )
+            if not higher_in_poll:
+                _last_acted_wave_close_ts = time.time()
+                cw_sym_lbl = str(breached_cw.get("sym") or "(sub-poll)")
+                cw_pnl_val = float(breached_cw.get("wave_pnl", 0.0))
+                if bool(cfg.get("enable_open_cooldown", False)) and not cooldown_active:
+                    harvested_cd_seeds = []
+                    harvested_wk_sk = ""
+                    kept_for_open_cd = []
+                    for pre_a in actions:
+                        if pre_a.get("action") == "ALARM":
+                            harvested_cd_seeds.extend(pre_a.get("seed_alarms") or [])
+                            if pre_a.get("reason"):
+                                harvested_cd_seeds.extend(
+                                    _seed_alarms_for_act(pre_a.get("reason"))
+                                )
+                        elif pre_a.get("action") == "WEEKLY_WARN":
+                            harvested_wk_sk = str(
+                                pre_a.get("s_key") or harvested_wk_sk
+                            )
+                            if not defer_alarm_seeds and harvested_wk_sk:
+                                sync_weekly_guard_checkpoint(
+                                    harvested_wk_sk,
+                                    mark_warn_fired=True,
+                                    persist=False,
+                                )
+                        else:
+                            kept_for_open_cd.append(pre_a)
+                    actions = kept_for_open_cd
+                    actions.append(
+                        {
+                            "action": "OPEN_LOSS_COOLDOWN",
+                            "reason": f"Open PnL -${open_max:,.0f} Stop",
+                            "closed_sym": cw_sym_lbl,
+                            "closed_wave_pnl": cw_pnl_val,
+                            "has_options": has_options,
+                            "ctx": f"{ctx}, ClosedTrade({cw_sym_lbl}={format_dollar(cw_pnl_val)})",
+                            "seed_alarms": harvested_cd_seeds,
+                            "seed_weekly_warn_skey": harvested_wk_sk,
+                        }
+                    )
+                elif not bool(cfg.get("enable_open_cooldown", False)):
+                    log_event(
+                        "GUARDRAIL",
+                        f"Single-trade Open PnL Stop (-${open_max:,.0f}) crossed on closed wave "
+                        f"({cw_sym_lbl}: {format_dollar(cw_pnl_val)}); 0 shares remain on that wave "
+                        f"and Penalty Box Cooldown is OFF | {ctx}",
+                    )
 
     # --- SESSION PACING: ALLOWED TRADING WINDOW & MAX TRADES PER DAY ---
     tw_on_ev = bool(cfg.get("enable_trading_window", False))
@@ -30932,6 +36820,7 @@ def evaluate_stop_decisions(
             in (
                 "LOCKDOWN",
                 "OPEN_PNL_FLATTEN",
+                "OPEN_LOSS_COOLDOWN",
                 "CONSEC_LOSS_COOLDOWN",
                 "COOLDOWN_FLATTEN",
                 "POST_BREACH_FLATTEN",
@@ -31008,6 +36897,7 @@ def evaluate_stop_decisions(
         is_locked_down
         and is_flat
         and not post_breach_ff
+        and not wk_snap["weekly_breached_latched"]
         and current_eq >= (floor_equity + RECOVERY_BUFFER_DOLLARS)
     ):
         is_locked_down = False
@@ -31129,6 +37019,12 @@ def evaluate_stop_decisions(
                 "log_txt": log_txt,
             }
         )
+        sync_active_session_to_ledger(
+            s_key=eff_s_key,
+            is_flat_override=True,
+            discipline_updates={"highest_tier_unlocked": new_upside_tier},
+            flush_disk=True,
+        )
 
     halted_now = []
     for k_p, d_p in (pos_details or {}).items():
@@ -31151,6 +37047,7 @@ def evaluate_stop_decisions(
         in (
             "LOCKDOWN",
             "OPEN_PNL_FLATTEN",
+            "OPEN_LOSS_COOLDOWN",
             "CONSEC_LOSS_COOLDOWN",
             "COOLDOWN_FLATTEN",
             "POST_BREACH_FLATTEN",
@@ -31202,7 +37099,12 @@ def evaluate_stop_decisions(
         "current_eq": current_eq,
         "realized_pnl": realized_pnl,
         "open_pnl": open_pnl,
+        "eff_open_pnl_for_stop": eff_open_pnl_for_stop,
+        "open_wave_realized": dict(_open_wave_realized),
+        "open_wave_cursor": _open_wave_cursor,
         "net_pnl": net_pnl,
+        "wtd_net_pnl": wk_snap["wtd_true_net_pnl"],
+        "weekly_snap": wk_snap,
         "max_realized_profit": max_realized_profit,
         "session_high_pnl": session_high_pnl,
         "floor_equity": floor_equity,
@@ -31244,8 +37146,10 @@ def _build_hud_column_display_data(
     eff_last_flat_eq,
     eff_daily_min_eq,
     neutral_pending=False,
+    s_key=None,
+    live_seg_flat_high=None,
 ):
-    """Builds the 10-column HUD display dict cleanly from explicit values. Used by
+    """Builds the HUD column display dict cleanly from explicit values. Used by
     both live `data_loop()` updates and side-effect-free `0ms` cold HUD seeding."""
     eff_min_eq = (
         eff_daily_min_eq
@@ -31260,9 +37164,28 @@ def _build_hud_column_display_data(
         round(net_pnl - session_high_pnl, 2) if session_high_pnl > 0 else 0.0
     )
     ls_txt, ls_bg = format_loss_streak_multiline()
+    eff_wk_skey = s_key
+    if not eff_wk_skey and active_adapter is not None:
+        eff_wk_skey = get_session_key(
+            getattr(active_adapter, "name", ""),
+            getattr(active_adapter, "account_id", ""),
+        )
+    wk_hud_snap = get_live_weekly_status_snapshot(
+        cfg=config,
+        s_key=eff_wk_skey,
+        today_str=get_today_str(),
+        start_eq=eff_start_eq,
+        live_seg_net_pnl=net_pnl,
+        live_seg_flat_high=(
+            seg_flat_realized_high_pnl
+            if live_seg_flat_high is None
+            else live_seg_flat_high
+        ),
+    )
+    wtd_net_val = round(float(wk_hud_snap.get("wtd_net_pnl", net_pnl) or 0.0), 2)
 
     if neutral_pending:
-        c1_bg = c2_bg = net_bg = c3_bg = c5_bg = "#262a2e"
+        c1_bg = c2_bg = net_bg = wk_bg = c3_bg = c5_bg = "#262a2e"
         sl_bg = c4_bg = fh_bg = wl_bg = ls_bg = "#262a2e"
     else:
         c1_bg = (
@@ -31277,6 +37200,19 @@ def _build_hud_column_display_data(
             "#1e8449" if net_pnl > 0
             else ("#b03a2e" if net_pnl < 0 else "#2c3e50")
         )
+        if wk_hud_snap.get("enabled") and (
+            wk_hud_snap.get("weekly_breached_latched")
+            or wk_hud_snap.get("is_weekly_breach")
+        ):
+            wk_bg = "#b03a2e"
+        elif wk_hud_snap.get("enabled") and wk_hud_snap.get("is_weekly_warn"):
+            wk_bg = "#d35400"
+        elif wtd_net_val > 0:
+            wk_bg = "#1e8449"
+        elif wtd_net_val < 0:
+            wk_bg = "#b03a2e"
+        else:
+            wk_bg = "#2c3e50"
         c3_bg = "#1e8449" if terminate_pnl_level > 0 else "#1f538d"
         c5_bg = "#1e8449" if session_high_pnl > 0 else "#2c3e50"
         wl_bg = "#2c3e50"
@@ -31296,6 +37232,7 @@ def _build_hud_column_display_data(
         "realized_pnl": (format_dollar(realized_pnl), c1_bg),
         "open_pnl": (format_dollar(open_pnl), c2_bg),
         "net_pnl": (format_dollar(net_pnl), net_bg),
+        "weekly_pnl": (format_dollar(wtd_net_val), wk_bg),
         "pnl_sparkline": ("" if ENABLE_HUD_SPARKLINE else "---", "#262a2e"),
         "terminate_lvl": (format_dollar(terminate_pnl_level), c3_bg),
         "dist_to_term": (
@@ -31546,6 +37483,8 @@ def _archive_baseline_before_reanchor(
     pre_anchor_acf,
     pre_ig_copy,
     is_flat_now,
+    outgoing_seg_id="",
+    pre_seg_snap=None,
 ):
     """Captures or folds the pre-reanchor daily baseline before Force Re-Anchor
     overwrites start_equity so Preferences -> Revert to Original Daily Baseline
@@ -31563,17 +37502,60 @@ def _archive_baseline_before_reanchor(
             "Original-baseline archive skipped (not flat at re-anchor).",
         )
         return
-    if (
-        start_equity is None
-        or float(start_equity) <= 0.0
-        or active_session_date != today_now
-    ):
+    snap_d = pre_seg_snap if isinstance(pre_seg_snap, dict) else None
+    eff_s_eq = (
+        float(snap_d["start_equity"])
+        if (snap_d is not None and float(snap_d.get("start_equity") or 0.0) > 0.0)
+        else (float(start_equity) if start_equity is not None else 0.0)
+    )
+    if eff_s_eq <= 0.0 or active_session_date != today_now:
         _pending_reanchor_curve_seed = None
         return
+
+    eff_m_eq = (
+        float(snap_d.get("max_equity") or eff_s_eq)
+        if snap_d is not None
+        else float(max_equity or eff_s_eq)
+    )
+    eff_dm_eq = (
+        float(snap_d.get("daily_max_equity") or eff_s_eq)
+        if snap_d is not None
+        else float(daily_max_equity or eff_s_eq)
+    )
+    eff_dn_eq = (
+        float(snap_d.get("daily_min_equity") or eff_s_eq)
+        if snap_d is not None
+        else float(daily_min_equity or eff_s_eq)
+    )
+    eff_w = (
+        int(snap_d.get("win_trades", 0) or 0)
+        if snap_d is not None
+        else int(win_trades or 0)
+    )
+    eff_l = (
+        int(snap_d.get("loss_trades", 0) or 0)
+        if snap_d is not None
+        else int(loss_trades or 0)
+    )
+    eff_ro = (
+        bool(snap_d.get("has_reset_at_open", False))
+        if snap_d is not None
+        else bool(has_reset_at_open)
+    )
+    eff_rc = (
+        bool(snap_d.get("has_reset_at_close", False))
+        if snap_d is not None
+        else bool(has_reset_at_close)
+    )
 
     # pre_anchor_eq was fetched while force_reanchor=True suppressed unanchored CF
     cf_delta = round(float(new_acf or 0.0) - float(pre_anchor_acf or 0.0), 2)
     eq_in_old_frame = _round_cents(float(pre_anchor_eq) - cf_delta)
+    eff_lf_eq = (
+        float(snap_d.get("last_flat_equity") or eq_in_old_frame)
+        if snap_d is not None
+        else float(last_flat_equity or eq_in_old_frame)
+    )
     seed_curve = []
     if (
         isinstance(_pending_reanchor_curve_seed, tuple)
@@ -31599,15 +37581,15 @@ def _archive_baseline_before_reanchor(
             )
             return
         seg_state = {
-            "start_equity": float(start_equity),
-            "max_equity": float(max_equity or start_equity),
-            "daily_max_equity": float(daily_max_equity or start_equity),
-            "daily_min_equity": float(daily_min_equity or start_equity),
-            "last_flat_equity": float(last_flat_equity or eq_in_old_frame),
-            "win_trades": int(win_trades or 0),
-            "loss_trades": int(loss_trades or 0),
-            "has_reset_at_open": bool(has_reset_at_open),
-            "has_reset_at_close": bool(has_reset_at_close),
+            "start_equity": eff_s_eq,
+            "max_equity": eff_m_eq,
+            "daily_max_equity": eff_dm_eq,
+            "daily_min_equity": eff_dn_eq,
+            "last_flat_equity": eff_lf_eq,
+            "win_trades": eff_w,
+            "loss_trades": eff_l,
+            "has_reset_at_open": eff_ro,
+            "has_reset_at_close": eff_rc,
             "pnl_curve": seed_curve,
         }
         folded = _fold_segment_into_baseline_archive(
@@ -31617,6 +37599,9 @@ def _archive_baseline_before_reanchor(
         new_shift = round(
             old_shift + (eq_in_old_frame - float(new_anchor_eq)), 2
         )
+        cov_ids = [str(x) for x in (existing.get("covered_seg_ids") or []) if x]
+        if outgoing_seg_id and str(outgoing_seg_id) not in cov_ids:
+            cov_ids.append(str(outgoing_seg_id))
         new_arch = dict(existing)
         new_arch["orig_max_equity"] = folded["max_equity"]
         new_arch["orig_daily_max_equity"] = folded["daily_max_equity"]
@@ -31630,31 +37615,29 @@ def _archive_baseline_before_reanchor(
         new_arch["rb_reset_s0"] = None
         new_arch["rb_reset_seg_max"] = None
         new_arch["reanchor_count"] = int(existing.get("reanchor_count", 1) or 1) + 1
+        new_arch["covered_seg_ids"] = cov_ids
         _baseline_archive = new_arch
         return
 
     _baseline_archive = {
         "session_date": str(today_now),
         "s_key": str(s_key),
-        "orig_start_equity": round(float(start_equity), 2),
+        "orig_start_equity": round(eff_s_eq, 2),
         "orig_anchor_cash_flow": round(float(pre_anchor_acf or 0.0), 2),
-        "orig_max_equity": _round_cents(float(max_equity or start_equity)),
-        "orig_daily_max_equity": _round_cents(
-            float(daily_max_equity or start_equity)
-        ),
-        "orig_daily_min_equity": _round_cents(
-            float(daily_min_equity or start_equity)
-        ),
-        "orig_win_trades": int(win_trades or 0),
-        "orig_loss_trades": int(loss_trades or 0),
-        "orig_has_reset_at_open": bool(has_reset_at_open),
-        "orig_has_reset_at_close": bool(has_reset_at_close),
+        "orig_max_equity": _round_cents(eff_m_eq),
+        "orig_daily_max_equity": _round_cents(eff_dm_eq),
+        "orig_daily_min_equity": _round_cents(eff_dn_eq),
+        "orig_win_trades": eff_w,
+        "orig_loss_trades": eff_l,
+        "orig_has_reset_at_open": eff_ro,
+        "orig_has_reset_at_close": eff_rc,
         "orig_ignored_positions": json.loads(json.dumps(pre_ig_copy or {})),
         "orig_pnl_curve": seed_curve,
         "active_shift": round(eq_in_old_frame - float(new_anchor_eq), 2),
         "rb_reset_s0": None,
         "rb_reset_seg_max": None,
         "reanchor_count": 1,
+        "covered_seg_ids": [str(outgoing_seg_id)] if outgoing_seg_id else [],
     }
 
 
@@ -31669,10 +37652,12 @@ def _apply_pending_baseline_revert(
     global last_breach_trigger_net_pnl, _breach_pin_rt_pending, _breach_pin_retired
     global _lock_from_presync_save, _presync_rearm_token, done_for_today, daily_breach_settings_prompted
     global win_trades, loss_trades, prev_flat_realized_pnl, settled_realized_pnl
+    global _last_round_trip_close_ts, _pending_subpoll_consec_reason, _last_flat_rt_score_ctx
     global flat_desync_streak, in_trade_desync_streak, pending_scale_out_tol
     global current_upside_tier, first_poll_of_launch, _baseline_archive, _manual_reanchor_pending
     global pending_baseline_revert, pending_baseline_revert_done_today
     global _off_session_pending_boundary
+    global seg_flat_realized_high_pnl, _pending_seg_flat_high_cand, _pre_rezero_seg_snap
 
     req_s_key = pending_baseline_revert
     req_done_today = bool(pending_baseline_revert_done_today)
@@ -31725,6 +37710,8 @@ def _apply_pending_baseline_revert(
         config,
         start_eq=merged["start_equity"],
         hwm_eq=merged["max_equity"],
+        s_key=live_s_key,
+        exclude_seg_ids=arch.get("covered_seg_ids"),
     )
     if expected_net <= restored_stop_pnl and not req_done_today:
         log_event(
@@ -31808,6 +37795,18 @@ def _apply_pending_baseline_revert(
     daily_min_equity = min(daily_min_equity, start_equity, new_eq)
     prev_flat_realized_pnl = round(last_flat_equity - start_equity, 2)
     settled_realized_pnl = prev_flat_realized_pnl
+    pre_rev_bhi_live = (
+        get_today_unmerged_segments_summary(live_s_key, today_str=today_now)[3]
+        if live_s_key
+        else 0.0
+    )
+    seg_flat_realized_high_pnl = max(
+        0.0,
+        float(merged.get("seg_flat_realized_high_pnl", 0.0) or 0.0),
+        pre_rev_bhi_live,
+        prev_flat_realized_pnl if is_flat else 0.0,
+    )
+    _pending_seg_flat_high_cand = None
     is_locked_down = False
     active_breach_source = ""
     _manual_reanchor_pending = False
@@ -31820,23 +37819,59 @@ def _apply_pending_baseline_revert(
     flat_desync_streak = 0
     in_trade_desync_streak = 0
     pending_scale_out_tol = 0.0
+    _last_round_trip_close_ts = 0.0
+    _pending_subpoll_consec_reason = None
+    _last_flat_rt_score_ctx = None
     first_poll_of_launch = True
+    _reset_open_wave_state(cold_launch=True)
     _off_session_pending_boundary = None
     if req_done_today:
         done_for_today = True
 
+    mark_reverted_segments_in_ledger(
+        live_s_key, today_now, arch.get("covered_seg_ids")
+    )
     _load_pnl_curve_for_session(live_s_key, today_now, merged["pnl_curve"])
     hwm_profit = round(max_equity - start_equity, 2)
     current_upside_tier = compute_upside_tier(is_rth(), hwm_profit, config)
     _preseed_crossed_warning_alarms(actual_net, is_rth(), config, hwm_profit)
     _baseline_archive = None
+    _pre_rezero_seg_snap = {
+        "s_key": live_s_key,
+        "session_date": today_now,
+        "seg_id": active_seg_id,
+        "start_equity": start_equity,
+        "last_flat_equity": last_flat_equity,
+        "max_equity": max_equity,
+        "seg_flat_realized_high_pnl": seg_flat_realized_high_pnl,
+        "daily_max_equity": daily_max_equity,
+        "daily_min_equity": daily_min_equity,
+        "win_trades": win_trades,
+        "loss_trades": loss_trades,
+        "has_reset_at_open": has_reset_at_open,
+        "has_reset_at_close": has_reset_at_close,
+        "anchor_cash_flow": anchor_cash_flow,
+        "ignored_positions": json.loads(json.dumps(ignored_positions or {})),
+    }
     save_session_state(expected_epoch=poll_epoch, adapter_override=poll_ad)
+    sync_active_session_to_ledger(
+        adapter=poll_ad,
+        s_key=live_s_key,
+        today_str=today_now,
+        is_flat_override=is_flat,
+        include_curve=True,
+        flush_disk=True,
+    )
+    sync_weekly_guard_checkpoint(live_s_key, today_str=today_now, persist=True)
     if mute_btn is not None and not alarm_active and not cooldown_active:
         try:
             mute_btn.after(0, lambda: apply_idle_button_config(mute_btn))
         except Exception:
             pass
     done_sfx = " | DoneForToday=ON" if req_done_today else ""
+    acct_sfx_rv = _format_session_acct_suffix(
+        getattr(poll_ad, "name", ""), getattr(poll_ad, "account_id", None)
+    )
     log_event(
         "SESSION",
         f"Baseline reverted to original (reanchor_count={r_cnt}, "
@@ -31845,7 +37880,7 @@ def _apply_pending_baseline_revert(
         f"RulebookHWM={format_dollar(hwm_profit)} | "
         f"SessionHighPnL={format_dollar(daily_max_equity - start_equity)} | "
         f"SessionLowPnL={format_dollar(daily_min_equity - start_equity)} | "
-        f"{format_trades_wl_inline(win_trades, loss_trades)}{done_sfx}",
+        f"{format_trades_wl_inline(win_trades, loss_trades)}{acct_sfx_rv}{done_sfx}",
     )
     return True, new_eq, pos_details
 
@@ -31914,7 +37949,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
     global active_adapter, first_poll_of_launch, _launch_grace_pending, _launch_grace_syms
     global current_upside_tier, last_rth_mode
     global win_trades, loss_trades, prev_flat_realized_pnl
-    global _last_round_trip_close_ts, _pending_subpoll_consec_reason
+    global _last_round_trip_close_ts, _pending_subpoll_consec_reason, _last_flat_rt_score_ctx
     global settled_realized_pnl, flat_desync_streak
     global in_trade_desync_streak, pending_scale_out_tol
     global consecutive_api_failures, consecutive_loop_exceptions, api_disconnect_alerted
@@ -31930,6 +37965,8 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
     global _reconciled_through_epoch, _reconciled_order_qty, _off_session_peak_reconstructed
     global _last_live_hud_snapshot, _pending_flat_recap
     global _manual_flatten_pause_warned
+    global active_seg_id, seg_flat_realized_high_pnl, _pending_seg_flat_high_cand
+    global net_at_rth_open, net_at_rth_close, pending_weekly_carry_entry, _pre_rezero_seg_snap
 
     consecutive_api_failures = 0
     consecutive_loop_exceptions = 0
@@ -32077,6 +38114,21 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         continue
                     was_demo_midnight = is_demo_mode_active(poll_ad)
                     old_session_date = active_session_date
+                    mid_s_key = get_session_key(poll_ad.name, poll_ad.account_id)
+                    if (
+                        mid_s_key
+                        and start_equity is not None
+                        and float(start_equity or 0.0) > 0.0
+                    ):
+                        sync_active_session_to_ledger(
+                            adapter=poll_ad,
+                            s_key=mid_s_key,
+                            today_str=old_session_date,
+                            open_pnl_val=(0.0 if is_flat else live_open_pnl),
+                            is_flat_override=is_flat,
+                            include_curve=True,
+                            flush_disk=True,
+                        )
                     active_session_date = today_now
                     init_daily_log()
                     if was_demo_midnight:
@@ -32127,12 +38179,26 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     last_flat_equity = anchor_eq
                     has_reset_at_open = is_rth() or is_after_hours()
                     has_reset_at_close = is_after_hours()
+                    active_seg_id = _generate_segment_id()
+                    seg_flat_realized_high_pnl = 0.0
+                    _pending_seg_flat_high_cand = None
+                    net_at_rth_open = (
+                        _round_cents(current_eq - anchor_eq)
+                        if has_reset_at_open
+                        else None
+                    )
+                    net_at_rth_close = (
+                        _round_cents(current_eq - anchor_eq)
+                        if has_reset_at_close
+                        else None
+                    )
                     force_reanchor = False
                     _manual_reanchor_pending = False
                     _baseline_archive = None
                     _pending_reanchor_curve_seed = None
                     pending_baseline_revert = None
                     pending_baseline_revert_done_today = False
+                    pending_weekly_carry_entry = None
                     is_locked_down = False
                     active_breach_source = ""
                     last_breach_trigger_net_pnl = None
@@ -32153,6 +38219,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     settled_realized_pnl = 0.0
                     _last_round_trip_close_ts = 0.0
                     _pending_subpoll_consec_reason = None
+                    _last_flat_rt_score_ctx = None
                     flat_desync_streak = 0
                     in_trade_desync_streak = 0
                     pending_scale_out_tol = 0.0
@@ -32166,13 +38233,14 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         "open": False,
                         "warn": False,
                     }
-                    _clear_pnl_curve(get_session_key(poll_ad.name, poll_ad.account_id))
+                    _clear_pnl_curve(mid_s_key)
                     _uncloseable_fractional_syms.clear()
                     _launch_grace_syms.clear()
                     _reconciled_order_qty.clear()
                     _reconciled_through_epoch = time.time()
                     _off_session_peak_reconstructed = False
                     prev_pos_snapshot = {}
+                    _reset_open_wave_state(cold_launch=True)
                     first_poll_of_launch = True
                     _launch_grace_pending = False
                     _reset_session_pacing_runtime_state(arm_launch_seed=False)
@@ -32180,6 +38248,56 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     _launch_live_sync_deferred = False
                     _off_session_reconciled = True
                     _off_session_pending_boundary = None
+                    if mid_s_key:
+                        sync_weekly_guard_checkpoint(
+                            mid_s_key, today_str=today_now, persist=False
+                        )
+                        wk_mid_snap = get_live_weekly_status_snapshot(
+                            cfg=config,
+                            s_key=mid_s_key,
+                            today_str=today_now,
+                            start_eq=start_equity,
+                            live_seg_net_pnl=_round_cents(current_eq - start_equity),
+                            live_seg_flat_high=0.0,
+                        )
+                        if wk_mid_snap["is_weekly_breached"]:
+                            is_locked_down = True
+                            active_breach_source = "WEEKLY_CARRYOVER"
+                            daily_breach_settings_prompted = True
+                            log_event(
+                                "GUARDRAIL",
+                                f"[WEEKLY] Overnight date rollover ({old_session_date} -> {today_now}): "
+                                f"Weekly Loss Limit remains active on {_format_acct_mask_for_log(mid_s_key)} "
+                                f"(WTD={format_dollar(wk_mid_snap['wtd_true_net_pnl'])} <= "
+                                f"Stop={format_dollar(wk_mid_snap['stop_wtd_pnl'])}; calm Force-Flatten carryover active).",
+                            )
+                        sync_active_session_to_ledger(
+                            adapter=poll_ad,
+                            s_key=mid_s_key,
+                            today_str=today_now,
+                            open_pnl_val=(0.0 if is_flat else live_open_pnl),
+                            is_flat_override=is_flat,
+                            flush_disk=True,
+                        )
+                    _pre_rezero_seg_snap = {
+                        "s_key": mid_s_key,
+                        "session_date": today_now,
+                        "seg_id": active_seg_id,
+                        "start_equity": start_equity,
+                        "last_flat_equity": last_flat_equity,
+                        "max_equity": max_equity,
+                        "seg_flat_realized_high_pnl": 0.0,
+                        "daily_max_equity": daily_max_equity,
+                        "daily_min_equity": daily_min_equity,
+                        "win_trades": 0,
+                        "loss_trades": 0,
+                        "has_reset_at_open": has_reset_at_open,
+                        "has_reset_at_close": has_reset_at_close,
+                        "anchor_cash_flow": anchor_cash_flow,
+                        "ignored_positions": json.loads(
+                            json.dumps(ignored_positions or {})
+                        ),
+                    }
                     save_session_state(
                         expected_epoch=poll_epoch, adapter_override=poll_ad
                     )
@@ -32229,12 +38347,23 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         and not snap_was_cached
                     )
                     pre_reanchor_eq = current_eq
+                    pre_reanchor_open = 0.0 if is_flat else float(live_open_pnl or 0.0)
                     pre_reanchor_acf = anchor_cash_flow
                     pre_reanchor_flat = bool(is_flat)
                     with _ignored_positions_lock:
                         pre_reanchor_ig = json.loads(
                             json.dumps(ignored_positions or {})
                         )
+                    pre_snap_r = (
+                        _pre_rezero_seg_snap
+                        if (
+                            isinstance(_pre_rezero_seg_snap, dict)
+                            and str(_pre_rezero_seg_snap.get("s_key") or "") == str(re_s_key)
+                            and str(_pre_rezero_seg_snap.get("session_date") or "") == str(today_now)
+                            and float(_pre_rezero_seg_snap.get("start_equity") or 0.0) > 0.0
+                        )
+                        else None
+                    )
                     active_session_date = today_now
                     anchor_cash_flow = (
                         poll_ad.get_last_intraday_cash_flow()
@@ -32253,6 +38382,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         )
                         else None
                     )
+                    raw_pos_r = {}
                     if true_live_eq_r is not None and true_live_eq_r > 0:
                         raw_pos_r = (
                             poll_ad.get_last_raw_pos_details()
@@ -32276,15 +38406,151 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         current_is_flat = is_flat
                     anchor_eq = _round_cents(current_eq - live_open_pnl)
                     if was_manual_reanchor:
+                        pf_mutated_start = bool(
+                            pre_snap_r is not None
+                            and (
+                                start_equity is None
+                                or abs(float(start_equity) - float(pre_snap_r["start_equity"])) > 0.01
+                            )
+                        )
+                        has_prior_seg = bool(
+                            pre_snap_r is not None
+                            or (start_equity is not None and float(start_equity) > 0.0)
+                        )
+                        old_sid_r = ""
+                        eq_old_f = pre_reanchor_eq
+                        old_ig_r = pre_reanchor_ig
+                        flat_old_f = pre_reanchor_flat
+                        if has_prior_seg and re_s_key:
+                            if pf_mutated_start:
+                                old_sid_r = str(
+                                    pre_snap_r.get("seg_id")
+                                    or active_seg_id
+                                    or _generate_segment_id()
+                                )
+                                old_start_r = float(pre_snap_r["start_equity"])
+                                old_acf_r = float(
+                                    pre_snap_r.get("anchor_cash_flow", 0.0) or 0.0
+                                )
+                                old_ig_r = dict(
+                                    pre_snap_r.get("ignored_positions") or {}
+                                )
+                                old_fhi_r = float(
+                                    pre_snap_r.get("seg_flat_realized_high_pnl", 0.0)
+                                    or 0.0
+                                )
+                                old_dmax_r = float(
+                                    pre_snap_r.get("daily_max_equity") or old_start_r
+                                )
+                                old_dmin_r = float(
+                                    pre_snap_r.get("daily_min_equity") or old_start_r
+                                )
+                                old_w_r = int(pre_snap_r.get("win_trades", 0) or 0)
+                                old_l_r = int(pre_snap_r.get("loss_trades", 0) or 0)
+                            else:
+                                old_sid_r = str(active_seg_id or _generate_segment_id())
+                                old_start_r = float(start_equity)
+                                old_acf_r = float(pre_reanchor_acf or 0.0)
+                                old_ig_r = pre_reanchor_ig
+                                old_fhi_r = float(seg_flat_realized_high_pnl or 0.0)
+                                old_dmax_r = float(daily_max_equity or old_start_r)
+                                old_dmin_r = float(daily_min_equity or old_start_r)
+                                old_w_r = int(win_trades or 0)
+                                old_l_r = int(loss_trades or 0)
+
+                            if true_live_eq_r is not None and true_live_eq_r > 0:
+                                cf_d_old = round(
+                                    float(anchor_cash_flow or 0.0) - old_acf_r, 2
+                                )
+                                with _ignored_positions_lock:
+                                    cur_ig_keep = json.loads(
+                                        json.dumps(ignored_positions or {})
+                                    )
+                                    try:
+                                        ignored_positions.clear()
+                                        ignored_positions.update(
+                                            json.loads(json.dumps(old_ig_r))
+                                        )
+                                        (
+                                            eq_old_f,
+                                            flat_old_f,
+                                            opnl_old_f,
+                                            _,
+                                            _,
+                                            _,
+                                            _,
+                                        ) = _apply_ignored_positions_to_snapshot(
+                                            float(true_live_eq_r) - cf_d_old,
+                                            raw_pos_r,
+                                            [],
+                                            [],
+                                        )
+                                    finally:
+                                        ignored_positions.clear()
+                                        ignored_positions.update(cur_ig_keep)
+                                out_real_r = _round_cents(
+                                    (
+                                        float(eq_old_f)
+                                        - (
+                                            0.0
+                                            if flat_old_f
+                                            else float(opnl_old_f or 0.0)
+                                        )
+                                    )
+                                    - old_start_r
+                                )
+                            else:
+                                cf_d_old = round(
+                                    float(anchor_cash_flow or 0.0) - old_acf_r, 2
+                                )
+                                eq_old_f = _round_cents(float(pre_reanchor_eq) - cf_d_old)
+                                flat_old_f = pre_reanchor_flat
+                                out_real_r = _round_cents(
+                                    (eq_old_f - pre_reanchor_open) - old_start_r
+                                )
+
+                            out_curve_r = (
+                                list(_pending_reanchor_curve_seed[2] or [])
+                                if (
+                                    isinstance(_pending_reanchor_curve_seed, tuple)
+                                    and len(_pending_reanchor_curve_seed) == 3
+                                    and str(_pending_reanchor_curve_seed[0]) == str(re_s_key)
+                                    and str(_pending_reanchor_curve_seed[1]) == str(today_now)
+                                )
+                                else _export_pnl_curve_for_session(re_s_key, today_now)
+                            )
+                            record_closed_rezero_segment(
+                                re_s_key,
+                                today_now,
+                                old_sid_r,
+                                out_real_r,
+                                max(old_fhi_r, out_real_r if flat_old_f else 0.0),
+                                max(
+                                    old_fhi_r,
+                                    _round_cents(old_dmax_r - old_start_r),
+                                    out_real_r,
+                                ),
+                                min(
+                                    0.0,
+                                    _round_cents(old_dmin_r - old_start_r),
+                                    out_real_r,
+                                ),
+                                old_w_r,
+                                old_l_r,
+                                curve_pts=out_curve_r,
+                                provisional=False,
+                            )
                         _archive_baseline_before_reanchor(
                             re_s_key,
                             today_now,
                             anchor_eq,
                             anchor_cash_flow,
-                            pre_reanchor_eq,
-                            pre_reanchor_acf,
-                            pre_reanchor_ig,
-                            pre_reanchor_flat,
+                            eq_old_f if (has_prior_seg and re_s_key) else pre_reanchor_eq,
+                            anchor_cash_flow if (has_prior_seg and re_s_key) else pre_reanchor_acf,
+                            old_ig_r if (has_prior_seg and re_s_key) else pre_reanchor_ig,
+                            flat_old_f if (has_prior_seg and re_s_key) else pre_reanchor_flat,
+                            outgoing_seg_id=old_sid_r,
+                            pre_seg_snap=pre_snap_r if pf_mutated_start else None,
                         )
                     else:
                         _pending_reanchor_curve_seed = None
@@ -32295,6 +38561,27 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     last_flat_equity = anchor_eq
                     has_reset_at_open = is_rth() or is_after_hours()
                     has_reset_at_close = is_after_hours()
+                    active_seg_id = _generate_segment_id()
+                    seg_flat_realized_high_pnl = 0.0
+                    _pending_seg_flat_high_cand = None
+                    if not was_manual_reanchor:
+                        t_off_init = (
+                            get_today_unmerged_segments_summary(
+                                re_s_key, today_str=today_now
+                            )[0]
+                            if re_s_key
+                            else 0.0
+                        )
+                        net_at_rth_open = (
+                            _round_cents(t_off_init + (current_eq - anchor_eq))
+                            if has_reset_at_open
+                            else None
+                        )
+                        net_at_rth_close = (
+                            _round_cents(t_off_init + (current_eq - anchor_eq))
+                            if has_reset_at_close
+                            else None
+                        )
                     force_reanchor = False
                     _manual_reanchor_pending = False
                     pending_baseline_revert = None
@@ -32313,6 +38600,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     settled_realized_pnl = 0.0
                     _last_round_trip_close_ts = 0.0
                     _pending_subpoll_consec_reason = None
+                    _last_flat_rt_score_ctx = None
                     flat_desync_streak = 0
                     in_trade_desync_streak = 0
                     pending_scale_out_tol = 0.0
@@ -32326,12 +38614,13 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         "open": False,
                         "warn": False,
                     }
-                    _clear_pnl_curve(get_session_key(poll_ad.name, poll_ad.account_id))
+                    _clear_pnl_curve(re_s_key)
                     _launch_grace_syms.clear()
                     _reconciled_order_qty.clear()
                     _reconciled_through_epoch = time.time()
                     _off_session_peak_reconstructed = False
                     prev_pos_snapshot = {}
+                    _reset_open_wave_state(cold_launch=True)
                     first_poll_of_launch = True
                     _launch_grace_pending = False
                     _reset_session_pacing_runtime_state(arm_launch_seed=False)
@@ -32339,6 +38628,53 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     _launch_live_sync_deferred = False
                     _off_session_reconciled = True
                     _off_session_pending_boundary = None
+                    if re_s_key:
+                        sync_weekly_guard_checkpoint(
+                            re_s_key, today_str=today_now, persist=False
+                        )
+                        wk_re_snap = get_live_weekly_status_snapshot(
+                            cfg=config,
+                            s_key=re_s_key,
+                            today_str=today_now,
+                            start_eq=start_equity,
+                            live_seg_net_pnl=_round_cents(current_eq - start_equity),
+                            live_seg_flat_high=0.0,
+                        )
+                        if wk_re_snap["is_weekly_breached"]:
+                            is_locked_down = True
+                            active_breach_source = (
+                                "DONE_RESTORE"
+                                if done_for_today
+                                else "WEEKLY_CARRYOVER"
+                            )
+                            daily_breach_settings_prompted = True
+                        sync_active_session_to_ledger(
+                            adapter=poll_ad,
+                            s_key=re_s_key,
+                            today_str=today_now,
+                            open_pnl_val=(0.0 if is_flat else live_open_pnl),
+                            is_flat_override=is_flat,
+                            flush_disk=True,
+                        )
+                    _pre_rezero_seg_snap = {
+                        "s_key": re_s_key,
+                        "session_date": today_now,
+                        "seg_id": active_seg_id,
+                        "start_equity": start_equity,
+                        "last_flat_equity": last_flat_equity,
+                        "max_equity": max_equity,
+                        "seg_flat_realized_high_pnl": 0.0,
+                        "daily_max_equity": daily_max_equity,
+                        "daily_min_equity": daily_min_equity,
+                        "win_trades": 0,
+                        "loss_trades": 0,
+                        "has_reset_at_open": has_reset_at_open,
+                        "has_reset_at_close": has_reset_at_close,
+                        "anchor_cash_flow": anchor_cash_flow,
+                        "ignored_positions": json.loads(
+                            json.dumps(ignored_positions or {})
+                        ),
+                    }
                     save_session_state(
                         expected_epoch=poll_epoch, adapter_override=poll_ad
                     )
@@ -32347,10 +38683,14 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         if ignored_positions
                         else ""
                     )
+                    acct_sfx_an = _format_session_acct_suffix(
+                        getattr(poll_ad, "name", ""),
+                        getattr(poll_ad, "account_id", None),
+                    )
                     log_event(
                         "SESSION",
                         f"Baseline anchored to: ${start_equity:,.2f} "
-                        f"({poll_ad.name}){ig_log_sfx}"
+                        f"({poll_ad.name}){acct_sfx_an}{ig_log_sfx}"
                     )
 
                 if max_equity is None and start_equity is not None:
@@ -32382,10 +38722,79 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         )
                     )
 
+                if (
+                    pending_weekly_carry_entry
+                    and not snap_was_cached
+                    and _poll_still_valid()
+                ):
+                    req_wk_sk = pending_weekly_carry_entry
+                    pending_weekly_carry_entry = None
+                    cur_wk_sk = get_session_key(poll_ad.name, poll_ad.account_id)
+                    if str(req_wk_sk) == str(cur_wk_sk) and cur_wk_sk:
+                        wk_c_snap = get_live_weekly_status_snapshot(
+                            cfg=config,
+                            s_key=cur_wk_sk,
+                            today_str=today_now,
+                            start_eq=start_equity,
+                            live_seg_net_pnl=_round_cents(current_eq - start_equity),
+                            live_seg_flat_high=seg_flat_realized_high_pnl,
+                        )
+                        if wk_c_snap["is_weekly_breached"]:
+                            sync_weekly_guard_checkpoint(
+                                cur_wk_sk,
+                                today_str=today_now,
+                                mark_breached=True,
+                                breach_wtd_pnl=wk_c_snap["wtd_true_net_pnl"],
+                                mark_warn_fired=True,
+                                persist=True,
+                            )
+                            sync_active_session_to_ledger(
+                                adapter=poll_ad,
+                                s_key=cur_wk_sk,
+                                today_str=today_now,
+                                open_pnl_val=(0.0 if is_flat else live_open_pnl),
+                                is_flat_override=is_flat,
+                                discipline_updates={"weekly_stop_breached": True},
+                                flush_disk=True,
+                            )
+                            daily_breach_settings_prompted = True
+                            was_ld_before = bool(is_locked_down)
+                            if not is_locked_down:
+                                is_locked_down = True
+                                active_breach_source = (
+                                    "DONE_RESTORE"
+                                    if done_for_today
+                                    else "WEEKLY_CARRYOVER"
+                                )
+                            save_session_state(
+                                expected_epoch=poll_epoch,
+                                adapter_override=poll_ad,
+                            )
+                            if not was_ld_before:
+                                log_event(
+                                    "GUARDRAIL",
+                                    f"[WEEKLY] Calm Weekly Breach Carryover engaged on "
+                                    f"{_format_acct_mask_for_log(cur_wk_sk)} "
+                                    f"(WTD={format_dollar(wk_c_snap['wtd_true_net_pnl'])} <= "
+                                    f"Stop={format_dollar(wk_c_snap['stop_wtd_pnl'])}; "
+                                    f"Force-Flatten armed without OS Lock).",
+                                )
+
                 reset_925 = config.get("reset_at_925", True)
                 if is_rth() and not has_reset_at_open:
                     has_reset_at_open = True
                     first_poll_of_launch = True
+                    s_k_930 = get_session_key(poll_ad.name, poll_ad.account_id)
+                    t_off_930 = (
+                        get_today_unmerged_segments_summary(
+                            s_k_930, today_str=today_now
+                        )[0]
+                        if s_k_930
+                        else 0.0
+                    )
+                    net_at_rth_open = _round_cents(
+                        t_off_930 + (current_eq - start_equity)
+                    )
                     settled_realized_pnl = (
                         round(last_flat_equity - start_equity, 2)
                         if last_flat_equity is not None
@@ -32399,7 +38808,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         max_equity = max(start_equity, last_flat_equity)
                         new_hwm = max_equity - start_equity
                         arch_925 = _get_valid_baseline_archive(
-                            s_key=get_session_key(poll_ad.name, poll_ad.account_id),
+                            s_key=s_k_930,
                             today_str=today_now,
                         )
                         if arch_925 is not None:
@@ -32409,20 +38818,47 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                 _round_cents(float(last_flat_equity) + off_925),
                             )
                             arch_925["rb_reset_seg_max"] = float(max_equity)
-                        is_locked_down = False
-                        active_breach_source = ""
-                        last_breach_trigger_net_pnl = None
-                        _breach_pin_rt_pending = False
-                        _breach_pin_retired = False
-                        _lock_from_presync_save = False
-                        daily_breach_settings_prompted = False
+                        wk_930 = get_live_weekly_status_snapshot(
+                            cfg=config,
+                            s_key=s_k_930,
+                            today_str=today_now,
+                            start_eq=start_equity,
+                            live_seg_net_pnl=_round_cents(current_eq - start_equity),
+                            live_seg_flat_high=seg_flat_realized_high_pnl,
+                        )
+                        if wk_930["is_weekly_breached"]:
+                            is_locked_down = True
+                            if not active_breach_source:
+                                active_breach_source = (
+                                    "DONE_RESTORE"
+                                    if done_for_today
+                                    else "WEEKLY_CARRYOVER"
+                                )
+                        else:
+                            is_locked_down = False
+                            active_breach_source = ""
+                            last_breach_trigger_net_pnl = None
+                            _breach_pin_rt_pending = False
+                            _breach_pin_retired = False
+                            _lock_from_presync_save = False
+                            daily_breach_settings_prompted = False
                         if is_flat:
                             pending_halt_breach = None
                         recent_loss_timestamps.clear()
+                        _last_flat_rt_score_ctx = None
+                        _pending_subpoll_consec_reason = None
                         triggered_alarms.clear()
                         _deferred_alarms.clear()
                         save_session_state(
                             expected_epoch=poll_epoch, adapter_override=poll_ad
+                        )
+                        sync_active_session_to_ledger(
+                            adapter=poll_ad,
+                            s_key=s_k_930,
+                            today_str=today_now,
+                            open_pnl_val=(0.0 if is_flat else live_open_pnl),
+                            is_flat_override=is_flat,
+                            flush_disk=True,
                         )
                         log_event(
                             "SESSION",
@@ -32435,6 +38871,14 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         save_session_state(
                             expected_epoch=poll_epoch, adapter_override=poll_ad
                         )
+                        sync_active_session_to_ledger(
+                            adapter=poll_ad,
+                            s_key=s_k_930,
+                            today_str=today_now,
+                            open_pnl_val=(0.0 if is_flat else live_open_pnl),
+                            is_flat_override=is_flat,
+                            flush_disk=True,
+                        )
                         log_event(
                             "SESSION",
                             "9:30 AM RTH Transition: Switched from Extended-Hours "
@@ -32445,6 +38889,17 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     has_reset_at_open = True
                     has_reset_at_close = True
                     first_poll_of_launch = True
+                    s_k_400 = get_session_key(poll_ad.name, poll_ad.account_id)
+                    t_off_400 = (
+                        get_today_unmerged_segments_summary(
+                            s_k_400, today_str=today_now
+                        )[0]
+                        if s_k_400
+                        else 0.0
+                    )
+                    net_at_rth_close = _round_cents(
+                        t_off_400 + (current_eq - start_equity)
+                    )
                     settled_realized_pnl = (
                         round(last_flat_equity - start_equity, 2)
                         if last_flat_equity is not None
@@ -32463,7 +38918,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         max_equity = max(start_equity, last_flat_equity)
                         new_hwm = max_equity - start_equity
                         arch_400 = _get_valid_baseline_archive(
-                            s_key=get_session_key(poll_ad.name, poll_ad.account_id),
+                            s_key=s_k_400,
                             today_str=today_now,
                         )
                         if arch_400 is not None:
@@ -32473,20 +38928,48 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                 _round_cents(float(last_flat_equity) + off_400),
                             )
                             arch_400["rb_reset_seg_max"] = float(max_equity)
-                        is_locked_down = False
-                        active_breach_source = ""
-                        last_breach_trigger_net_pnl = None
-                        _breach_pin_rt_pending = False
-                        _breach_pin_retired = False
-                        _lock_from_presync_save = False
-                        daily_breach_settings_prompted = False
+                        wk_400 = get_live_weekly_status_snapshot(
+                            cfg=config,
+                            s_key=s_k_400,
+                            today_str=today_now,
+                            start_eq=start_equity,
+                            live_seg_net_pnl=_round_cents(current_eq - start_equity),
+                            live_seg_flat_high=seg_flat_realized_high_pnl,
+                        )
+                        if wk_400["is_weekly_breached"]:
+                            is_locked_down = True
+                            if not active_breach_source:
+                                active_breach_source = (
+                                    "DONE_RESTORE"
+                                    if done_for_today
+                                    else "WEEKLY_CARRYOVER"
+                                )
+                        else:
+                            is_locked_down = False
+                            active_breach_source = ""
+                            last_breach_trigger_net_pnl = None
+                            _breach_pin_rt_pending = False
+                            _breach_pin_retired = False
+                            _lock_from_presync_save = False
+                            daily_breach_settings_prompted = False
                         if is_flat:
                             pending_halt_breach = None
                         recent_loss_timestamps.clear()
+                        _last_flat_rt_score_ctx = None
+                        _pending_subpoll_consec_reason = None
                         triggered_alarms.clear()
                         _deferred_alarms.clear()
                         save_session_state(
                             expected_epoch=poll_epoch, adapter_override=poll_ad
+                        )
+                        sync_active_session_to_ledger(
+                            adapter=poll_ad,
+                            s_key=s_k_400,
+                            today_str=today_now,
+                            open_pnl_val=(0.0 if is_flat else live_open_pnl),
+                            is_flat_override=is_flat,
+                            include_curve=True,
+                            flush_disk=True,
                         )
                         log_event(
                             "SESSION",
@@ -32498,6 +38981,15 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     else:
                         save_session_state(
                             expected_epoch=poll_epoch, adapter_override=poll_ad
+                        )
+                        sync_active_session_to_ledger(
+                            adapter=poll_ad,
+                            s_key=s_k_400,
+                            today_str=today_now,
+                            open_pnl_val=(0.0 if is_flat else live_open_pnl),
+                            is_flat_override=is_flat,
+                            include_curve=True,
+                            flush_disk=True,
                         )
                         log_event(
                             "SESSION",
@@ -32581,6 +39073,8 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             ),
                             eff_daily_min_eq=prev_dmin_p1,
                             neutral_pending=False,
+                            s_key=get_session_key(poll_broker, poll_acct),
+                            live_seg_flat_high=seg_flat_realized_high_pnl,
                         )
                         prev_col_data = [
                             prev_all_cols.get(cid, ("---", "#2c3e50"))
@@ -32608,6 +39102,27 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         pass
 
                 _pre_stab_streak_len = len(recent_loss_timestamps)
+                _pre_pass1_stab = (
+                    settled_realized_pnl,
+                    prev_flat_realized_pnl,
+                    last_flat_equity,
+                    max_equity,
+                    daily_max_equity,
+                    daily_min_equity,
+                    flat_desync_streak,
+                    in_trade_desync_streak,
+                    pending_scale_out_tol,
+                    _pending_seg_flat_high_cand,
+                    win_trades,
+                    loss_trades,
+                    list(recent_loss_timestamps),
+                    _pending_subpoll_consec_reason,
+                    (
+                        json.loads(json.dumps(_last_flat_rt_score_ctx))
+                        if isinstance(_last_flat_rt_score_ctx, dict)
+                        else None
+                    ),
+                )
                 current_eq, realized_pnl, open_pnl = (
                     _stabilize_mid_fill_realized_and_equity(
                         current_eq,
@@ -32636,7 +39151,10 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     daily_max_equity - start_equity, 2
                 )
 
-                alarms_only = config.get("alarms_only_mode", False)
+                alarms_only, _, _, _, _, _ = apply_commit_week_action_clamps(
+                    config,
+                    s_key=get_session_key(poll_broker, poll_acct),
+                )
                 open_flat_on = (
                     (not alarms_only)
                     and config.get("enable_open_flatten", False)
@@ -32751,6 +39269,31 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             not in triggered_alarms
                         ):
                             warn_floors.append(start_equity - t1_w2)
+                wk_loop_skey = get_session_key(poll_broker, poll_acct)
+                wk_loop_snap = get_live_weekly_status_snapshot(
+                    cfg=config,
+                    s_key=wk_loop_skey,
+                    today_str=today_now,
+                    start_eq=start_equity,
+                    live_seg_net_pnl=net_pnl,
+                    live_seg_flat_high=seg_flat_realized_high_pnl,
+                )
+                if (
+                    wk_loop_snap["enabled"]
+                    and wk_loop_snap["weekly_floor_eq"] is not None
+                ):
+                    active_floor_now = max(
+                        active_floor_now, wk_loop_snap["weekly_floor_eq"]
+                    )
+                    if (
+                        wk_loop_snap["weekly_warn_floor_eq"] is not None
+                        and wk_loop_skey
+                        and get_weekly_guard_entry(
+                            wk_loop_skey, cfg=config
+                        ).get("warn_fired_week_start")
+                        != wk_loop_snap["week_start"]
+                    ):
+                        warn_floors.append(wk_loop_snap["weekly_warn_floor_eq"])
                 active_warn_floor_now = (
                     max(warn_floors) if warn_floors else None
                 )
@@ -32778,6 +39321,26 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         ),
                         2,
                     )
+                    wv_prev_cand = _preview_open_wave(
+                        prev_pos_snapshot,
+                        pos_map,
+                        realized_pnl,
+                        _open_wave_cursor,
+                        _open_wave_realized,
+                        grace_syms=(
+                            set()
+                            if (done_for_today or _manual_flatten_in_flight)
+                            else set(_launch_grace_syms.keys())
+                        ),
+                        last_reducers=_open_wave_last_reducers,
+                        acted_syms=_open_wave_acted_syms,
+                        cold_launch=_wave_cold_launch_pending,
+                        in_desync_streak=in_trade_desync_streak,
+                        scale_out_tol=pending_scale_out_tol,
+                    )
+                    wv_cand_loss = float(wv_prev_cand["clamped_open_wave_loss"])
+                    eff_ng_opnl = _round_cents(ng_opnl + wv_cand_loss)
+                    eff_ng_conf_opnl = _round_cents(ng_conf_opnl + wv_cand_loss)
                     tot_opnl = round(
                         sum(
                             float(d.get("open_pnl", 0.0) or 0.0)
@@ -32813,7 +39376,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         and pending_halt_breach is None
                         and not flat_v
                         and has_ng_pos
-                        and ng_opnl <= -open_max
+                        and eff_ng_opnl <= -open_max
                     )
                     w_cand = bool(
                         active_warn_floor_now is not None
@@ -32824,7 +39387,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         f_cand and not flat_v and conf_eq_v <= active_floor_now
                     )
                     bk_o = bool(
-                        o_cand and not flat_v and ng_conf_opnl <= -open_max
+                        o_cand and not flat_v and eff_ng_conf_opnl <= -open_max
                     )
                     bk_w = bool(
                         w_cand
@@ -32969,13 +39532,37 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             live_open_pnl = v_open
                             pos_details = v_pos
                             has_options = v_opt
+                            (
+                                settled_realized_pnl,
+                                prev_flat_realized_pnl,
+                                last_flat_equity,
+                                max_equity,
+                                daily_max_equity,
+                                daily_min_equity,
+                                flat_desync_streak,
+                                in_trade_desync_streak,
+                                pending_scale_out_tol,
+                                _pending_seg_flat_high_cand,
+                                win_trades,
+                                loss_trades,
+                                _pre_lts_p2,
+                                _pending_subpoll_consec_reason,
+                                _pre_rt_ctx_p2,
+                            ) = _pre_pass1_stab
+                            recent_loss_timestamps[:] = list(_pre_lts_p2)
+                            _last_flat_rt_score_ctx = (
+                                json.loads(json.dumps(_pre_rt_ctx_p2))
+                                if isinstance(_pre_rt_ctx_p2, dict)
+                                else None
+                            )
                             current_eq, realized_pnl, open_pnl = (
                                 _stabilize_mid_fill_realized_and_equity(
                                     current_eq,
                                     is_flat,
                                     live_open_pnl,
                                     pos_details,
-                                    is_reverify=True,
+                                    is_reverify=False,
+                                    reverify_live_replace=True,
                                 )
                             )
                             net_pnl = round(current_eq - start_equity, 2)
@@ -33081,13 +39668,37 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                         live_open_pnl = v2_open
                                         pos_details = v2_pos
                                         has_options = v2_opt
+                                        (
+                                            settled_realized_pnl,
+                                            prev_flat_realized_pnl,
+                                            last_flat_equity,
+                                            max_equity,
+                                            daily_max_equity,
+                                            daily_min_equity,
+                                            flat_desync_streak,
+                                            in_trade_desync_streak,
+                                            pending_scale_out_tol,
+                                            _pending_seg_flat_high_cand,
+                                            win_trades,
+                                            loss_trades,
+                                            _pre_lts_p3,
+                                            _pending_subpoll_consec_reason,
+                                            _pre_rt_ctx_p3,
+                                        ) = _pre_pass1_stab
+                                        recent_loss_timestamps[:] = list(_pre_lts_p3)
+                                        _last_flat_rt_score_ctx = (
+                                            json.loads(json.dumps(_pre_rt_ctx_p3))
+                                            if isinstance(_pre_rt_ctx_p3, dict)
+                                            else None
+                                        )
                                         current_eq, realized_pnl, open_pnl = (
                                             _stabilize_mid_fill_realized_and_equity(
                                                 current_eq,
                                                 is_flat,
                                                 live_open_pnl,
                                                 pos_details,
-                                                is_reverify=True,
+                                                is_reverify=False,
+                                                reverify_live_replace=True,
                                             )
                                         )
                                         net_pnl = round(
@@ -33120,18 +39731,32 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                             and not (esc_floor and s3_floor)
                                             and not (esc_open and s3_open)
                                         ):
-                                            wick_no_op2 = (
-                                                "No warning alarm triggered."
-                                                if not s3_warn
-                                                else "Escalated stop recovered; keeping confirmed warning level."
-                                            )
-                                            log_event(
-                                                "GUARDRAIL",
-                                                f"Filtered transient single-order wick on escalated breach "
-                                                f"(Initial: {spike_ctx} -> Escalated: {v_ctx} -> "
-                                                f"Re-verified {wick_delay_s2:g}s/{pass2_elapsed_s:.2f}s later: "
-                                                f"{v2_ctx}). {wick_no_op2}",
-                                            )
+                                            if (
+                                                (open_breach_cand or esc_open)
+                                                and is_flat
+                                                and not floor_breach_cand
+                                                and not esc_floor
+                                            ):
+                                                log_event(
+                                                    "GUARDRAIL",
+                                                    f"Open PnL Stop candidate closed flat during escalated "
+                                                    f"{wick_delay_s2:g}s/{pass2_elapsed_s:.2f}s re-verify check "
+                                                    f"(Initial: {spike_ctx} -> Escalated: {v_ctx} -> Flat: {v2_ctx}); "
+                                                    f"evaluating closed-trade stop rules.",
+                                                )
+                                            else:
+                                                wick_no_op2 = (
+                                                    "No warning alarm triggered."
+                                                    if not s3_warn
+                                                    else "Escalated stop recovered; keeping confirmed warning level."
+                                                )
+                                                log_event(
+                                                    "GUARDRAIL",
+                                                    f"Filtered transient single-order wick on escalated breach "
+                                                    f"(Initial: {spike_ctx} -> Escalated: {v_ctx} -> "
+                                                    f"Re-verified {wick_delay_s2:g}s/{pass2_elapsed_s:.2f}s later: "
+                                                    f"{v2_ctx}). {wick_no_op2}",
+                                                )
                                         else:
                                             log_event(
                                                 "GUARDRAIL",
@@ -33146,18 +39771,31 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                     and not still_open
                                     and not still_warn
                                 ):
-                                    wick_no_op = (
-                                        "No flatten triggered."
-                                        if (floor_breach_cand or open_breach_cand)
-                                        else "No warning alarm triggered."
-                                    )
-                                    log_event(
-                                        "GUARDRAIL",
-                                        f"Filtered transient single-order wick "
-                                        f"(Spike: {spike_ctx} -> Re-verified "
-                                        f"{wick_delay_s:g}s/{pass1_elapsed_s:.2f}s later: "
-                                        f"{v_ctx}). {wick_no_op}",
-                                    )
+                                    if (
+                                        open_breach_cand
+                                        and is_flat
+                                        and not floor_breach_cand
+                                    ):
+                                        log_event(
+                                            "GUARDRAIL",
+                                            f"Open PnL Stop candidate closed flat during "
+                                            f"{wick_delay_s:g}s ({pass1_elapsed_s:.2f}s elapsed) re-verify check "
+                                            f"(Initial: {spike_ctx} -> Flat: {v_ctx}); "
+                                            f"evaluating closed-trade stop rules.",
+                                        )
+                                    else:
+                                        wick_no_op = (
+                                            "No flatten triggered."
+                                            if (floor_breach_cand or open_breach_cand)
+                                            else "No warning alarm triggered."
+                                        )
+                                        log_event(
+                                            "GUARDRAIL",
+                                            f"Filtered transient single-order wick "
+                                            f"(Spike: {spike_ctx} -> Re-verified "
+                                            f"{wick_delay_s:g}s/{pass1_elapsed_s:.2f}s later: "
+                                            f"{v_ctx}). {wick_no_op}",
+                                        )
                                 elif (
                                     (floor_breach_cand and still_floor)
                                     or (open_breach_cand and still_open)
@@ -33206,6 +39844,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         (not _initial_positions_verified) or snap_was_cached
                     ),
                     defer_alarm_seeds=True,
+                    reverify_deferred=reverify_deferred_cached,
                 )
                 if not _poll_still_valid():
                     continue
@@ -33221,6 +39860,14 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     for _sn in act_obj.get("seed_alarms") or ():
                         if _sn:
                             triggered_alarms.setdefault(_sn, time.time())
+                    for _aws in act_obj.get("acted_wave_syms") or ():
+                        if _aws:
+                            _open_wave_acted_syms.add(str(_aws))
+                    _wk_seed_sk = act_obj.get("seed_weekly_warn_skey")
+                    if _wk_seed_sk:
+                        sync_weekly_guard_checkpoint(
+                            _wk_seed_sk, mark_warn_fired=True, persist=False
+                        )
 
                 for act in dec["actions"]:
                     if not _poll_still_valid():
@@ -33229,7 +39876,9 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     if reverify_deferred_cached and act_type in (
                         "LOCKDOWN",
                         "OPEN_PNL_FLATTEN",
+                        "OPEN_LOSS_COOLDOWN",
                         "ALARM",
+                        "WEEKLY_WARN",
                     ):
                         continue
                     if act_type == "COOLDOWN_FLATTEN":
@@ -33292,6 +39941,19 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                 "Warning. Account is locked in as Done for Today. "
                                 "Flattening new position immediately."
                             )
+                        elif (
+                            active_breach_source == "WEEKLY_CARRYOVER"
+                            or dec.get("weekly_snap", {}).get("weekly_breached_latched", False)
+                        ):
+                            log_event(
+                                "GUARDRAIL",
+                                f"[WEEKLY] WEEKLY BREACH FORCE-FLATTEN: New position detected while Weekly Loss Limit "
+                                f"remains breached ({act['symbols']})! Auto-flattening immediately...",
+                            )
+                            speak_async(
+                                "Warning. Account is in Weekly Breach Lockout. "
+                                "Flattening new position immediately."
+                            )
                         else:
                             log_event(
                                 "GUARDRAIL",
@@ -33344,6 +40006,13 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                 act["has_options"],
                                 f"{act['ctx']}{pp_sfx}",
                                 breach_epoch=poll_epoch,
+                                is_weekly_breach=bool(
+                                    act.get("is_weekly_breach", False)
+                                ),
+                                wtd_net_pnl=act.get("wtd_net_pnl"),
+                                also_daily_breach=bool(
+                                    act.get("also_daily_breach", False)
+                                ),
                             )
                     elif act_type == "OPEN_PNL_FLATTEN":
                         if pending_halt_breach is None:
@@ -33370,6 +40039,26 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     elif act_type == "ALARM":
                         _commit_act_seeds(act)
                         trigger_alarm(act["reason"], mute_btn, act["ctx"])
+                    elif act_type == "WEEKLY_WARN":
+                        if act.get("s_key"):
+                            sync_weekly_guard_checkpoint(
+                                act["s_key"], mark_warn_fired=True, persist=True
+                            )
+                        log_event(
+                            "GUARDRAIL",
+                            f"[WEEKLY] Early Weekly Warning crossed on "
+                            f"{_format_acct_mask_for_log(act.get('s_key', ''))}: "
+                            f"{act['reason']} | {act['ctx']}",
+                        )
+                        trigger_alarm(act["reason"], mute_btn, act["ctx"])
+                        enqueue_mobile_push(
+                            "mobile_push_warnings",
+                            f"⚠️ {act['reason']}",
+                            act["ctx"],
+                            prio_rank=1,
+                            dedup_key=f"wk_warn_{act.get('week_start', '')}_{act.get('s_key', '')}",
+                            cooldown_s=60.0,
+                        )
                     elif act_type == "CONSEC_LOSS_COOLDOWN":
                         if not cooldown_active and pending_halt_breach is None:
                             trigger_consec_loss_cooldown(
@@ -33380,8 +40069,35 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                 act["ctx"],
                                 breach_epoch=poll_epoch,
                             )
+                    elif act_type == "OPEN_LOSS_COOLDOWN":
+                        if not cooldown_active and pending_halt_breach is None:
+                            _commit_act_seeds(act)
+                            pp_sfx = (
+                                f", PrevPoll(Open={format_dollar(_prev_poll_diag['open'])}, "
+                                f"Net={format_dollar(_prev_poll_diag['net'])}, "
+                                f"dt={max(0.0, time.time() - _prev_poll_diag['ts']):.1f}s)"
+                                if (
+                                    _prev_poll_diag["epoch"] == poll_epoch
+                                    and _prev_poll_diag["ts"] > 0.0
+                                    and _prev_poll_diag["open"] is not None
+                                )
+                                else ""
+                            )
+                            trigger_open_loss_cooldown(
+                                poll_ad,
+                                act["reason"],
+                                mute_btn,
+                                act["has_options"],
+                                f"{act['ctx']}{pp_sfx}",
+                                breach_epoch=poll_epoch,
+                            )
                     elif act_type == "PACING_FLATTEN":
                         if pending_halt_breach is None:
+                            sync_active_session_to_ledger(
+                                adapter=poll_ad,
+                                discipline_updates={"pacing_gate_triggered_count": 1},
+                                flush_disk=True,
+                            )
                             _pc_syms_lbl = ", ".join(act["symbols"][:3])
                             enqueue_mobile_push(
                                 "mobile_push_stops",
@@ -33417,6 +40133,11 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                 )
                     elif act_type == "PACING_MANUAL_OPT_WATCH":
                         if pending_halt_breach is None:
+                            sync_active_session_to_ledger(
+                                adapter=poll_ad,
+                                discipline_updates={"pacing_gate_triggered_count": 1},
+                                flush_disk=True,
+                            )
                             log_event(
                                 "GUARDRAIL",
                                 f"SESSION PACING OPTIONS ALERT ({act['reason']}) | {act['ctx']}",
@@ -33525,6 +40246,8 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     eff_last_flat_eq=last_flat_equity,
                     eff_daily_min_eq=daily_min_equity,
                     neutral_pending=False,
+                    s_key=get_session_key(poll_broker, poll_acct),
+                    live_seg_flat_high=seg_flat_realized_high_pnl,
                 )
                 active_cols = get_active_hud_columns(config)
                 col_data = [
@@ -34175,6 +40898,8 @@ def _cleanup_demo_runtime_state(reset_demo_adapter=False, outgoing_adapter=None)
             ad_chk.sim_reset_account(25000.0)
         except Exception:
             pass
+        _demo_memory_ledger.clear()
+        _demo_memory_weekly_guard.clear()
 
     cooldown_active = False
     cooldown_end_time = 0.0
@@ -34193,6 +40918,7 @@ def _cleanup_demo_runtime_state(reset_demo_adapter=False, outgoing_adapter=None)
     daily_breach_settings_prompted = False
     current_is_flat = True
     prev_pos_snapshot = {}
+    _reset_open_wave_state(cold_launch=True)
     flat_desync_streak = 0
     in_trade_desync_streak = 0
     pending_scale_out_tol = 0.0
@@ -34286,8 +41012,126 @@ def resync_live_hud_for_active_broker(mute_button=None):
 
 
 _HIDE_NEVER_ASK_QUIT_REASONS = frozenset(
-    {"commit_today", "tilt_streak", "cooldown", "daily_breach", "fail_closed"}
+    {
+        "commit_today",
+        "commit_week",
+        "weekly_breach",
+        "tilt_streak",
+        "cooldown",
+        "daily_breach",
+        "done_red",
+        "fail_closed",
+    }
 )
+
+
+def _get_ledger_day_true_net_pnl(s_key, today_str):
+    """Safely reads `true_net_pnl` for `(s_key, today_str)` from the daily
+    ledger under `_ledger_io_lock`, returning `None` if absent or Demo.
+    Must NEVER be called while holding `_config_io_lock`."""
+    if not s_key or _is_demo_session_key(s_key):
+        return None
+    eff_d = str(today_str or "")[:10]
+    if not eff_d:
+        return None
+    p_logs = []
+    val = None
+    try:
+        with _ledger_io_lock:
+            days_d, _is_d, p_logs = _get_ledger_acct_days_unlocked(
+                s_key, create=False
+            )
+            if isinstance(days_d, dict):
+                rec = days_d.get(eff_d)
+                if isinstance(rec, dict) and rec.get("true_net_pnl") is not None:
+                    val = float(rec.get("true_net_pnl"))
+    except Exception:
+        val = None
+    if p_logs:
+        _flush_pending_ledger_logs(p_logs)
+    return val
+
+
+def _is_done_today_red_for_quit_check(
+    today_str,
+    in_demo_now,
+    act_done,
+    act_sess_date,
+    act_start_eq,
+    act_last_flat_eq,
+    act_s_key,
+    act_b_arch,
+    sess_items,
+):
+    """Returns True when an active or saved real-broker `Done for Today` session
+    on `today_str` is net red (< -$0.005) — checking segment net, pre-Re-Zero
+    `baseline_archive` net, and daily ledger `true_net_pnl` so green/$0.00
+    walk-aways stay prompt-free while red walk-aways get the 3s Quit Check."""
+    if (
+        not in_demo_now
+        and act_done
+        and (act_sess_date is None or act_sess_date == today_str)
+    ):
+        eff_eq = None
+        if act_last_flat_eq is not None and float(act_last_flat_eq) > 0.0:
+            eff_eq = float(act_last_flat_eq)
+        elif act_start_eq is not None and float(act_start_eq) > 0.0:
+            eff_eq = float(act_start_eq)
+        if (
+            act_start_eq is not None
+            and float(act_start_eq) > 0.0
+            and eff_eq is not None
+            and (eff_eq - float(act_start_eq)) < -0.005
+        ):
+            return True
+        if (
+            isinstance(act_b_arch, dict)
+            and str(act_b_arch.get("session_date") or "") == today_str
+            and float(act_b_arch.get("orig_start_equity") or 0.0) > 0.0
+            and eff_eq is not None
+            and (eff_eq - float(act_b_arch["orig_start_equity"])) < -0.005
+        ):
+            return True
+        led_net = _get_ledger_day_true_net_pnl(act_s_key, today_str)
+        if led_net is not None and led_net < -0.005:
+            return True
+
+    for sk, sv in sess_items or ():
+        if not isinstance(sv, dict) or _is_demo_session_key(sk):
+            continue
+        if not (
+            bool(sv.get("done_for_today", False))
+            and str(sv.get("done_for_today_date") or "") == today_str
+        ):
+            continue
+        try:
+            sv_start = float(sv.get("start_equity") or 0.0)
+        except Exception:
+            sv_start = 0.0
+        try:
+            sv_lf_raw = sv.get("last_flat_equity")
+            sv_lf = (
+                float(sv_lf_raw)
+                if (sv_lf_raw is not None and float(sv_lf_raw) > 0.0)
+                else sv_start
+            )
+        except Exception:
+            sv_lf = sv_start
+        if sv_start > 0.0 and (sv_lf - sv_start) < -0.005:
+            return True
+        sv_arch = sv.get("baseline_archive")
+        if (
+            isinstance(sv_arch, dict)
+            and str(sv_arch.get("session_date") or "") == today_str
+            and float(sv_arch.get("orig_start_equity") or 0.0) > 0.0
+            and sv_lf > 0.0
+            and (sv_lf - float(sv_arch["orig_start_equity"])) < -0.005
+        ):
+            return True
+        led_sv = _get_ledger_day_true_net_pnl(sk, today_str)
+        if led_sv is not None and led_sv < -0.005:
+            return True
+    return False
 
 
 def _is_live_hud_running():
@@ -34351,6 +41195,7 @@ def evaluate_lockout_quit_check(
                 return empty_res
 
             today_str = dt_et.strftime("%Y-%m-%d")
+            wk_start_q = get_week_start_str(today_str)
             ep_now = float(now_ts) if now_ts is not None else time.time()
             ad_cur = active_adapter
             in_demo_now = bool(
@@ -34364,8 +41209,15 @@ def evaluate_lockout_quit_check(
                     and is_committed_for_today(c, today_override=today_str)
                 )
             )
+            real_committed_week = bool(
+                is_real_broker_weekly_committed(c, today_override=today_str)
+                or (
+                    not in_demo_now
+                    and is_weekly_limit_committed(c, today_override=today_str)
+                )
+            )
             confirm_pref_on = bool(c.get("confirm_quit_during_lockout", True))
-            if not confirm_pref_on and not real_committed:
+            if not confirm_pref_on and not real_committed and not real_committed_week:
                 return empty_res
 
             sess_items = [
@@ -34374,16 +41226,58 @@ def evaluate_lockout_quit_check(
                 if isinstance(sv, dict)
                 and not str(sk).upper().startswith("DEMO")
             ]
+            wg_items = [
+                (str(sk), dict(gv))
+                for sk, gv in list((c.get("weekly_guard") or {}).items())
+                if isinstance(gv, dict)
+                and not _is_demo_session_key(sk)
+            ]
+            wk_en_cfg = bool(c.get("enable_weekly_loss_limit", False))
             loss_ts_snap = list(recent_loss_timestamps)
             act_sess_date = active_session_date
             act_locked = bool(is_locked_down)
             act_done = bool(done_for_today)
+            act_start_eq = start_equity
+            act_last_flat_eq = last_flat_equity
+            if not in_demo_now:
+                _act_brk_q = str(
+                    (
+                        getattr(ad_cur, "name", "")
+                        if ad_cur is not None
+                        else ""
+                    )
+                    or c.get("active_broker", "")
+                ).upper()
+                _act_aid_q = (
+                    getattr(ad_cur, "account_id", "")
+                    if ad_cur is not None
+                    else ""
+                ) or (
+                    c.get("brokers", {})
+                    .get(_act_brk_q, {})
+                    .get("selected_account_id", "")
+                )
+                act_s_key = (
+                    get_session_key(_act_brk_q, _act_aid_q)
+                    if _act_brk_q and _act_aid_q
+                    else ""
+                )
+            else:
+                act_s_key = ""
+            act_b_arch = (
+                dict(_baseline_archive)
+                if isinstance(_baseline_archive, dict)
+                else None
+            )
             act_bsrc = str(active_breach_source or "").strip().upper()
             act_cd = bool(cooldown_active)
             act_w = int(win_trades or 0)
             act_l = int(loss_trades or 0)
             saved_cd_end = float(c.get("active_cooldown_end_epoch", 0.0) or 0.0)
-            alarms_only = bool(c.get("alarms_only_mode", False))
+            alarms_only_raw, _, _, _, _, _ = apply_commit_week_action_clamps(
+                c, week_start=wk_start_q
+            )
+            alarms_only = bool(alarms_only_raw)
             tilt_en = bool(c.get("enable_consec_loss_cooldown", False))
             tilt_win_sec = (
                 max(0.5, float(c.get("consec_loss_window_mins", 15.0) or 15.0))
@@ -34393,12 +41287,45 @@ def evaluate_lockout_quit_check(
 
         reasons = []
 
-        # 1. Daily Post-Breach Lockout (excluding voluntary DONE_RESTORE walk-aways)
+        # 0. Weekly Loss Limit Breach (including calm WEEKLY_CARRYOVER & real weekly_guard latches)
+        weekly_breach_hit = False
+        if (
+            not in_demo_now
+            and act_locked
+            and (act_sess_date is None or act_sess_date == today_str)
+            and act_bsrc == "WEEKLY_CARRYOVER"
+            and not (act_done and act_bsrc == "DONE_RESTORE")
+        ):
+            weekly_breach_hit = True
+        if not weekly_breach_hit:
+            for _sk, gv in wg_items:
+                gv_locked_wk = str(gv.get("locked_week_start") or "")[:10] == wk_start_q
+                if (
+                    str(gv.get("breached_week_start") or "")[:10] == wk_start_q
+                    and (wk_en_cfg or gv_locked_wk)
+                ):
+                    weekly_breach_hit = True
+                    break
+        if not weekly_breach_hit:
+            for _sk, sv in sess_items:
+                if (
+                    bool(sv.get("is_locked_down", False))
+                    and sv.get("breach_date") == today_str
+                    and str(sv.get("breach_source") or "").strip().upper()
+                    == "WEEKLY_CARRYOVER"
+                ):
+                    weekly_breach_hit = True
+                    break
+        if weekly_breach_hit and (confirm_pref_on or real_committed or real_committed_week):
+            reasons.append("weekly_breach")
+
+        # 1. Daily Post-Breach Lockout (excluding voluntary DONE_RESTORE and calm WEEKLY_CARRYOVER)
         breach_hit = False
         if (
             not in_demo_now
             and act_locked
             and (act_sess_date is None or act_sess_date == today_str)
+            and act_bsrc != "WEEKLY_CARRYOVER"
             and not (act_done and act_bsrc == "DONE_RESTORE")
         ):
             breach_hit = True
@@ -34413,11 +41340,29 @@ def evaluate_lockout_quit_check(
                         and sv.get("done_for_today_date") == today_str
                     )
                     sv_bsrc = str(sv.get("breach_source") or "").strip().upper()
-                    if not (sv_done and sv_bsrc == "DONE_RESTORE"):
+                    if (
+                        sv_bsrc != "WEEKLY_CARRYOVER"
+                        and not (sv_done and sv_bsrc == "DONE_RESTORE")
+                    ):
                         breach_hit = True
                         break
-        if breach_hit:
+        if breach_hit and (confirm_pref_on or real_committed or real_committed_week):
             reasons.append("daily_breach")
+
+        # 1b. Red Done for Today Walk-Away Lock (green / $0.00 walk-aways stay prompt-free)
+        done_red_hit = _is_done_today_red_for_quit_check(
+            today_str,
+            in_demo_now,
+            act_done,
+            act_sess_date,
+            act_start_eq,
+            act_last_flat_eq,
+            act_s_key,
+            act_b_arch,
+            sess_items,
+        )
+        if done_red_hit and (confirm_pref_on or real_committed or real_committed_week):
+            reasons.append("done_red")
 
         # 2. Active Penalty Box / Saved Cooldown Timer
         if (not in_demo_now and act_cd) or (saved_cd_end > ep_now):
@@ -34451,13 +41396,15 @@ def evaluate_lockout_quit_check(
             if streak_hit:
                 reasons.append("tilt_streak")
 
-        # 4. Commit Rulebook for Today
+        # 4. Commit Rulebook for Today / Lock Weekly Limit Until Monday
         if real_committed:
             reasons.append("commit_today")
+        if real_committed_week:
+            reasons.append("commit_week")
 
         # 5. Session Pacing Cutoff / Daily Trade Cap (skip before_window;
         #    fire on after_window only when trades_done > 0 and not post-RTH on an RTH-end window)
-        if not alarms_only and pst["enabled"]:
+        if confirm_pref_on and not alarms_only and pst["enabled"]:
             max_trades_seen = (act_w + act_l) if not in_demo_now else 0
             for _sk, sv in sess_items:
                 if sv.get("session_date") == today_str:
@@ -34484,17 +41431,30 @@ def evaluate_lockout_quit_check(
             return empty_res
 
         reasons_t = tuple(reasons)
-        has_commit_r = "commit_today" in reasons_t
+        has_commit_t = "commit_today" in reasons_t
+        has_commit_w = "commit_week" in reasons_t
+        has_commit_r = bool(has_commit_t or has_commit_w)
+        has_non_commit = any(
+            r not in ("commit_today", "commit_week") for r in reasons_t
+        )
         allow_never = not bool(set(reasons_t) & _HIDE_NEVER_ASK_QUIT_REASONS)
-        if has_commit_r:
+        if has_commit_t:
             badge_str = (
                 "COMMITTED · STOP ACTIVE"
-                if len(reasons_t) > 1
+                if has_non_commit
                 else "COMMITTED UNTIL MIDNIGHT ET"
+            )
+        elif has_commit_w:
+            badge_str = (
+                "WEEKLY LOCK · STOP ACTIVE"
+                if has_non_commit
+                else "WEEKLY LIMIT LOCKED UNTIL MON"
             )
         else:
             badge_map = (
+                ("weekly_breach", "WEEKLY STOP ACTIVE"),
                 ("daily_breach", "DAILY STOP ACTIVE"),
+                ("done_red", "DONE FOR TODAY · RED"),
                 ("cooldown", "COOLDOWN ACTIVE"),
                 ("tilt_streak", "TILT STREAK ACTIVE"),
                 ("session_pacing", "PACING GATE ACTIVE"),
@@ -34593,8 +41553,12 @@ def prompt_lockout_quit_check_dialog(
         return "quit_once"
 
     q_reasons = tuple(q_info.get("reasons") or ())
-    is_commit_quit = "commit_today" in q_reasons
-    has_other_stop = any(r != "commit_today" for r in q_reasons)
+    is_commit_today_q = "commit_today" in q_reasons
+    is_commit_week_q = "commit_week" in q_reasons
+    is_commit_quit = bool(is_commit_today_q or is_commit_week_q)
+    has_other_stop = any(
+        r not in ("commit_today", "commit_week") for r in q_reasons
+    )
     allow_never = bool(q_info.get("allow_never_ask", False)) and (
         not is_commit_quit
     )
@@ -34602,8 +41566,12 @@ def prompt_lockout_quit_check_dialog(
         q_info.get("badge")
         or (
             "COMMITTED UNTIL MIDNIGHT ET"
-            if is_commit_quit
-            else "SESSION LOCK ACTIVE"
+            if is_commit_today_q
+            else (
+                "WEEKLY LIMIT LOCKED UNTIL MON"
+                if is_commit_week_q
+                else "SESSION LOCK ACTIVE"
+            )
         )
     )
     default_cd_s = float(
@@ -34787,8 +41755,12 @@ def prompt_lockout_quit_check_dialog(
         hdr_row,
         text=(
             "🔒  YOU COMMITTED TODAY — CLOSE GUARDRAILS?"
-            if is_commit_quit
-            else "⏸  CLOSING GUARDRAILS FOR TODAY?"
+            if is_commit_today_q
+            else (
+                "🔒  WEEKLY LIMIT LOCKED — CLOSE GUARDRAILS?"
+                if is_commit_week_q
+                else "⏸  CLOSING GUARDRAILS FOR TODAY?"
+            )
         ),
         font=("Arial", 12, "bold"),
         fg="#fbbf24" if is_commit_quit else "#7dd3fc",
@@ -34821,7 +41793,7 @@ def prompt_lockout_quit_check_dialog(
     ).pack(side="left", fill="y")
     card_body = tk.Frame(card_outer, bg="#131922", padx=18, pady=14)
     card_body.pack(side="left", fill="both", expand=True)
-    if is_commit_quit:
+    if is_commit_today_q:
         wait_hint_s = max(1, int(round(COMMIT_QUIT_COUNTDOWN_SEC)))
         body_msg_txt = (
             "You hit 'Commit Today' AND a session stop/lock is active right now — "
@@ -34835,6 +41807,34 @@ def prompt_lockout_quit_check_dialog(
                 f"If you're genuinely done trading and shutting down for the day, wait {wait_hint_s}s "
                 "below to exit. If your broker is still open, keep your guardrails on!"
             )
+        )
+    elif is_commit_week_q:
+        wait_hint_s = max(1, int(round(COMMIT_QUIT_COUNTDOWN_SEC)))
+        body_msg_txt = (
+            "Your Weekly Loss Limit is locked until Monday 12:00 AM ET AND a stop/lock is active — "
+            "are you REALLY sure you want to close your guardrails right now?\n\n"
+            "This is the exact moment you locked your weekly cap for. Only close Enforcer if "
+            "your trading platform is closed and you're completely done for the session."
+            if has_other_stop
+            else (
+                "Your Weekly Loss Limit is locked until Monday 12:00 AM ET — "
+                "are you REALLY sure you want to close your guardrails right now?\n\n"
+                f"If you're genuinely wrapping up and shutting down your platform, wait {wait_hint_s}s "
+                "below to exit. If your broker is still open, keep your guardrails on!"
+            )
+        )
+    elif "weekly_breach" in q_reasons:
+        body_msg_txt = (
+            "Your Weekly Loss Limit is active right now (protecting your week until Monday 12:00 AM ET). "
+            "If you're shutting down your trading platform, you're all set — if you're still at the desk, "
+            "keep Enforcer running so you don't trade unprotected."
+        )
+    elif "done_red" in q_reasons:
+        body_msg_txt = (
+            "You locked in 'Done for Today' on a red session to protect your capital. "
+            "If your trading platform is closed and you're stepping away, you're all set — "
+            "if your broker is still open, keep Enforcer running so one impulse click "
+            "doesn't turn a controlled red day into a bigger drawdown."
         )
     else:
         body_msg_txt = (
@@ -35087,6 +42087,9 @@ def prompt_lockout_quit_check_dialog(
     return decision["action"]
 
 
+_PF_TEST_SCREEN_HEIGHT_OVERRIDE = None
+
+
 def show_preflight_window(
     parent=None, mute_btn=None, post_daily_breach_prompt=False, startup_boot=None
 ):
@@ -35191,11 +42194,21 @@ def show_preflight_window(
     pf.withdraw()
     active_preflight_win = pf
 
+    try:
+        _pf_scr_h = int(
+            _PF_TEST_SCREEN_HEIGHT_OVERRIDE
+            if _PF_TEST_SCREEN_HEIGHT_OVERRIDE is not None
+            else (pf.winfo_screenheight() or 1080)
+        )
+    except Exception:
+        _pf_scr_h = 1080
+    _pf_compact_h = bool(_pf_scr_h < 860)
+
     pf.title(f"PnL Enforcer Beta v{APP_VERSION} — Pre-Flight & Risk Rulebook")
     pf.config(
         bg="#0d1117",
         padx=24,
-        pady=10,
+        pady=5 if _pf_compact_h else 10,
         highlightthickness=2,
         highlightbackground="#0d1117",
         highlightcolor="#0d1117",
@@ -35513,10 +42526,13 @@ def show_preflight_window(
                         "GUARDRAIL",
                         "User confirmed app exit during active session lock (never ask again — confirm_quit_during_lockout=False).",
                     )
-                elif "commit_today" in (q_ev_pf.get("reasons") or ()):
+                elif any(
+                    r in (q_ev_pf.get("reasons") or ())
+                    for r in ("commit_today", "commit_week")
+                ):
                     log_event(
                         "GUARDRAIL",
-                        "User confirmed app exit during COMMITTED session (10s Commit Today check acknowledged).",
+                        "User confirmed app exit during COMMITTED session (10s Commit Today / Commit Week check acknowledged).",
                     )
                 else:
                     log_event(
@@ -35814,6 +42830,18 @@ def show_preflight_window(
     btn_preset_menu = None
     btn_session_pacing = None
     lbl_session_pacing = None
+    btn_weekly_limit = None
+    lbl_weekly_limit = None
+    var_weekly_enable = tk.BooleanVar(
+        value=bool(config.get("enable_weekly_loss_limit", False))
+    )
+    var_weekly_mode = tk.StringVar(
+        value=_normalize_weekly_loss_mode(config.get("weekly_loss_mode", "net"))
+    )
+    var_weekly_warn_on = tk.BooleanVar(
+        value=bool(config.get("enable_weekly_warn", True))
+    )
+    _pf_weekly_loosen_ack = {"sig": None}
     var_reanchor = tk.BooleanVar(value=False)
     var_revert_baseline = tk.BooleanVar(value=False)
     var_revert_done_today = tk.BooleanVar(value=False)
@@ -36037,6 +43065,8 @@ def show_preflight_window(
         "open_max_loss",
         "consec_loss_min_dollars",
         "consec_win_reset_dollars",
+        "weekly_max_loss",
+        "weekly_warn_loss",
         "pm_warn_1", "pm_warn_2", "pm_max_loss",
         "pm_lock_trigger", "pm_trail_cushion",
         "t1_warn_1", "t1_warn_2", "t1_max_loss",
@@ -36047,6 +43077,8 @@ def show_preflight_window(
     loss_display_keys = {
         "open_max_loss",
         "consec_loss_min_dollars",
+        "weekly_max_loss",
+        "weekly_warn_loss",
         "pm_warn_1", "pm_warn_2", "pm_max_loss",
         "t1_warn_1", "t1_warn_2", "t1_max_loss",
     }
@@ -36549,6 +43581,62 @@ def show_preflight_window(
                 == "DONE_RESTORE"
             ):
                 return True
+        with _config_io_lock:
+            q_sess_items = [
+                (str(sk), dict(sv))
+                for sk, sv in list((config.get("account_sessions") or {}).items())
+                if isinstance(sv, dict) and not str(sk).upper().startswith("DEMO")
+            ]
+            q_in_demo = bool(
+                is_demo_mode_active()
+                or str(var_broker.get() or "").upper() == "DEMO"
+            )
+            if not q_in_demo:
+                _q_brk = str(
+                    (
+                        getattr(active_adapter, "name", "")
+                        if active_adapter is not None
+                        else ""
+                    )
+                    or config.get("active_broker", "")
+                ).upper()
+                _q_aid = (
+                    getattr(active_adapter, "account_id", "")
+                    if active_adapter is not None
+                    else ""
+                ) or (
+                    config.get("brokers", {})
+                    .get(_q_brk, {})
+                    .get("selected_account_id", "")
+                )
+                q_s_key = (
+                    get_session_key(_q_brk, _q_aid)
+                    if _q_brk and _q_aid
+                    else ""
+                )
+            else:
+                q_s_key = ""
+            q_done = bool(done_for_today)
+            q_sdate = active_session_date
+            q_start_eq = start_equity
+            q_last_flat_eq = last_flat_equity
+            q_b_arch = (
+                dict(_baseline_archive)
+                if isinstance(_baseline_archive, dict)
+                else None
+            )
+        if _is_done_today_red_for_quit_check(
+            get_today_str(),
+            q_in_demo,
+            q_done,
+            q_sdate,
+            q_start_eq,
+            q_last_flat_eq,
+            q_s_key,
+            q_b_arch,
+            q_sess_items,
+        ):
+            return True
         return False
 
     def _render_card3_telemetry_live(force=False):
@@ -36743,6 +43831,14 @@ def show_preflight_window(
         if is_committed_for_today():
             row2_spans.append((" | ", "#475569"))
             row2_spans.append(("🔒 COMMITTED", "#38bdf8"))
+        _c3_wk_sk = (
+            get_session_key(b_name, getattr(active_adapter, "account_id", ""))
+            if active_adapter is not None
+            else None
+        )
+        if _c3_wk_sk and is_weekly_limit_committed(cfg=config, s_key=_c3_wk_sk):
+            row2_spans.append((" | ", "#475569"))
+            row2_spans.append(("🔒 WK LOCKED", "#7dd3fc"))
         combined_key = (
             row1_spans,
             row2_spans,
@@ -36811,7 +43907,8 @@ def show_preflight_window(
 
     def _apply_preexisting_selection(chosen_ignored_tags, mark_reviewed=True):
         global start_equity, last_flat_equity, max_equity, daily_max_equity, daily_min_equity
-        global force_reanchor, current_is_flat
+        global force_reanchor, current_is_flat, _open_wave_cursor
+        prev_ig_keys = set((ignored_positions or {}).keys())
         raw_pos = (
             active_adapter.get_last_raw_pos_details()
             if active_adapter is not None
@@ -37048,6 +44145,8 @@ def show_preflight_window(
         config["ignore_preexisting_positions"] = bool(
             var_ignore_preexisting.get()
         )
+        if set((ignored_positions or {}).keys()) != prev_ig_keys:
+            _open_wave_cursor = None
         if mark_reviewed:
             _preexisting_state["reviewed"] = True
             _preexisting_state["reanchor_reviewed"] = bool(var_reanchor.get())
@@ -37059,7 +44158,7 @@ def show_preflight_window(
         match the currently selected Broker + Account."""
         global start_equity, last_flat_equity, prev_flat_realized_pnl
         global settled_realized_pnl, anchor_cash_flow, force_reanchor
-        global _initial_positions_verified, current_is_flat
+        global _initial_positions_verified, current_is_flat, _pre_rezero_seg_snap
         if base_sub_lbl is None:
             return
         if active_adapter is None or not active_adapter.account_id:
@@ -37083,6 +44182,34 @@ def show_preflight_window(
                 _maybe_absorb_untouched_flat_fee_drift(
                     last_flat_equity, current_is_flat
                 )
+            _s_k_live_pf = get_session_key(b_name, acct_id)
+            if _s_k_live_pf and b_name != "DEMO":
+                _lf_pf = (
+                    float(last_flat_equity)
+                    if last_flat_equity is not None and float(last_flat_equity) > 0.0
+                    else float(start_equity)
+                )
+                _pre_rezero_seg_snap = {
+                    "s_key": _s_k_live_pf,
+                    "session_date": active_session_date or get_today_str(),
+                    "seg_id": active_seg_id or _generate_segment_id(),
+                    "start_equity": float(start_equity),
+                    "last_flat_equity": _lf_pf,
+                    "max_equity": float(max_equity or start_equity),
+                    "seg_flat_realized_high_pnl": max(
+                        0.0, float(seg_flat_realized_high_pnl or 0.0)
+                    ),
+                    "daily_max_equity": float(daily_max_equity or start_equity),
+                    "daily_min_equity": float(
+                        daily_min_equity or min(float(start_equity), _lf_pf)
+                    ),
+                    "win_trades": int(win_trades or 0),
+                    "loss_trades": int(loss_trades or 0),
+                    "has_reset_at_open": bool(has_reset_at_open),
+                    "has_reset_at_close": bool(has_reset_at_close),
+                    "anchor_cash_flow": round(float(anchor_cash_flow or 0.0), 2),
+                    "ignored_positions": json.loads(json.dumps(ignored_positions)),
+                }
             _preexisting_state["broker"] = b_name
             _preexisting_state["acct_id"] = acct_id
             _preexisting_state["had_saved"] = True
@@ -37154,14 +44281,6 @@ def show_preflight_window(
                                     and get_adapter_epoch() == _acct_sw_ep
                                 ):
                                     sw_has_fills_today = None
-                                    if _is_untouched_fee_drift_candidate(
-                                        sw_snap[0], sw_snap[1], adapter_override=_acct_sw_ad
-                                    ) and hasattr(
-                                        _acct_sw_ad, "has_any_filled_orders_today"
-                                    ):
-                                        sw_has_fills_today = bool(
-                                            _acct_sw_ad.has_any_filled_orders_today()
-                                        )
                                     sw_prefetched_fills = None
                                     sw_prefetched_closing = None
                                     sw_prefetched_win = None
@@ -37195,6 +44314,11 @@ def show_preflight_window(
                                             fast_recent_only=sw_use_fast,
                                         )
                                         if (
+                                            isinstance(sw_prefetched_fills, list)
+                                            and len(sw_prefetched_fills) > 0
+                                        ):
+                                            sw_has_fills_today = True
+                                        if (
                                             sw_use_fast
                                             and isinstance(sw_prefetched_fills, list)
                                             and len(sw_prefetched_fills) == 0
@@ -37209,6 +44333,11 @@ def show_preflight_window(
                                                 eff_sw_since,
                                                 fast_recent_only=False,
                                             )
+                                            if (
+                                                isinstance(sw_prefetched_fills, list)
+                                                and len(sw_prefetched_fills) > 0
+                                            ):
+                                                sw_has_fills_today = True
                                         if (
                                             sw_prefetched_fills is None
                                             and sw_snap[1]
@@ -37227,6 +44356,21 @@ def show_preflight_window(
                                                     was_flat_at_save=_restored_session_was_flat,
                                                 )
                                             )
+                                    if (
+                                        sw_has_fills_today is None
+                                        and not pf_timer_state.get("closing")
+                                        and active_adapter is _acct_sw_ad
+                                        and get_adapter_epoch() == _acct_sw_ep
+                                        and _is_untouched_fee_drift_candidate(
+                                            sw_snap[0], sw_snap[1], adapter_override=_acct_sw_ad
+                                        )
+                                        and hasattr(
+                                            _acct_sw_ad, "has_any_filled_orders_today"
+                                        )
+                                    ):
+                                        sw_has_fills_today = bool(
+                                            _acct_sw_ad.has_any_filled_orders_today()
+                                        )
                             except Exception:
                                 sw_snap = None
                                 sw_has_fills_today = None
@@ -38538,6 +45682,8 @@ def show_preflight_window(
                 broker_reconfig_in_progress = True
                 try:
                     with _in_flight_poll_lock:
+                        if start_equity is not None and active_adapter.account_id:
+                            save_session_state(adapter_override=active_adapter)
                         _bump_adapter_epoch()
                         _deferred_alarms.clear()
                         var_revert_baseline.set(False)
@@ -38546,6 +45692,10 @@ def show_preflight_window(
                         _initial_positions_verified = False
                         active_adapter.account_id = chosen_id
                         config["brokers"][active_adapter.name]["selected_account_id"] = chosen_id
+                        log_event(
+                            "SESSION",
+                            f"Switched active {active_adapter.name} account{_format_session_acct_suffix(active_adapter.name, chosen_id)}.",
+                        )
                         broker_reconfig_in_progress = False
                         refresh_baseline_preview(force_restore=True)
                     _resync_live_hud_after_preflight_switch(keep_pf_on_top=True)
@@ -40780,6 +47930,572 @@ def show_preflight_window(
     populate_account_dropdown()
     var_broker.trace_add("write", on_broker_change)
 
+    def _get_pf_selected_session_key():
+        cb_raw = str(
+            var_broker.get() or config.get("active_broker", "SCHWAB")
+        ).upper()
+        cid_raw = account_label_to_id.get(var_account_label.get(), "")
+        if (
+            not cid_raw
+            and active_adapter is not None
+            and str(getattr(active_adapter, "name", "") or "").upper() == cb_raw
+        ):
+            cid_raw = str(getattr(active_adapter, "account_id", "") or "")
+        if not cid_raw:
+            cid_raw = str(
+                config.get("brokers", {})
+                .get(cb_raw, {})
+                .get("selected_account_id", "")
+                or (DemoBrokerAdapter.DEMO_ACCOUNT_ID if cb_raw == "DEMO" else "")
+            )
+        return get_session_key(cb_raw, cid_raw)
+
+    def _get_pf_commit_week_state():
+        s_k = _get_pf_selected_session_key()
+        wk_c = is_weekly_limit_committed(cfg=config, s_key=s_k) if s_k else False
+        wg_e = get_weekly_guard_entry(s_k, cfg=config) if s_k else {}
+        lk_a = (
+            wg_e.get("locked_actions")
+            if (wk_c and isinstance(wg_e.get("locked_actions"), dict))
+            else {}
+        )
+        return s_k, wk_c, wg_e, lk_a
+
+    def _enforce_commit_week_ui_clamps():
+        s_k, wk_c, wg_e, lk_a = _get_pf_commit_week_state()
+        if not wk_c:
+            return False
+        if not bool(var_weekly_enable.get()):
+            var_weekly_enable.set(True)
+        lk_mode = _normalize_weekly_loss_mode(wg_e.get("locked_mode", "net"))
+        if lk_mode == "trailing" and var_weekly_mode.get() != "trailing":
+            var_weekly_mode.set("trailing")
+        lk_max = abs(float(wg_e.get("locked_max_loss", 0.0) or 0.0))
+        if lk_max > 0.0:
+            try:
+                cur_m = abs(float(str(dollar_vars["weekly_max_loss"].get()).strip()))
+            except Exception:
+                cur_m = lk_max
+            if cur_m <= 0.0 or cur_m > lk_max + 0.005:
+                dollar_vars["weekly_max_loss"].set(
+                    _fmt_ui_dollar("weekly_max_loss", lk_max)
+                )
+                cur_m = lk_max
+        else:
+            try:
+                cur_m = abs(float(str(dollar_vars["weekly_max_loss"].get()).strip()))
+            except Exception:
+                cur_m = float(DEFAULT_CONFIG["weekly_max_loss"])
+        if bool(wg_e.get("locked_warn_enabled", False)):
+            if not bool(var_weekly_warn_on.get()):
+                var_weekly_warn_on.set(True)
+            lk_warn = abs(float(wg_e.get("locked_warn_loss", 0.0) or 0.0))
+            if lk_warn > 0.0:
+                try:
+                    cur_w = abs(
+                        float(str(dollar_vars["weekly_warn_loss"].get()).strip())
+                    )
+                except Exception:
+                    cur_w = lk_warn
+                cap_w = min(lk_warn, max(1.0, cur_m - 1.0)) if cur_m > 1.0 else lk_warn
+                if cur_w <= 0.0 or cur_w > cap_w + 0.005:
+                    dollar_vars["weekly_warn_loss"].set(
+                        _fmt_ui_dollar("weekly_warn_loss", cap_w)
+                    )
+        if not bool(lk_a.get("alarms_only_allowed", True)) and bool(
+            var_alarms_only.get()
+        ):
+            var_alarms_only.set(False)
+        _tilt_cd_popup_guard["suppress"] = True
+        _opt_waiver_guard["suppress"] = True
+        try:
+            if bool(lk_a.get("auto_flatten", False)) and not bool(
+                var_flatten.get()
+            ):
+                var_flatten.set(True)
+            if (
+                bool(lk_a.get("flatten_options", False))
+                and is_options_waiver_verified(config)
+                and not bool(var_flatten_options.get())
+            ):
+                var_flatten_options.set(True)
+            if bool(lk_a.get("kill_tos", False)) and not bool(
+                var_kill_tos.get()
+            ):
+                var_kill_tos.set(True)
+            if bool(lk_a.get("kill_wb", False)) and not bool(
+                var_kill_wb.get()
+            ):
+                var_kill_wb.set(True)
+            if bool(lk_a.get("lock_os", False)):
+                if not bool(var_lock_os.get()):
+                    var_lock_os.set(True)
+                min_lm = max(0.0, float(lk_a.get("daily_lock_mins", 0.0) or 0.0))
+                try:
+                    cur_lm = abs(float(str(var_daily_lock_mins.get()).strip()))
+                except Exception:
+                    cur_lm = min_lm
+                if cur_lm + 1e-6 < min_lm:
+                    var_daily_lock_mins.set(f"{min_lm:g}")
+        finally:
+            _opt_waiver_guard["suppress"] = False
+            _tilt_cd_popup_guard["suppress"] = False
+        return True
+
+    def _is_weekly_snap_stressed(snap_d):
+        if not isinstance(snap_d, dict) or not snap_d.get("enabled"):
+            return False
+        return bool(
+            snap_d.get("weekly_breached_latched")
+            or snap_d.get("is_weekly_breach")
+            or snap_d.get("is_weekly_warn")
+            or (
+                not bool(snap_d.get("warn_enabled"))
+                and float(snap_d.get("wtd_net_pnl", 0.0) or 0.0) < -0.005
+            )
+        )
+
+    def _evaluate_weekly_loosening_stress(
+        cand_en, cand_mode, cand_max, cand_warn_en, cand_warn_loss, s_k=None
+    ):
+        """Checks whether a proposed weekly limit edit loosens or disables an
+        already-saved enabled Weekly Limit while WTD PnL is breached or in the
+        warning/red zone (`Option A` 5s cooldown trigger)."""
+        eff_sk = s_k or _get_pf_selected_session_key()
+        if not eff_sk:
+            return (False, None, None)
+        old_snap = get_live_weekly_status_snapshot(cfg=config, s_key=eff_sk)
+        if not old_snap.get("enabled"):
+            return (False, old_snap, None)
+        if not _is_weekly_snap_stressed(old_snap):
+            return (False, old_snap, None)
+        probe_cfg = dict(config)
+        probe_cfg["enable_weekly_loss_limit"] = bool(cand_en)
+        probe_cfg["weekly_loss_mode"] = _normalize_weekly_loss_mode(cand_mode)
+        probe_cfg["weekly_max_loss"] = abs(float(cand_max or 0.0))
+        probe_cfg["enable_weekly_warn"] = bool(cand_warn_en)
+        probe_cfg["weekly_warn_loss"] = abs(float(cand_warn_loss or 0.0))
+        new_snap = get_live_weekly_status_snapshot(cfg=probe_cfg, s_key=eff_sk)
+        if not bool(cand_en):
+            return (True, old_snap, new_snap)
+        old_stop = float(old_snap.get("stop_wtd_pnl", 0.0) or 0.0)
+        new_stop = float(new_snap.get("stop_wtd_pnl", 0.0) or 0.0)
+        if new_stop < (old_stop - 0.005):
+            return (True, old_snap, new_snap)
+        return (False, old_snap, new_snap)
+
+    def _prompt_loosen_weekly_limit_dialog(
+        parent_win, old_snap, new_snap, cand_en, *, context_mode="limit"
+    ):
+        hide_all_tooltips()
+        _stop_control_pulse()
+        host_w = parent_win if (parent_win is not None and parent_win.winfo_exists()) else pf
+        decision = {"ok": False}
+        cd_st = {"rem": 5, "after_id": None}
+        dlg = tk.Toplevel(host_w)
+        dlg.withdraw()
+        if os.path.exists(ICON_PATH):
+            try:
+                dlg.iconbitmap(ICON_PATH)
+            except Exception:
+                pass
+        apply_dark_title_bar(dlg)
+        dlg.title("PnL Enforcer — Loosen Weekly Loss Limit?")
+        dlg.config(bg="#0d1117", padx=24, pady=18)
+        dlg.resizable(False, False)
+        dlg.attributes("-topmost", True)
+        dlg.transient(host_w)
+
+        def _cancel_cd():
+            aid = cd_st.get("after_id")
+            if aid is not None:
+                cd_st["after_id"] = None
+                try:
+                    dlg.after_cancel(aid)
+                except Exception:
+                    pass
+
+        def _finish_dlg(ok_val):
+            _cancel_cd()
+            decision["ok"] = bool(ok_val)
+            try:
+                dlg.grab_release()
+            except Exception:
+                pass
+            try:
+                if dlg.winfo_exists():
+                    dlg.destroy()
+            except Exception:
+                pass
+            try:
+                if host_w.winfo_exists():
+                    host_w.lift()
+                    if host_w is not pf:
+                        host_w.grab_set()
+                    host_w.focus_force()
+            except Exception:
+                pass
+
+        def _on_keep(_ev=None):
+            _finish_dlg(False)
+
+        def _on_loosen(_ev=None):
+            if cd_st.get("rem", 0) > 0:
+                return
+            _finish_dlg(True)
+
+        dlg.protocol("WM_DELETE_WINDOW", _on_keep)
+        dlg.bind("<Escape>", _on_keep)
+        dlg.bind("<Return>", _on_keep)
+        dlg.bind(
+            "<Destroy>",
+            lambda ev: _cancel_cd() if getattr(ev, "widget", None) is dlg else None,
+            add="+",
+        )
+
+        wtd_str = format_dollar(old_snap.get("wtd_net_pnl", 0.0))
+        new_wtd_str = format_dollar((new_snap or {}).get("wtd_net_pnl", 0.0))
+        old_st_str = format_dollar(old_snap.get("stop_wtd_pnl", 0.0))
+        new_st_str = (
+            "OFF (Disabled)"
+            if not cand_en
+            else format_dollar((new_snap or {}).get("stop_wtd_pnl", 0.0))
+        )
+        old_dist_str = f"${float(old_snap.get('dist_to_weekly_stop', 0.0) or 0.0):,.2f}"
+        new_dist_str = f"${float((new_snap or {}).get('dist_to_weekly_stop', 0.0) or 0.0):,.2f}"
+        is_bf_ctx = str(context_mode or "limit") == "backfill"
+        was_breached = bool(
+            old_snap.get("weekly_breached_latched") or old_snap.get("is_weekly_breach")
+        )
+
+        hdr_r = tk.Frame(dlg, bg="#0d1117")
+        hdr_r.pack(fill="x", pady=(0, 6))
+        tk.Label(
+            hdr_r,
+            text=(
+                "⏸  QUICK CHECK — EXPAND WEEKLY ROOM VIA BACKFILL?"
+                if is_bf_ctx
+                else (
+                    "⏸  WEEKLY STOP BREACHED — LOOSEN WEEKLY LIMIT?"
+                    if was_breached
+                    else "⏸  QUICK CHECK — LOOSEN WEEKLY LIMIT MID-WEEK?"
+                )
+            ),
+            font=("Arial", 12, "bold"),
+            fg="#fbbf24" if not was_breached else "#f87171",
+            bg="#0d1117",
+            anchor="w",
+        ).pack(side="left")
+        tk.Label(
+            hdr_r,
+            text=f"WTD PnL: {wtd_str}",
+            font=("Arial", 8, "bold"),
+            fg="#fca5a5" if was_breached else "#fde68a",
+            bg="#311820" if was_breached else "#33220c",
+            padx=8,
+            pady=3,
+        ).pack(side="right", padx=(12, 0))
+
+        wb = tk.Frame(
+            dlg,
+            bg="#3b1d0c",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground="#f59e0b",
+            padx=14,
+            pady=10,
+        )
+        wb.pack(fill="x", pady=(0, 12))
+        tk.Label(
+            wb,
+            text="YOU SET THIS WEEKLY CAP WHEN YOUR HEAD WAS CLEAR",
+            font=("Arial", 10, "bold"),
+            fg="#fef3c7",
+            bg="#3b1d0c",
+            anchor="w",
+        ).pack(fill="x")
+        tk.Label(
+            wb,
+            text=(
+                f"Importing/adjusting prior days shifts WTD PnL from {wtd_str} → {new_wtd_str} (Weekly Stop: {old_st_str})\n"
+                "and expands your weekly drawdown room while already in drawdown. Take 5 seconds before confirming."
+                if is_bf_ctx
+                else f"Moving your Weekly Stop from {old_st_str} → {new_st_str} while WTD PnL is at {wtd_str}\n"
+                "opens the door to a multi-day drawdown spiral. Take 5 seconds before confirming."
+            ),
+            font=("Arial", 9, "bold"),
+            fg="#fde68a",
+            bg="#3b1d0c",
+            anchor="w",
+            justify="left",
+        ).pack(fill="x", pady=(3, 0))
+
+        card_o = tk.Frame(
+            dlg,
+            bg="#131922",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground="#243040",
+        )
+        card_o.pack(fill="x", pady=(0, 14))
+        NeonBarCanvas(
+            card_o, core_color="#f59e0b", card_bg="#131922", glow_on=True
+        ).pack(side="left", fill="y")
+        body = tk.Frame(card_o, bg="#131922", padx=16, pady=12)
+        body.pack(side="left", fill="both", expand=True)
+        tk.Label(
+            body,
+            text=(
+                f"• Current WTD PnL: {wtd_str} (Room: {old_dist_str})   →   After Import: {new_wtd_str} (Room: {new_dist_str})\n"
+                "• Permanence: Once saved, imported ledger days are permanently locked and cannot be edited or removed."
+                if is_bf_ctx
+                else f"• Current Weekly Stop: {old_st_str}   →   Proposed: {new_st_str}\n"
+                "• Tip: Want zero temptation to move weekly goalposts mid-week? Keep your limit and\n"
+                "  arm '🔒 Lock Until Monday 12:00 AM ET' inside Weekly Loss Limit settings."
+            ),
+            font=("Segoe UI", 9, "bold"),
+            fg="#cbd5e1",
+            bg="#131922",
+            anchor="w",
+            justify="left",
+        ).pack(fill="x")
+
+        btn_r = tk.Frame(dlg, bg="#0d1117")
+        btn_r.pack(fill="x")
+        make_stadium_button(
+            btn_r,
+            text="🔒 Keep Weekly Limit",
+            font=("Arial", 10, "bold"),
+            fill_color="#0d3b20",
+            fill_top_color="#14532d",
+            border_color="#10b981",
+            hover_fill="#114b29",
+            hover_fill_top="#196638",
+            hover_border="#34d399",
+            fg="#ffffff",
+            canvas_bg="#0d1117",
+            width=198,
+            height=34,
+            auto_width=False,
+            command=_on_keep,
+        ).pack(side="right", padx=(10, 0))
+
+        btn_loosen = make_stadium_button(
+            btn_r,
+            text="🔓 Loosen Anyway (5s)",
+            font=("Arial", 10, "bold"),
+            fill_color="#1e2228",
+            fill_top_color="#262a30",
+            border_color="#4b5563",
+            hover_fill="#92400e",
+            hover_fill_top="#b45309",
+            hover_border="#fbbf24",
+            fg="#94a3b8",
+            disabledforeground="#94a3b8",
+            canvas_bg="#0d1117",
+            width=206,
+            height=34,
+            auto_width=False,
+            state="disabled",
+            command=_on_loosen,
+        )
+        btn_loosen.pack(side="right")
+
+        def _tick_l():
+            cd_st["after_id"] = None
+            try:
+                if not dlg.winfo_exists() or not btn_loosen.winfo_exists():
+                    return
+                cd_st["rem"] = max(0, int(cd_st["rem"]) - 1)
+                if cd_st["rem"] > 0:
+                    btn_loosen.config(
+                        text=f"🔓 Loosen Anyway ({cd_st['rem']}s)",
+                        state="disabled",
+                    )
+                    cd_st["after_id"] = dlg.after(1000, _tick_l)
+                else:
+                    btn_loosen.config(
+                        text="🔓 Loosen Anyway",
+                        fill_color="#78350f",
+                        fill_top_color="#92400e",
+                        border_color="#f59e0b",
+                        fg="#fef3c7",
+                        state="normal",
+                    )
+            except Exception:
+                pass
+
+        dlg._loosen_refs = {
+            "tick": _tick_l,
+            "btn_loosen": btn_loosen,
+            "on_keep": _on_keep,
+        }
+        dlg.update_idletasks()
+        center_dialog_over_parent(dlg, parent=host_w)
+        dlg.deiconify()
+        dlg.grab_set()
+        dlg.focus_force()
+        cd_st["after_id"] = dlg.after(1000, _tick_l)
+        host_w.wait_window(dlg)
+        return bool(decision["ok"])
+
+    def _prompt_calm_weekly_breach_entry_dialog(
+        new_snap, auto_flat_armed, parent_win=None
+    ):
+        hide_all_tooltips()
+        _stop_control_pulse()
+        host_w = (
+            parent_win
+            if (parent_win is not None and parent_win.winfo_exists())
+            else pf
+        )
+        decision = {"ok": False}
+        dlg = tk.Toplevel(host_w)
+        dlg.withdraw()
+        if os.path.exists(ICON_PATH):
+            try:
+                dlg.iconbitmap(ICON_PATH)
+            except Exception:
+                pass
+        apply_dark_title_bar(dlg)
+        dlg.title("PnL Enforcer — Week-to-Date PnL Already Past Weekly Limit")
+        dlg.config(bg="#0d1117", padx=24, pady=18)
+        dlg.resizable(False, False)
+        dlg.attributes("-topmost", True)
+        dlg.transient(host_w)
+
+        def _finish_calm(ok_val):
+            decision["ok"] = bool(ok_val)
+            if host_w is pf:
+                _restore_pf_modal_focus(dlg)
+                return
+            try:
+                dlg.grab_release()
+            except Exception:
+                pass
+            try:
+                if dlg.winfo_exists():
+                    dlg.destroy()
+            except Exception:
+                pass
+            try:
+                if host_w.winfo_exists():
+                    host_w.lift()
+                    host_w.grab_set()
+                    host_w.focus_force()
+            except Exception:
+                pass
+
+        def _on_back(_ev=None):
+            _finish_calm(False)
+
+        def _on_proceed(_ev=None):
+            _finish_calm(True)
+
+        dlg.protocol("WM_DELETE_WINDOW", _on_back)
+        dlg.bind("<Escape>", _on_back)
+        dlg.bind("<Return>", _on_proceed)
+
+        wtd_s = format_dollar(new_snap.get("wtd_net_pnl", 0.0))
+        st_s = format_dollar(new_snap.get("stop_wtd_pnl", 0.0))
+
+        hdr_r = tk.Frame(dlg, bg="#0d1117")
+        hdr_r.pack(fill="x", pady=(0, 6))
+        tk.Label(
+            hdr_r,
+            text="🔒  WTD PnL IS ALREADY PAST THIS WEEKLY LIMIT",
+            font=("Arial", 12, "bold"),
+            fg="#7dd3fc",
+            bg="#0d1117",
+            anchor="w",
+        ).pack(side="left")
+        tk.Label(
+            hdr_r,
+            text="CALM PROTECTION · ZERO OS LOCK NOW",
+            font=("Arial", 8, "bold"),
+            fg="#bae6fd",
+            bg="#162231",
+            padx=8,
+            pady=3,
+        ).pack(side="right", padx=(12, 0))
+
+        card_o = tk.Frame(
+            dlg,
+            bg="#131922",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground="#243040",
+        )
+        card_o.pack(fill="x", pady=(4, 14))
+        NeonBarCanvas(
+            card_o, core_color="#38bdf8", card_bg="#131922", glow_on=True
+        ).pack(side="left", fill="y")
+        body = tk.Frame(card_o, bg="#131922", padx=16, pady=12)
+        body.pack(side="left", fill="both", expand=True)
+        act_line = (
+            "• Auto-Flatten is ON: open/new tracked daytrades will be calmly force-flattened until Monday 12:00 AM ET."
+            if auto_flat_armed
+            else "• Alarms Only / Auto-Flatten OFF: HUD will display Weekly Stop Breached in observation mode."
+        )
+        tk.Label(
+            body,
+            text=(
+                f"• Your Week-to-Date Net PnL ({wtd_s}) is already at or past {st_s}.\n"
+                f"{act_line}\n"
+                "• Calm Entry: Saving will NOT sound a siren or lock your Windows screen right now.\n"
+                "• Ignored Swing positions remain 100% untouched."
+            ),
+            font=("Segoe UI", 9, "bold"),
+            fg="#cbd5e1",
+            bg="#131922",
+            anchor="w",
+            justify="left",
+        ).pack(fill="x")
+
+        btn_r = tk.Frame(dlg, bg="#0d1117")
+        btn_r.pack(fill="x")
+        make_stadium_button(
+            btn_r,
+            text="Enter Calm Weekly Protection ✓",
+            font=("Arial", 10, "bold"),
+            fill_color="#0d3b20",
+            fill_top_color="#14532d",
+            border_color="#10b981",
+            hover_fill="#114b29",
+            hover_fill_top="#196638",
+            hover_border="#34d399",
+            fg="#ffffff",
+            canvas_bg="#0d1117",
+            width=252,
+            height=34,
+            auto_width=False,
+            command=_on_proceed,
+        ).pack(side="right", padx=(10, 0))
+        make_stadium_button(
+            btn_r,
+            text="Adjust Weekly Limit",
+            font=("Arial", 10, "bold"),
+            fill_color="#141820",
+            fill_top_color="#1c212b",
+            border_color="#475569",
+            hover_fill="#1e293b",
+            hover_border="#7dd3fc",
+            fg="#e2e8f0",
+            canvas_bg="#0d1117",
+            width=174,
+            height=34,
+            auto_width=False,
+            command=_on_back,
+        ).pack(side="right")
+
+        dlg.update_idletasks()
+        center_dialog_over_parent(dlg, parent=host_w)
+        dlg.deiconify()
+        dlg.grab_set()
+        dlg.focus_force()
+        host_w.wait_window(dlg)
+        return bool(decision["ok"])
+
     def _get_preset_target_dicts():
         base_src = config.get("user_defaults") or DEFAULT_CONFIG
         full_d = {}
@@ -40813,6 +48529,9 @@ def show_preflight_window(
             "enable_kill_webull": bool(var_kill_wb.get()),
             "enable_lock_os": bool(var_lock_os.get()),
             "daily_lock_mins": var_daily_lock_mins.get(),
+            "enable_weekly_loss_limit": bool(var_weekly_enable.get()),
+            "weekly_loss_mode": _normalize_weekly_loss_mode(var_weekly_mode.get()),
+            "enable_weekly_warn": bool(var_weekly_warn_on.get()),
             "reset_at_925": bool(var_reset925.get()),
             "ignore_preexisting_positions": bool(var_ignore_preexisting.get()),
             "enable_pm_warn_1": bool(var_pm_w1_on.get()),
@@ -40834,6 +48553,7 @@ def show_preflight_window(
             return False
         open_cd_lk = bool(tamper_lk and config.get("enable_open_cooldown", False))
         ao_lk = bool(tamper_lk and not config.get("alarms_only_mode", False))
+        _sk_pm, wk_comm_pm, wg_pm, lk_a_pm = _get_pf_commit_week_state()
         for k in PROFILE_RULE_KEYS:
             if tamper_lk and k in (
                 "enable_consec_loss_cooldown",
@@ -40847,6 +48567,33 @@ def show_preflight_window(
                 continue
             if ao_lk and k == "alarms_only_mode":
                 continue
+            if wk_comm_pm:
+                if k in (
+                    "enable_weekly_loss_limit",
+                    "weekly_loss_mode",
+                    "weekly_max_loss",
+                    "enable_weekly_warn",
+                    "weekly_warn_loss",
+                ):
+                    continue
+                if k == "alarms_only_mode" and not bool(
+                    lk_a_pm.get("alarms_only_allowed", True)
+                ):
+                    continue
+                if k == "enable_auto_flatten" and bool(
+                    lk_a_pm.get("auto_flatten", False)
+                ):
+                    continue
+                if k == "enable_kill_tos" and bool(lk_a_pm.get("kill_tos", False)):
+                    continue
+                if k == "enable_kill_webull" and bool(
+                    lk_a_pm.get("kill_wb", False)
+                ):
+                    continue
+                if k in ("enable_lock_os", "daily_lock_mins") and bool(
+                    lk_a_pm.get("lock_os", False)
+                ):
+                    continue
             pv = prof.get(k)
             uv = ui_prof.get(k)
             if isinstance(DEFAULT_CONFIG[k], bool):
@@ -40855,7 +48602,11 @@ def show_preflight_window(
             elif k in ("consec_loss_count", "max_trades_per_day"):
                 if int(pv) != int(uv):
                     return False
-            elif k in ("trading_window_start", "trading_window_end"):
+            elif k in (
+                "trading_window_start",
+                "trading_window_end",
+                "weekly_loss_mode",
+            ):
                 if str(pv) != str(uv):
                     return False
             elif k in dollar_keys:
@@ -40904,6 +48655,7 @@ def show_preflight_window(
                     if k in SIGNED_DOLLAR_KEYS
                     else round(abs(raw_v))
                 )
+            _sk_det, wk_comm_det, _, _ = _get_pf_commit_week_state()
             cmp_keys = [
                 k
                 for k in dollar_keys
@@ -40911,6 +48663,10 @@ def show_preflight_window(
                     tamper_lk
                     and k
                     in ("consec_loss_min_dollars", "consec_win_reset_dollars")
+                )
+                and not (
+                    wk_comm_det
+                    and k in ("weekly_max_loss", "weekly_warn_loss")
                 )
             ]
             if all(abs(curr_d[k] - full_d[k]) < 0.5 for k in cmp_keys):
@@ -41008,6 +48764,7 @@ def show_preflight_window(
                 ):
                     continue
                 dollar_vars[k].set(_fmt_ui_dollar(k, val))
+        _enforce_commit_week_ui_clamps()
         refresh_preset_buttons_highlight()
 
     def apply_half_risk_preset():
@@ -41102,6 +48859,11 @@ def show_preflight_window(
             var_kill_wb.set(bool(prof["enable_kill_webull"]))
             var_lock_os.set(bool(prof["enable_lock_os"]))
             var_daily_lock_mins.set(f"{float(prof['daily_lock_mins']):g}")
+            var_weekly_enable.set(bool(prof["enable_weekly_loss_limit"]))
+            var_weekly_mode.set(
+                _normalize_weekly_loss_mode(prof["weekly_loss_mode"])
+            )
+            var_weekly_warn_on.set(bool(prof["enable_weekly_warn"]))
             var_reset925.set(bool(prof["reset_at_925"]))
             if bool(var_ignore_preexisting.get()) != bool(
                 prof["ignore_preexisting_positions"]
@@ -41124,6 +48886,7 @@ def show_preflight_window(
                 ):
                     continue
                 dollar_vars[dk].set(_fmt_ui_dollar(dk, prof[dk]))
+            _enforce_commit_week_ui_clamps()
         finally:
             _ignore_prepos_guard["suppress"] = False
             _opt_waiver_guard["suppress"] = False
@@ -41177,6 +48940,16 @@ def show_preflight_window(
             parts.append(f"{format_trading_window_compact(sm, em)} ET")
         if p.get("enable_max_trades_per_day"):
             parts.append(f"Max {int(p['max_trades_per_day'])}T")
+        if p.get("enable_weekly_loss_limit"):
+            wk_m_s = (
+                "Wk Trail"
+                if _normalize_weekly_loss_mode(p.get("weekly_loss_mode"))
+                == "trailing"
+                else "Wk"
+            )
+            parts.append(
+                f"{wk_m_s} -${int(round(abs(float(p['weekly_max_loss'])))):,}"
+            )
         if p.get("alarms_only_mode"):
             parts.append("Alarms Only")
         return " · ".join(parts)
@@ -41784,6 +49557,8 @@ def show_preflight_window(
         "kill_tos": var_kill_tos,
         "kill_wb": var_kill_wb,
         "lock_os": var_lock_os,
+        "weekly_enable": var_weekly_enable,
+        "weekly_warn_on": var_weekly_warn_on,
         "reset925": var_reset925,
         "ignore_preexisting": var_ignore_preexisting,
         "confirm_quit_lockout": var_confirm_quit_lockout,
@@ -41835,6 +49610,7 @@ def show_preflight_window(
             "bools": bools,
             "nums": nums,
             "tw_strings": (raw_tws, raw_twe, _norm_tw_undo_pair(raw_tws, raw_twe)),
+            "weekly_mode": _normalize_weekly_loss_mode(var_weekly_mode.get()),
             "tts_voice": str(var_tts_voice.get()),
             "dollars": dollars,
             "hud_columns": list(selected_hud_columns),
@@ -41855,6 +49631,7 @@ def show_preflight_window(
         open_cd_lk = bool(tamper_lk and config.get("enable_open_cooldown", False))
         ao_lk = bool(tamper_lk and not config.get("alarms_only_mode", False))
         quit_chk_lk = _is_quit_confirm_tamper_locked()
+        _sk_u, wk_comm_u, wg_u, lk_a_u = _get_pf_commit_week_state()
 
         for k, b_val in cur["bools"].items():
             if tamper_lk and k == "tilt_cd":
@@ -41865,6 +49642,29 @@ def show_preflight_window(
                 continue
             if quit_chk_lk and k == "confirm_quit_lockout":
                 continue
+            if wk_comm_u:
+                if k == "weekly_enable":
+                    continue
+                if k == "weekly_warn_on" and bool(
+                    wg_u.get("locked_warn_enabled", False)
+                ):
+                    continue
+                if k == "alarms_only" and not bool(
+                    lk_a_u.get("alarms_only_allowed", True)
+                ):
+                    continue
+                if k == "flatten" and bool(lk_a_u.get("auto_flatten", False)):
+                    continue
+                if k == "flatten_options" and bool(
+                    lk_a_u.get("flatten_options", False)
+                ):
+                    continue
+                if k == "kill_tos" and bool(lk_a_u.get("kill_tos", False)):
+                    continue
+                if k == "kill_wb" and bool(lk_a_u.get("kill_wb", False)):
+                    continue
+                if k == "lock_os" and bool(lk_a_u.get("lock_os", False)):
+                    continue
             if b_val != snap["bools"].get(k):
                 return True
         for k, (_raw_v, norm_v) in cur["nums"].items():
@@ -41876,6 +49676,13 @@ def show_preflight_window(
                 return True
         if cur["tw_strings"][2] != snap["tw_strings"][2]:
             return True
+        if not (
+            wk_comm_u
+            and _normalize_weekly_loss_mode(wg_u.get("locked_mode", "net"))
+            == "trailing"
+        ):
+            if cur["weekly_mode"] != snap.get("weekly_mode", "net"):
+                return True
         if cur["tts_voice"] != snap["tts_voice"]:
             return True
         for k, (_raw_d, norm_d) in cur["dollars"].items():
@@ -41998,6 +49805,9 @@ def show_preflight_window(
                 v_obj.set(snap["nums"][k][0])
             var_tw_start.set(snap["tw_strings"][0])
             var_tw_end.set(snap["tw_strings"][1])
+            var_weekly_mode.set(
+                _normalize_weekly_loss_mode(snap.get("weekly_mode", "net"))
+            )
             var_tts_voice.set(snap["tts_voice"])
             selected_hud_columns.clear()
             selected_hud_columns.extend(snap["hud_columns"])
@@ -42011,6 +49821,7 @@ def show_preflight_window(
                 ):
                     continue
                 dollar_vars[k].set(snap["dollars"][k][0])
+            _enforce_commit_week_ui_clamps()
         finally:
             _ignore_prepos_guard["suppress"] = False
             _opt_waiver_guard["suppress"] = False
@@ -42142,6 +49953,26 @@ def show_preflight_window(
             _tilt_cd_popup_guard["suppress"] = False
         var_daily_lock_mins.set(
             f"{src.get('daily_lock_mins', DEFAULT_CONFIG['daily_lock_mins']):g}"
+        )
+        var_weekly_enable.set(
+            bool(
+                src.get(
+                    "enable_weekly_loss_limit",
+                    DEFAULT_CONFIG["enable_weekly_loss_limit"],
+                )
+            )
+        )
+        var_weekly_mode.set(
+            _normalize_weekly_loss_mode(
+                src.get("weekly_loss_mode", DEFAULT_CONFIG["weekly_loss_mode"])
+            )
+        )
+        var_weekly_warn_on.set(
+            bool(
+                src.get(
+                    "enable_weekly_warn", DEFAULT_CONFIG["enable_weekly_warn"]
+                )
+            )
         )
         var_reset925.set(
             src.get("reset_at_925", DEFAULT_CONFIG["reset_at_925"])
@@ -42369,6 +50200,11 @@ def show_preflight_window(
                 "enable_kill_webull": bool(var_kill_wb.get()),
                 "enable_lock_os": bool(var_lock_os.get()),
                 "daily_lock_mins": max(0.0, abs(float(var_daily_lock_mins.get()))),
+                "enable_weekly_loss_limit": bool(var_weekly_enable.get()),
+                "weekly_loss_mode": _normalize_weekly_loss_mode(
+                    var_weekly_mode.get()
+                ),
+                "enable_weekly_warn": bool(var_weekly_warn_on.get()),
                 "reset_at_925": bool(var_reset925.get()),
                 "ignore_preexisting_positions": bool(var_ignore_preexisting.get()),
                 "confirm_quit_during_lockout": (
@@ -42436,6 +50272,7 @@ def show_preflight_window(
         global daily_breach_settings_prompted, breach_visual_sim_active
         global consecutive_loop_exceptions
         global _pacing_window_end_swept_key, _pacing_prev_gates_clear
+        global pending_weekly_carry_entry, _pre_rezero_seg_snap
 
         _release_stale_pf_grab()
         if dry_run_lock_active or (
@@ -42743,6 +50580,11 @@ def show_preflight_window(
             new_cfg["daily_lock_mins"] = max(
                 0.0, abs(float(var_daily_lock_mins.get()))
             )
+            new_cfg["enable_weekly_loss_limit"] = bool(var_weekly_enable.get())
+            new_cfg["weekly_loss_mode"] = _normalize_weekly_loss_mode(
+                var_weekly_mode.get()
+            )
+            new_cfg["enable_weekly_warn"] = bool(var_weekly_warn_on.get())
             new_cfg["reset_at_925"] = bool(var_reset925.get())
             new_cfg["ignore_preexisting_positions"] = bool(
                 var_ignore_preexisting.get()
@@ -42820,6 +50662,121 @@ def show_preflight_window(
                 )
             new_cfg["signed_tier_stops"] = True
 
+            s_key_sl = get_session_key(chosen_b, active_adapter.account_id)
+            if new_cfg.get("enable_weekly_loss_limit", False):
+                if float(new_cfg.get("weekly_max_loss", 0.0) or 0.0) <= 0.0:
+                    hide_all_tooltips()
+                    messagebox.showerror(
+                        "Invalid Weekly Max Loss",
+                        "Weekly Max Loss ($) must be greater than $0 when Weekly Loss Limit is enabled.",
+                        parent=pf,
+                    )
+                    return
+                if new_cfg.get("enable_weekly_warn", False):
+                    wk_m_v = float(new_cfg["weekly_max_loss"])
+                    wk_w_v = float(new_cfg.get("weekly_warn_loss", 0.0) or 0.0)
+                    if wk_m_v <= 1.0 or wk_w_v <= 0.0:
+                        new_cfg["enable_weekly_warn"] = False
+                    elif wk_w_v >= wk_m_v:
+                        new_cfg["weekly_warn_loss"] = round(
+                            max(1.0, wk_m_v - 1.0), 2
+                        )
+
+            if s_key_sl and is_weekly_limit_committed(cfg=config, s_key=s_key_sl):
+                wp_sl = resolve_effective_weekly_params(new_cfg, s_key=s_key_sl)
+                new_cfg["enable_weekly_loss_limit"] = bool(wp_sl["enabled"])
+                new_cfg["weekly_max_loss"] = float(wp_sl["max_loss"])
+                new_cfg["weekly_loss_mode"] = str(wp_sl["mode"])
+                new_cfg["enable_weekly_warn"] = bool(wp_sl["warn_enabled"])
+                new_cfg["weekly_warn_loss"] = float(wp_sl["warn_loss"])
+                c_ao, c_af, c_kt, c_kw, c_lo, c_lm = (
+                    apply_commit_week_action_clamps(new_cfg, s_key=s_key_sl)
+                )
+                new_cfg["alarms_only_mode"] = bool(c_ao)
+                new_cfg["enable_auto_flatten"] = bool(c_af)
+                if bool(
+                    (wp_sl.get("locked_actions") or {}).get(
+                        "flatten_options", False
+                    )
+                ) and is_options_waiver_verified(new_cfg):
+                    new_cfg["enable_flatten_options"] = True
+                new_cfg["enable_kill_tos"] = bool(c_kt)
+                new_cfg["enable_kill_webull"] = bool(c_kw)
+                new_cfg["enable_lock_os"] = bool(c_lo)
+                new_cfg["daily_lock_mins"] = float(c_lm)
+
+            allow_clr_wk_keys = ()
+            if s_key_sl and not is_weekly_limit_committed(
+                cfg=config, s_key=s_key_sl
+            ):
+                needs_wk_l, old_wk_sl, new_wk_sl = (
+                    _evaluate_weekly_loosening_stress(
+                        new_cfg["enable_weekly_loss_limit"],
+                        new_cfg["weekly_loss_mode"],
+                        new_cfg["weekly_max_loss"],
+                        new_cfg["enable_weekly_warn"],
+                        new_cfg["weekly_warn_loss"],
+                        s_k=s_key_sl,
+                    )
+                )
+                cur_l_sig = (
+                    s_key_sl,
+                    bool(new_cfg["enable_weekly_loss_limit"]),
+                    str(new_cfg["weekly_loss_mode"]),
+                    round(float(new_cfg["weekly_max_loss"]), 2),
+                )
+                if needs_wk_l and _pf_weekly_loosen_ack.get("sig") != cur_l_sig:
+                    if not _prompt_loosen_weekly_limit_dialog(
+                        pf,
+                        old_wk_sl,
+                        new_wk_sl,
+                        new_cfg["enable_weekly_loss_limit"],
+                    ):
+                        return
+                    _pf_weekly_loosen_ack["sig"] = cur_l_sig
+                    log_event(
+                        "GUARDRAIL",
+                        f"[WEEKLY] User confirmed 5s mid-week Weekly Loss Limit loosening on "
+                        f"{_format_acct_mask_for_log(s_key_sl)}.",
+                    )
+                old_wg_sl = get_weekly_guard_entry(s_key_sl, cfg=config)
+                cur_wk_now_sl = get_week_start_str()
+                if old_wg_sl.get("breached_week_start") == cur_wk_now_sl:
+                    chk_wk_sl = get_live_weekly_status_snapshot(
+                        cfg=new_cfg, s_key=s_key_sl
+                    )
+                    if (not chk_wk_sl.get("enabled")) or (
+                        float(chk_wk_sl.get("wtd_net_pnl", 0.0) or 0.0)
+                        > float(chk_wk_sl.get("stop_wtd_pnl", 0.0) or 0.0)
+                        + 0.005
+                    ):
+                        update_weekly_guard_entry(
+                            s_key_sl,
+                            {"breached_week_start": ""},
+                            cfg=new_cfg,
+                            allow_clear_breach=True,
+                            persist=False,
+                        )
+                        if chosen_b == "DEMO":
+                            update_weekly_guard_entry(
+                                s_key_sl,
+                                {"breached_week_start": ""},
+                                allow_clear_breach=True,
+                                persist=False,
+                            )
+                        allow_clr_wk_keys = (s_key_sl,)
+                        if (
+                            str(active_breach_source or "").strip().upper()
+                            == "WEEKLY_CARRYOVER"
+                        ):
+                            is_locked_down = False
+                            active_breach_source = ""
+                        log_event(
+                            "GUARDRAIL",
+                            f"[WEEKLY] Cleared Weekly Breach latch on {_format_acct_mask_for_log(s_key_sl)} "
+                            f"after user loosened/disabled Weekly Loss Limit.",
+                        )
+
             t1_stop_chk = -abs(float(new_cfg["t1_max_loss"]))
             inv_warnings = []
             prev_tier_lbl = f"Tier 1 Starting Max Loss ({format_dollar(t1_stop_chk)})"
@@ -42860,6 +50817,55 @@ def show_preflight_window(
                 if go_back:
                     return
 
+            if s_key_sl:
+                post_wk_snap = get_live_weekly_status_snapshot(
+                    cfg=new_cfg, s_key=s_key_sl
+                )
+                cur_wk_sl = post_wk_snap.get("week_start") or get_week_start_str()
+                already_wk_latched = bool(
+                    get_weekly_guard_entry(s_key_sl, cfg=new_cfg).get(
+                        "breached_week_start"
+                    )
+                    == cur_wk_sl
+                )
+                if (
+                    post_wk_snap.get("enabled")
+                    and post_wk_snap.get("is_weekly_breach")
+                    and not already_wk_latched
+                    and not is_locked_down
+                ):
+                    af_armed_sl = bool(
+                        not new_cfg.get("alarms_only_mode", False)
+                        and new_cfg.get("enable_auto_flatten", False)
+                    )
+                    if not _prompt_calm_weekly_breach_entry_dialog(
+                        post_wk_snap, af_armed_sl
+                    ):
+                        return
+                    wk_calm_upd = {
+                        "breached_week_start": cur_wk_sl,
+                        "breach_pushed_week_start": cur_wk_sl,
+                        "warn_fired_week_start": cur_wk_sl,
+                    }
+                    update_weekly_guard_entry(
+                        s_key_sl, wk_calm_upd, cfg=new_cfg, persist=False
+                    )
+                    if chosen_b == "DEMO":
+                        update_weekly_guard_entry(
+                            s_key_sl, wk_calm_upd, persist=False
+                        )
+                    pending_weekly_carry_entry = s_key_sl
+                    is_locked_down = True
+                    active_breach_source = "WEEKLY_CARRYOVER"
+                    daily_breach_settings_prompted = True
+                    log_event(
+                        "GUARDRAIL",
+                        f"[WEEKLY] Calm Weekly Breach Carryover armed on save for "
+                        f"{_format_acct_mask_for_log(s_key_sl)} "
+                        f"(WTD={format_dollar(post_wk_snap.get('wtd_net_pnl', 0.0))} vs "
+                        f"Stop={format_dollar(post_wk_snap.get('stop_wtd_pnl', 0.0))}; zero OS lock).",
+                    )
+
             first_poll_of_launch = True
             if parent is None:
                 _launch_fee_drift_checked = False
@@ -42874,12 +50880,166 @@ def show_preflight_window(
                     active_adapter._filled_today_cache.clear()
 
             if var_reanchor.get() and not is_tilt_streak_tamper_locked():
+                s_key = get_session_key(chosen_b, active_adapter.account_id)
+                today_sl = get_today_str()
+                prov_snap = None
+                if (
+                    isinstance(_pre_rezero_seg_snap, dict)
+                    and _pre_rezero_seg_snap.get("s_key") == s_key
+                    and _pre_rezero_seg_snap.get("session_date") == today_sl
+                    and float(_pre_rezero_seg_snap.get("start_equity", 0.0) or 0.0)
+                    > 0.0
+                ):
+                    st_pv = float(_pre_rezero_seg_snap["start_equity"])
+                    lf_pv = float(
+                        _pre_rezero_seg_snap.get("last_flat_equity") or st_pv
+                    )
+                    prov_snap = {
+                        "seg_id": str(
+                            _pre_rezero_seg_snap.get("seg_id")
+                            or active_seg_id
+                            or _generate_segment_id()
+                        ),
+                        "realized_pnl": round(lf_pv - st_pv, 2),
+                        "flat_high_pnl": max(
+                            0.0,
+                            float(
+                                _pre_rezero_seg_snap.get(
+                                    "seg_flat_realized_high_pnl"
+                                )
+                                or 0.0
+                            ),
+                        ),
+                        "high_pnl": round(
+                            float(
+                                _pre_rezero_seg_snap.get("daily_max_equity")
+                                or st_pv
+                            )
+                            - st_pv,
+                            2,
+                        ),
+                        "low_pnl": round(
+                            float(
+                                _pre_rezero_seg_snap.get("daily_min_equity")
+                                or min(st_pv, lf_pv)
+                            )
+                            - st_pv,
+                            2,
+                        ),
+                        "wins": int(_pre_rezero_seg_snap.get("win_trades") or 0),
+                        "losses": int(
+                            _pre_rezero_seg_snap.get("loss_trades") or 0
+                        ),
+                    }
+                if prov_snap is None and s_key:
+                    svd_se = (
+                        config.get("account_sessions", {}).get(s_key)
+                        if isinstance(config.get("account_sessions"), dict)
+                        else None
+                    )
+                    if (
+                        isinstance(svd_se, dict)
+                        and svd_se.get("session_date") == today_sl
+                        and float(svd_se.get("start_equity") or 0.0) > 0.0
+                    ):
+                        st_pv = float(svd_se["start_equity"])
+                        lf_pv = float(svd_se.get("last_flat_equity") or st_pv)
+                        prov_snap = {
+                            "seg_id": str(
+                                svd_se.get("seg_id")
+                                or svd_se.get("active_seg_id")
+                                or active_seg_id
+                                or _generate_segment_id()
+                            ),
+                            "realized_pnl": round(lf_pv - st_pv, 2),
+                            "flat_high_pnl": max(
+                                0.0,
+                                float(
+                                    svd_se.get("seg_flat_realized_high_pnl")
+                                    or 0.0
+                                ),
+                            ),
+                            "high_pnl": round(
+                                float(svd_se.get("daily_max_equity") or st_pv)
+                                - st_pv,
+                                2,
+                            ),
+                            "low_pnl": round(
+                                float(
+                                    svd_se.get("daily_min_equity")
+                                    or min(st_pv, lf_pv)
+                                )
+                                - st_pv,
+                                2,
+                            ),
+                            "wins": int(svd_se.get("win_trades") or 0),
+                            "losses": int(svd_se.get("loss_trades") or 0),
+                        }
+                    elif (
+                        chosen_b == "DEMO"
+                        and active_session_date == today_sl
+                        and start_equity is not None
+                        and float(start_equity) > 0.0
+                    ):
+                        st_pv = float(start_equity)
+                        lf_pv = float(last_flat_equity or st_pv)
+                        prov_snap = {
+                            "seg_id": str(active_seg_id or _generate_segment_id()),
+                            "realized_pnl": round(lf_pv - st_pv, 2),
+                            "flat_high_pnl": max(
+                                0.0, float(seg_flat_realized_high_pnl or 0.0)
+                            ),
+                            "high_pnl": round(
+                                float(daily_max_equity or st_pv) - st_pv, 2
+                            ),
+                            "low_pnl": round(
+                                float(daily_min_equity or min(st_pv, lf_pv))
+                                - st_pv,
+                                2,
+                            ),
+                            "wins": int(win_trades or 0),
+                            "losses": int(loss_trades or 0),
+                        }
+                if prov_snap is not None and s_key:
+                    prov_sid = str(
+                        prov_snap.get("seg_id")
+                        or active_seg_id
+                        or _generate_segment_id()
+                    )
+                    if isinstance(_pre_rezero_seg_snap, dict):
+                        _pre_rezero_seg_snap["seg_id"] = prov_sid
+                    record_closed_rezero_segment(
+                        s_key=s_key,
+                        today_str=today_sl,
+                        seg_id=prov_sid,
+                        realized_pnl=float(prov_snap["realized_pnl"]),
+                        flat_high_pnl=float(prov_snap.get("flat_high_pnl", 0.0)),
+                        high_pnl=float(prov_snap.get("high_pnl", 0.0)),
+                        low_pnl=float(prov_snap.get("low_pnl", 0.0)),
+                        wins=int(prov_snap.get("wins", 0)),
+                        losses=int(prov_snap.get("losses", 0)),
+                        provisional=True,
+                    )
+                    sync_weekly_guard_checkpoint(
+                        s_key, today_str=today_sl, cfg=new_cfg, persist=False
+                    )
                 force_reanchor = True
                 _manual_reanchor_pending = True
                 pending_baseline_revert = None
                 pending_baseline_revert_done_today = False
-                is_locked_down = False
-                active_breach_source = ""
+                wk_still_latched_rz = bool(
+                    s_key
+                    and get_weekly_guard_entry(s_key, cfg=new_cfg).get(
+                        "breached_week_start"
+                    )
+                    == get_week_start_str()
+                )
+                is_locked_down = bool(wk_still_latched_rz)
+                active_breach_source = (
+                    "WEEKLY_CARRYOVER" if wk_still_latched_rz else ""
+                )
+                if wk_still_latched_rz and s_key:
+                    pending_weekly_carry_entry = s_key
                 last_breach_trigger_net_pnl = None
                 _breach_pin_rt_pending = False
                 _breach_pin_retired = False
@@ -42892,9 +51052,8 @@ def show_preflight_window(
                 _deferred_alarms.clear()
                 if active_adapter is not None:
                     active_adapter.invalidate_cached_snapshots()
-                s_key = get_session_key(chosen_b, active_adapter.account_id)
                 _pending_reanchor_curve_seed = (
-                    (s_key, get_today_str(), _export_pnl_curve_for_session(s_key, get_today_str()))
+                    (s_key, today_sl, _export_pnl_curve_for_session(s_key, today_sl))
                     if s_key
                     else None
                 )
@@ -42928,8 +51087,8 @@ def show_preflight_window(
                             + (" (Done for Today)." if pending_baseline_revert_done_today else "."),
                         )
                 if breach_visual_sim_active:
-                    old_st_pnl = describe_active_floor(config)[1]
-                    new_st_pnl = describe_active_floor(new_cfg)[1]
+                    old_st_pnl = describe_active_floor(config, s_key=s_key)[1]
+                    new_st_pnl = describe_active_floor(new_cfg, s_key=s_key)[1]
                     if (
                         new_st_pnl < old_st_pnl
                         or new_cfg.get("alarms_only_mode", False)
@@ -43003,11 +51162,20 @@ def show_preflight_window(
                     if last_flat_equity is not None
                     else start_equity
                 )
-                old_floor, _, _, _, _, _ = describe_active_floor(config)
+                old_floor, _, _, _, _, _ = describe_active_floor(
+                    config, s_key=s_key
+                )
                 new_floor, _, _, new_tier_short, _, _ = describe_active_floor(
-                    new_cfg
+                    new_cfg, s_key=s_key
                 )
                 was_ld = bool(is_locked_down)
+                wk_latched_sl = bool(
+                    s_key
+                    and get_weekly_guard_entry(s_key, cfg=new_cfg).get(
+                        "breached_week_start"
+                    )
+                    == get_week_start_str()
+                )
                 eff_check_eq = ref_eq
                 if (
                     was_ld
@@ -43024,7 +51192,8 @@ def show_preflight_window(
                         else trig_eq_v
                     )
                 keep_locked = bool(
-                    (
+                    wk_latched_sl
+                    or (
                         eff_check_eq is not None
                         and new_floor is not None
                         and eff_check_eq <= new_floor
@@ -43053,11 +51222,14 @@ def show_preflight_window(
                     is_locked_down = True
                     if not active_breach_source:
                         active_breach_source = (
-                            "OFF_SESSION" if parent is None else "LIVE"
+                            "WEEKLY_CARRYOVER"
+                            if wk_latched_sl
+                            else ("OFF_SESSION" if parent is None else "LIVE")
                         )
                     if (
                         (not was_ld)
                         and (not presync_save)
+                        and not wk_latched_sl
                         and last_breach_trigger_net_pnl is None
                         and ref_eq is not None
                         and start_equity is not None
@@ -43109,6 +51281,7 @@ def show_preflight_window(
                             " [prior bounce-fill lockout — widen stop or Re-Zero]"
                             if (
                                 last_breach_trigger_net_pnl is None
+                                and not wk_latched_sl
                                 and ref_eq is not None
                                 and new_floor is not None
                                 and ref_eq > new_floor
@@ -43206,7 +51379,13 @@ def show_preflight_window(
                 new_cfg["preflight_x"] = config["preflight_x"]
             if config.get("preflight_y") is not None:
                 new_cfg["preflight_y"] = config["preflight_y"]
-            save_config(new_cfg)
+            with _config_io_lock:
+                prev_clr_sl = _active_weekly_clear_ctx["keys"]
+                _active_weekly_clear_ctx["keys"] = tuple(allow_clr_wk_keys or ())
+                try:
+                    save_config(new_cfg)
+                finally:
+                    _active_weekly_clear_ctx["keys"] = prev_clr_sl
             log_event("CONFIG", format_config_summary(new_cfg))
             hud_refresh_failed_norm = False
             try:
@@ -43302,7 +51481,9 @@ def show_preflight_window(
         bar_color=None,
         expand=False,
         return_parts=False,
-        card_pady=8
+        card_pady=8,
+        compact_hdr=False,
+        outer_pady=3,
     ):
         core_c = bar_color or accent
         halo0 = tk.Frame(
@@ -43311,7 +51492,7 @@ def show_preflight_window(
             padx=1,
             pady=1
         )
-        halo0.pack(fill="both", expand=expand, pady=3)
+        halo0.pack(fill="both", expand=expand, pady=outer_pady)
         outer = tk.Frame(
             halo0,
             bg="#131922",
@@ -43354,9 +51535,11 @@ def show_preflight_window(
                 bg="#131922",
                 anchor="w"
             )
-            subtitle_lbl.pack(fill="x", pady=(1, 4))
+            subtitle_lbl.pack(fill="x", pady=(0, 2) if compact_hdr else (1, 4))
         card._subtitle_lbl = subtitle_lbl
-        tk.Frame(card, bg="#222d3d", height=1).pack(fill="x", pady=(0, 4))
+        tk.Frame(card, bg="#222d3d", height=1).pack(
+            fill="x", pady=(0, 2) if compact_hdr else (0, 4)
+        )
         if return_parts:
             return (
                 card,
@@ -43448,7 +51631,7 @@ def show_preflight_window(
         fg2="#dce4ee"
     ):
         row = tk.Frame(parent_w, bg="#131922")
-        row.pack(fill="x", pady=4)
+        row.pack(fill="x", pady=2 if _pf_compact_h else 4)
         row.columnconfigure(0, weight=1, uniform="dual_lbl")
         row.columnconfigure(1, weight=0, minsize=108)
         row.columnconfigure(2, weight=1, uniform="dual_lbl")
@@ -43518,7 +51701,9 @@ def show_preflight_window(
         "Stops single-trade blowups and rapid loss streaks without ending your trading day.",
         accent="#5dade2",
         bar_color="#38bdf8",
-        card_pady=11
+        card_pady=6 if _pf_compact_h else 11,
+        compact_hdr=_pf_compact_h,
+        outer_pady=2 if _pf_compact_h else 3,
     )
     c1_tamper_lbl = AlignedEmojiLabel(
         c1._hdr_row,
@@ -43552,7 +51737,7 @@ def show_preflight_window(
         ent_w._orig_rim = "#b93848"
 
     r_open1 = tk.Frame(c1, bg="#131922")
-    r_open1.pack(fill="x", pady=3)
+    r_open1.pack(fill="x", pady=1 if _pf_compact_h else 3)
     cb_open_flat = make_glass_checkbutton(
         r_open1,
         text="Enable Open PnL Auto-Flatten (Equities)",
@@ -43603,7 +51788,7 @@ def show_preflight_window(
         body_frame.columnconfigure(0, weight=1, minsize=635)
 
     r_tilt = tk.Frame(c1, bg="#131922")
-    r_tilt.pack(fill="x", pady=3)
+    r_tilt.pack(fill="x", pady=1 if _pf_compact_h else 3)
     cb_tilt_cd = make_glass_checkbutton(
         r_tilt,
         text="Consecutive Loss Cooldown",
@@ -44840,7 +53025,7 @@ def show_preflight_window(
         refresh_smart_dimming()
 
     r_open2 = tk.Frame(c1, bg="#131922")
-    r_open2.pack(fill="x", pady=3)
+    r_open2.pack(fill="x", pady=1 if _pf_compact_h else 3)
     cb_open_cd = make_glass_checkbutton(
         r_open2,
         text="Penalty Box OS Lock Cooldown",
@@ -45339,7 +53524,7 @@ def show_preflight_window(
         pf.wait_window(dlg)
 
     r_pacing = tk.Frame(c1, bg="#131922")
-    r_pacing.pack(fill="x", pady=(3, 1))
+    r_pacing.pack(fill="x", pady=(1, 0) if _pf_compact_h else (3, 1))
     lbl_session_pacing = tk.Label(
         r_pacing,
         text="Session Pacing (Window / Trade Cap):",
@@ -45398,10 +53583,12 @@ def show_preflight_window(
     c2 = make_card(
         left_col,
         "▶  2. DAILY STOP ACTIONS (Max Loss & Profit Lock)",
-        "Fires when Net PnL hits your active Max Loss or Profit Lock in Rulebook 4 or 5.",
+        "Fires when Net PnL hits your active Max Loss, Profit Lock, or Weekly Loss Cap.",
         accent="#f5b041",
         bar_color="#fbbf24",
-        card_pady=9
+        card_pady=5 if _pf_compact_h else 6,
+        compact_hdr=True,
+        outer_pady=2,
     )
     c2_tamper_lbl = AlignedEmojiLabel(
         c2._hdr_row,
@@ -45415,7 +53602,7 @@ def show_preflight_window(
     c2_tamper_lbl.pack(side="right", padx=(6, 0))
 
     r_day_top = tk.Frame(c2, bg="#131922")
-    r_day_top.pack(fill="x", pady=3)
+    r_day_top.pack(fill="x", pady=1)
     cb_day_flat = make_glass_checkbutton(
         r_day_top,
         text="Auto-Flatten Equities on Max Loss / Profit Stop",
@@ -45435,7 +53622,7 @@ def show_preflight_window(
     )
 
     r_opt_flat = tk.Frame(c2, bg="#131922")
-    r_opt_flat.pack(fill="x", pady=2)
+    r_opt_flat.pack(fill="x", pady=1)
     cb_opt_flat = make_glass_checkbutton(
         r_opt_flat,
         text="└─ Include Options in Auto-Flatten (BETA — RTH Market Orders)",
@@ -45484,7 +53671,7 @@ def show_preflight_window(
     var_flatten_options.trace_add("write", _on_toggle_flatten_options)
 
     r_kill = tk.Frame(c2, bg="#131922")
-    r_kill.pack(fill="x", pady=3)
+    r_kill.pack(fill="x", pady=1)
     lbl_kill = tk.Label(
         r_kill,
         text="Kill Apps (When Flat):",
@@ -45757,7 +53944,7 @@ def show_preflight_window(
     var_kill_wb.trace_add("write", _on_toggle_kill_wb)
 
     r_day_lock = tk.Frame(c2, bg="#131922")
-    r_day_lock.pack(fill="x", pady=3)
+    r_day_lock.pack(fill="x", pady=1)
     cb_lock_os = make_glass_checkbutton(
         r_day_lock,
         text="Lock Windows OS on Max Loss / Profit Stop",
@@ -45787,6 +53974,2315 @@ def show_preflight_window(
     attach_tooltip(lbl_daily_lock_mins, day_lock_tip)
     attach_tooltip(ent_daily_lock_mins, day_lock_tip)
 
+    def _get_ui_weekly_preview_snapshot(
+        cand_en=None, cand_mode=None, cand_max=None, cand_warn_en=None, cand_warn_loss=None
+    ):
+        s_k = _get_pf_selected_session_key()
+        probe = dict(config)
+        probe["enable_weekly_loss_limit"] = (
+            bool(var_weekly_enable.get()) if cand_en is None else bool(cand_en)
+        )
+        probe["weekly_loss_mode"] = _normalize_weekly_loss_mode(
+            var_weekly_mode.get() if cand_mode is None else cand_mode
+        )
+        try:
+            m_val = abs(
+                float(
+                    str(dollar_vars["weekly_max_loss"].get()).strip()
+                    if cand_max is None
+                    else cand_max
+                )
+            )
+        except Exception:
+            m_val = float(
+                config.get("weekly_max_loss", DEFAULT_CONFIG["weekly_max_loss"])
+            )
+        probe["weekly_max_loss"] = m_val
+        probe["enable_weekly_warn"] = (
+            bool(var_weekly_warn_on.get())
+            if cand_warn_en is None
+            else bool(cand_warn_en)
+        )
+        try:
+            w_val = abs(
+                float(
+                    str(dollar_vars["weekly_warn_loss"].get()).strip()
+                    if cand_warn_loss is None
+                    else cand_warn_loss
+                )
+            )
+        except Exception:
+            w_val = float(
+                config.get(
+                    "weekly_warn_loss", DEFAULT_CONFIG["weekly_warn_loss"]
+                )
+            )
+        probe["weekly_warn_loss"] = w_val
+        return get_live_weekly_status_snapshot(cfg=probe, s_key=s_k)
+
+    def _fmt_compact_wk_dollar(v):
+        fv = float(v or 0.0)
+        av = abs(fv)
+        sgn = "-" if fv < -0.005 else ("+" if fv > 0.005 else "")
+        if av < 0.005:
+            return "$0"
+        return f"{sgn}${int(round(av)):,}"
+
+    def _format_weekly_limit_pill_text(locked=False):
+        snap = _get_ui_weekly_preview_snapshot()
+        wk_comm = bool(snap.get("committed"))
+        pfx = "🔒 " if (locked or wk_comm) else ""
+        if not bool(snap.get("enabled")):
+            return f"{pfx}Weekly: OFF ▸"
+        wtd_s = _fmt_compact_wk_dollar(snap.get("wtd_net_pnl", 0.0))
+        st_s = _fmt_compact_wk_dollar(snap.get("stop_wtd_pnl", 0.0))
+        if snap.get("weekly_breached_latched") or snap.get("is_weekly_breach"):
+            return f"🚨 Wk BREACHED ({wtd_s}) ▸"
+        m_tag = " Trl" if snap.get("mode") == "trailing" else ""
+        return f"{pfx}Wk {wtd_s} / {st_s}{m_tag} ▸"
+
+    def _prompt_commit_week_confirm_dialog(
+        parent_dlg,
+        s_k,
+        wk_max,
+        wk_mode,
+        wk_w_en,
+        wk_w_loss,
+        from_unchecked=False,
+        locked_actions=None,
+    ):
+        hide_all_tooltips()
+        _stop_control_pulse()
+        host_w = (
+            parent_dlg
+            if (parent_dlg is not None and parent_dlg.winfo_exists())
+            else pf
+        )
+        decision = {"ok": False}
+        cd_st = {"rem": 5, "after_id": None}
+        unlock_info = get_next_monday_unlock_info()
+        is_demo_b = _is_demo_session_key(s_k)
+
+        dlg = tk.Toplevel(host_w)
+        dlg.withdraw()
+        if os.path.exists(ICON_PATH):
+            try:
+                dlg.iconbitmap(ICON_PATH)
+            except Exception:
+                pass
+        apply_dark_title_bar(dlg)
+        dlg.title("PnL Enforcer — Lock Weekly Loss Limit Until Monday 12:00 AM ET?")
+        dlg.config(bg="#0d1117", padx=24, pady=18)
+        dlg.resizable(False, False)
+        dlg.attributes("-topmost", True)
+        dlg.transient(host_w)
+
+        def _cancel_cd():
+            aid = cd_st.get("after_id")
+            if aid is not None:
+                cd_st["after_id"] = None
+                try:
+                    dlg.after_cancel(aid)
+                except Exception:
+                    pass
+
+        def _finish(ok_val):
+            _cancel_cd()
+            decision["ok"] = bool(ok_val)
+            try:
+                dlg.grab_release()
+            except Exception:
+                pass
+            try:
+                if dlg.winfo_exists():
+                    dlg.destroy()
+            except Exception:
+                pass
+            try:
+                if host_w.winfo_exists():
+                    host_w.lift()
+                    if host_w is not pf:
+                        host_w.grab_set()
+                    host_w.focus_force()
+            except Exception:
+                pass
+
+        dlg.protocol("WM_DELETE_WINDOW", lambda: _finish(False))
+        dlg.bind("<Escape>", lambda _e: _finish(False))
+        dlg.bind("<Return>", lambda _e: _finish(False))
+        dlg.bind(
+            "<Destroy>",
+            lambda ev: _cancel_cd() if getattr(ev, "widget", None) is dlg else None,
+            add="+",
+        )
+
+        hdr_r = tk.Frame(dlg, bg="#0d1117")
+        hdr_r.pack(fill="x", pady=(0, 6))
+        tk.Label(
+            hdr_r,
+            text=(
+                "🧪  DEMO REHEARSAL — LOCK WEEKLY LIMIT UNTIL MONDAY?"
+                if is_demo_b
+                else "🔒  LOCK WEEKLY LIMIT UNTIL MONDAY 12:00 AM ET?"
+            ),
+            font=("Arial", 12, "bold"),
+            fg="#c4b5fd" if is_demo_b else "#7dd3fc",
+            bg="#0d1117",
+            anchor="w",
+        ).pack(side="left")
+        tk.Label(
+            hdr_r,
+            text=f"UNLOCKS IN {unlock_info['remaining_str'].upper()}",
+            font=("Arial", 8, "bold"),
+            fg="#bae6fd",
+            bg="#162231",
+            padx=8,
+            pady=3,
+        ).pack(side="right", padx=(12, 0))
+
+        wb = tk.Frame(
+            dlg,
+            bg="#112233",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground="#38bdf8",
+            padx=14,
+            pady=10,
+        )
+        wb.pack(fill="x", pady=(0, 12))
+        tk.Label(
+            wb,
+            text=f"🔒  LOCKED UNTIL {unlock_info['monday_label'].upper()} ({unlock_info['remaining_str']} REMAINING)",
+            font=("Arial", 10, "bold"),
+            fg="#e0f2fe",
+            bg="#112233",
+            anchor="w",
+        ).pack(fill="x")
+        mode_desc = (
+            f"Trail Weekly Peak (-${wk_max:,.0f} cushion)"
+            if wk_mode == "trailing"
+            else f"Net From $0 (-${wk_max:,.0f} cap)"
+        )
+        tk.Label(
+            wb,
+            text=(
+                f"Freezes {mode_desc} on this account for the rest of the week so a rough session\n"
+                "can never tempt you into widening your weekly cap."
+            ),
+            font=("Arial", 9, "bold"),
+            fg="#bae6fd",
+            bg="#112233",
+            anchor="w",
+            justify="left",
+        ).pack(fill="x", pady=(3, 0))
+
+        card_o = tk.Frame(
+            dlg,
+            bg="#131922",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground="#243040",
+        )
+        card_o.pack(fill="x", pady=(0, 14))
+        NeonBarCanvas(
+            card_o, core_color="#38bdf8", card_bg="#131922", glow_on=True
+        ).pack(side="left", fill="y")
+        txt_b = tk.Text(
+            card_o,
+            width=80,
+            height=9,
+            bg="#131922",
+            fg="#cbd5e1",
+            font=("Segoe UI", 9, "bold"),
+            wrap="word",
+            bd=0,
+            highlightthickness=0,
+            padx=16,
+            pady=12,
+            cursor="arrow",
+        )
+        txt_b.pack(side="left", fill="both", expand=True)
+        txt_b.tag_configure(
+            "sec",
+            font=("Segoe UI", 10, "bold"),
+            foreground="#7dd3fc",
+            spacing1=2,
+            spacing3=3,
+        )
+        txt_b.tag_configure(
+            "norm",
+            font=("Segoe UI", 9, "bold"),
+            foreground="#cbd5e1",
+            lmargin1=8,
+            lmargin2=20,
+            spacing1=2,
+            spacing3=2,
+        )
+        txt_b.tag_configure(
+            "pill",
+            font=("Segoe UI", 9, "bold"),
+            foreground="#bae6fd",
+            background="#1a2636",
+        )
+        lk_d = locked_actions if isinstance(locked_actions, dict) else {}
+        frozen_parts = []
+        if not bool(lk_d.get("alarms_only_allowed", True)):
+            frozen_parts.append("Alarms Only: OFF")
+        if bool(lk_d.get("auto_flatten", False)):
+            frozen_parts.append("Daytrade Auto-Flatten")
+        if bool(lk_d.get("flatten_options", False)):
+            frozen_parts.append("Options Auto-Flatten")
+        if bool(lk_d.get("kill_tos", False)):
+            frozen_parts.append("Kill thinkorswim")
+        if bool(lk_d.get("kill_wb", False)):
+            frozen_parts.append("Kill Webull")
+        if bool(lk_d.get("lock_os", False)):
+            lm_v = max(0.0, float(lk_d.get("daily_lock_mins", 0.0) or 0.0))
+            frozen_parts.append(f"Lock Windows ({lm_v:g}m)")
+        spans = [
+            ("1. WHAT STAYS LOCKED UNTIL MONDAY 12:00 AM ET\n", ("sec",)),
+        ]
+        if from_unchecked:
+            spans.extend(
+                [
+                    ("• Automatically turns ON ", ("norm",)),
+                    (" Enable Weekly Loss Limit ", ("pill",)),
+                    (f" at {mode_desc} and saves immediately.\n", ("norm",)),
+                ]
+            )
+        spans.extend(
+            [
+                ("• Cannot uncheck Weekly Loss Limit or widen ", ("norm",)),
+                (f" -${wk_max:,.0f} ", ("pill",)),
+                (" (tightening smaller or switching Net → Trail stays allowed).\n", ("norm",)),
+            ]
+        )
+        if frozen_parts:
+            spans.append(
+                (
+                    f"• Freezes active Card 2 stop actions: {', '.join(frozen_parts)}.\n",
+                    ("norm",),
+                )
+            )
+        else:
+            spans.append(
+                (
+                    "• Card 2 is currently in Alarms Only / observation mode (tighter actions can still be enabled later).\n",
+                    ("norm",),
+                )
+            )
+        spans.extend(
+            [
+                ("2. ZERO BYPASSES — THIS WEEK ONLY\n", ("sec",)),
+                ("• ", ("norm",)),
+                (" Presets ", ("pill",)),
+                (", ", ("norm",)),
+                (" Restore Defaults ", ("pill",)),
+                (", ", ("norm",)),
+                (" ↺ Re-Zero Baseline ", ("pill",)),
+                (", version rollbacks, and restarts will NOT unlock this week.\n", ("norm",)),
+                ("• Quitting Enforcer requires a 10-second confirmation check. Never saved into ", ("norm",)),
+                (" Save as Default ", ("pill",)),
+                (" — next Monday starts fresh and unlocked.", ("norm",)),
+            ]
+        )
+        for s_t, s_g in spans:
+            txt_b.insert("end", s_t, s_g)
+        _autofit_readonly_text_box(txt_b, min_w=78, min_h=8)
+        txt_b.config(state="disabled")
+
+        btn_r = tk.Frame(dlg, bg="#0d1117")
+        btn_r.pack(fill="x")
+        make_stadium_button(
+            btn_r,
+            text="Cancel",
+            font=("Arial", 10, "bold"),
+            fill_color="#141820",
+            fill_top_color="#1c212b",
+            border_color="#475569",
+            hover_fill="#1e293b",
+            hover_border="#7dd3fc",
+            fg="#e2e8f0",
+            canvas_bg="#0d1117",
+            width=120,
+            height=34,
+            auto_width=False,
+            command=lambda: _finish(False),
+        ).pack(side="right", padx=(10, 0))
+
+        btn_arm = make_stadium_button(
+            btn_r,
+            text="🔒 Lock Until Monday (5s)",
+            font=("Arial", 10, "bold"),
+            fill_color="#1e2228",
+            fill_top_color="#262a30",
+            border_color="#4b5563",
+            hover_fill="#133047",
+            hover_fill_top="#1c4361",
+            hover_border="#7dd3fc",
+            fg="#94a3b8",
+            disabledforeground="#94a3b8",
+            canvas_bg="#0d1117",
+            width=242,
+            height=34,
+            auto_width=False,
+            state="disabled",
+            command=lambda: _finish(True) if cd_st.get("rem", 0) <= 0 else None,
+        )
+        btn_arm.pack(side="right")
+
+        def _tick_cw():
+            cd_st["after_id"] = None
+            try:
+                if not dlg.winfo_exists() or not btn_arm.winfo_exists():
+                    return
+                cd_st["rem"] = max(0, int(cd_st["rem"]) - 1)
+                if cd_st["rem"] > 0:
+                    btn_arm.config(
+                        text=f"🔒 Lock Until Monday ({cd_st['rem']}s)",
+                        state="disabled",
+                    )
+                    cd_st["after_id"] = dlg.after(1000, _tick_cw)
+                else:
+                    btn_arm.config(
+                        text="🔒 Confirm Lock Until Monday",
+                        fill_color="#0f2537",
+                        fill_top_color="#16354d",
+                        border_color="#38bdf8",
+                        fg="#ffffff",
+                        state="normal",
+                    )
+            except Exception:
+                pass
+
+        dlg._cw_refs = {"tick": _tick_cw, "cd_st": cd_st, "btn_arm": btn_arm}
+        dlg.update_idletasks()
+        center_dialog_over_parent(dlg, parent=host_w)
+        dlg.deiconify()
+        dlg.grab_set()
+        dlg.focus_force()
+        cd_st["after_id"] = dlg.after(1000, _tick_cw)
+        host_w.wait_window(dlg)
+        return bool(decision["ok"])
+
+    def open_weekly_limit_dialog():
+        hide_all_tooltips()
+        _stop_control_pulse()
+        if pf_timer_state.get("closing") or not pf.winfo_exists():
+            return
+        is_locked = is_in_trade_tamper_locked()
+        s_k_dlg, wk_comm_init, wg_init, _ = _get_pf_commit_week_state()
+        wk_comm_box = {"committed": bool(wk_comm_init), "wg": dict(wg_init)}
+
+        dlg = tk.Toplevel(pf)
+        dlg.withdraw()
+        if os.path.exists(ICON_PATH):
+            try:
+                dlg.iconbitmap(ICON_PATH)
+            except Exception:
+                pass
+        apply_dark_title_bar(dlg)
+        dlg.title("PnL Enforcer — Weekly Loss Limit (Mon–Fri Rolling Cap)")
+        dlg.configure(bg="#0d1117", padx=24, pady=18)
+        dlg.resizable(False, False)
+        dlg.attributes("-topmost", True)
+        dlg.transient(pf)
+
+        d_wk_on = tk.BooleanVar(value=bool(var_weekly_enable.get()))
+        d_wk_mode = tk.StringVar(
+            value=_normalize_weekly_loss_mode(var_weekly_mode.get())
+        )
+        d_wk_max = tk.StringVar(value=str(dollar_vars["weekly_max_loss"].get()))
+        d_wk_warn_on = tk.BooleanVar(value=bool(var_weekly_warn_on.get()))
+        d_wk_warn = tk.StringVar(
+            value=str(dollar_vars["weekly_warn_loss"].get())
+        )
+
+        def _on_cancel(_ev=None):
+            _restore_pf_modal_focus(dlg)
+
+        hdr_row = tk.Frame(dlg, bg="#0d1117")
+        hdr_row.pack(fill="x", pady=(0, 4))
+        tk.Label(
+            hdr_row,
+            text="▶  WEEKLY LOSS LIMIT  (MONDAY – FRIDAY ROLLING CAP)",
+            font=("Arial", 12, "bold"),
+            fg="#7dd3fc",
+            bg="#0d1117",
+            anchor="w",
+        ).pack(side="left")
+        lbl_hdr_badge = _make_emoji_header_label(
+            hdr_row,
+            text=(
+                "🔒 READ-ONLY (IN TRADE / COMMITTED)"
+                if is_locked
+                else (
+                    "🔒 LOCKED UNTIL MON 12:00 AM ET"
+                    if wk_comm_box["committed"]
+                    else "RESETS MONDAY 12:00 AM ET"
+                )
+            ),
+            font=("Arial", 8, "bold"),
+            fg="#fde68a" if is_locked else "#bae6fd",
+            bg="#3b260c" if is_locked else "#162231",
+            padx=8,
+            pady=3,
+        )
+        lbl_hdr_badge.pack(side="right", padx=(12, 0))
+
+        tk.Label(
+            dlg,
+            text="Caps total week-to-date drawdown across full trading days (preserving pre-Re-Zero results; Ignored swings have $0 impact):",
+            font=("Arial", 9, "bold"),
+            fg="#94a3b8",
+            bg="#0d1117",
+            anchor="w",
+        ).pack(fill="x", pady=(0, 10))
+
+        # --- Section 1: This Week's Daily Ledger Strip ---
+        led_outer = tk.Frame(
+            dlg,
+            bg="#131922",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground="#243040",
+        )
+        led_outer.pack(fill="x", pady=(0, 10))
+        NeonBarCanvas(
+            led_outer, core_color="#38bdf8", card_bg="#131922", glow_on=True
+        ).pack(side="left", fill="y")
+        led_card = tk.Frame(led_outer, bg="#131922", padx=16, pady=10)
+        led_card.pack(side="left", fill="both", expand=True)
+
+        init_snap = _get_ui_weekly_preview_snapshot()
+        led_hdr = tk.Frame(led_card, bg="#131922")
+        led_hdr.pack(fill="x", pady=(0, 6))
+        tk.Label(
+            led_hdr,
+            text="THIS WEEK'S DAILY RESULTS  (MONDAY 00:00 ET → PRESENT)",
+            font=("Arial", 9, "bold"),
+            fg="#7dd3fc",
+            bg="#131922",
+            anchor="w",
+        ).pack(side="left")
+
+        is_demo_bf = _is_demo_session_key(s_k_dlg)
+        btn_backfill_logs = make_stadium_button(
+            led_hdr,
+            text="📥 Backfill Past Logs...",
+            font=("Arial", 8, "bold"),
+            fill_color="#0f2537",
+            fill_top_color="#16354d",
+            border_color="#38bdf8",
+            hover_fill="#133047",
+            hover_fill_top="#1c4361",
+            hover_border="#7dd3fc",
+            fg="#bae6fd",
+            disabledforeground="#64748b",
+            canvas_bg="#131922",
+            width=164,
+            height=24,
+            pad_x=12,
+            auto_width=False,
+            state="disabled" if (is_locked or is_demo_bf) else "normal",
+        )
+        btn_backfill_logs.pack(side="right")
+        attach_tooltip(
+            btn_backfill_logs,
+            "Backfill Past Logs (One-Time Import · Immutable Once Saved):\n"
+            "• Scans ~/enforcer_logs/ (up to 90 days) for earlier trading days not yet in your ledger\n"
+            "  — fills in earlier weekdays right now AND prepares your ledger for Calendar View.\n"
+            "• Preserves Ignored Swing isolation and mid-day Re-Zero segments from your logs,\n"
+            "  and flags any day where next morning's opening balance drifted after Enforcer closed.\n"
+            "• You may adjust Net PnL ($) during import, but once saved, days are permanently locked.",
+        )
+
+        lbl_prev_wk = tk.Label(
+            led_hdr,
+            text="",
+            font=("Arial", 8, "bold"),
+            fg="#94a3b8",
+            bg="#131922",
+        )
+        lbl_prev_wk.pack(side="right", padx=(0, 10))
+
+        days_grid = tk.Frame(led_card, bg="#131922")
+        days_grid.pack(fill="x", pady=(0, 6))
+
+        def _render_wk_days_strip(snap_src=None):
+            cur_sn = (
+                snap_src
+                if isinstance(snap_src, dict)
+                else _get_ui_weekly_preview_snapshot(
+                    cand_en=d_wk_on.get(),
+                    cand_mode=d_wk_mode.get(),
+                    cand_max=d_wk_max.get(),
+                    cand_warn_en=d_wk_warn_on.get(),
+                    cand_warn_loss=d_wk_warn.get(),
+                )
+            )
+            try:
+                _cur_wk_d = datetime.strptime(
+                    str(cur_sn.get("week_start") or get_week_start_str())[:10],
+                    "%Y-%m-%d",
+                ).date()
+                _prev_mon_s = (_cur_wk_d - timedelta(days=7)).strftime("%Y-%m-%d")
+                _prev_sun_s = (_cur_wk_d - timedelta(days=1)).strftime("%Y-%m-%d")
+                _pw_days = [
+                    dv
+                    for dk, dv in (cur_sn.get("days_map") or {}).items()
+                    if isinstance(dv, dict)
+                    and _prev_mon_s <= str(dk)[:10] <= _prev_sun_s
+                ]
+            except Exception:
+                _pw_days = []
+            if _pw_days:
+                pw_net = _round_cents(
+                    sum(
+                        float(dv.get("true_realized_pnl", 0.0) or 0.0)
+                        for dv in _pw_days
+                    )
+                )
+                lbl_prev_wk.config(
+                    text=f"Last Week: {format_dollar(pw_net)} ({len(_pw_days)}d)",
+                    fg="#6ee7b7" if pw_net >= 0 else "#fca5a5",
+                )
+            else:
+                lbl_prev_wk.config(text="")
+
+            for ch_w in list(days_grid.winfo_children()):
+                try:
+                    ch_w.destroy()
+                except Exception:
+                    pass
+            wk_days = [
+                d
+                for d in (cur_sn.get("week_days") or [])
+                if int(d.get("weekday_idx", 0)) < 5 or bool(d.get("has_entry"))
+            ]
+            today_iso = str(cur_sn.get("today_str") or get_today_str())[:10]
+            for c_i, d_info in enumerate(wk_days):
+                days_grid.columnconfigure(c_i, weight=1, uniform="wk_day_col")
+                is_td = d_info.get("date") == today_iso
+                has_e = bool(d_info.get("has_entry"))
+                d_net = float(d_info.get("net_pnl", 0.0) or 0.0)
+                is_bf_day = str(d_info.get("source") or "") == "log_backfill"
+                cell_rim = "#38bdf8" if is_td else "#222d3d"
+                cell_bg = "#101c2b" if is_td else "#0e131a"
+                cell = tk.Frame(
+                    days_grid,
+                    bg=cell_bg,
+                    bd=0,
+                    highlightthickness=1,
+                    highlightbackground=cell_rim,
+                    padx=8,
+                    pady=5,
+                )
+                cell.grid(
+                    row=0,
+                    column=c_i,
+                    sticky="nsew",
+                    padx=(0 if c_i == 0 else 4, 0),
+                )
+                dt_short = str(d_info.get("date", ""))[5:].replace("-", "/")
+                lbl_cell_top = tk.Label(
+                    cell,
+                    text=f"{d_info.get('label', '')} {dt_short}" + (" •" if is_td else ""),
+                    font=("Arial", 8, "bold"),
+                    fg="#7dd3fc" if is_td else "#94a3b8",
+                    bg=cell_bg,
+                )
+                lbl_cell_top.pack()
+                if has_e:
+                    v_txt = _fmt_compact_wk_dollar(d_net)
+                    v_fg = (
+                        "#4ade80"
+                        if d_net > 0.005
+                        else ("#f87171" if d_net < -0.005 else "#cbd5e1")
+                    )
+                else:
+                    v_txt = "—"
+                    v_fg = "#475569"
+                lbl_cell_val = tk.Label(
+                    cell,
+                    text=v_txt,
+                    font=("Consolas", 10, "bold"),
+                    fg=v_fg,
+                    bg=cell_bg,
+                )
+                lbl_cell_val.pack(pady=(1, 0))
+                if has_e and not is_td:
+                    tip_txt = (
+                        f"{d_info.get('label', '')} {dt_short}: {format_dollar(d_net)}\n"
+                        + (
+                            "Imported from archived local daily log · Permanently locked."
+                            if is_bf_day
+                            else "Recorded live in Daily Ledger · Permanently locked."
+                        )
+                    )
+                    for w_t in (cell, lbl_cell_top, lbl_cell_val):
+                        attach_tooltip(w_t, tip_txt)
+
+        _render_wk_days_strip(init_snap)
+
+        lbl_live_summary = tk.Label(
+            led_card,
+            text="",
+            font=("Segoe UI", 9, "bold"),
+            fg="#cbd5e1",
+            bg="#131922",
+            anchor="w",
+        )
+        lbl_live_summary.pack(fill="x", pady=(2, 0))
+        tk.Label(
+            led_card,
+            text="Days Enforcer wasn't opened show —  ·  Use '📥 Backfill Past Logs...' to import prior logs (permanently locked once saved).",
+            font=("Arial", 8, "bold"),
+            fg="#64748b",
+            bg="#131922",
+            anchor="w",
+        ).pack(fill="x", pady=(2, 0))
+
+        # --- Section 2: Weekly Cap & Mode ---
+        cfg_outer = tk.Frame(
+            dlg,
+            bg="#131922",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground="#243040",
+        )
+        cfg_outer.pack(fill="x", pady=(0, 10))
+        NeonBarCanvas(
+            cfg_outer, core_color="#f59e0b", card_bg="#131922", glow_on=True
+        ).pack(side="left", fill="y")
+        cfg_card = tk.Frame(cfg_outer, bg="#131922", padx=16, pady=12)
+        cfg_card.pack(side="left", fill="both", expand=True)
+
+        top_en_row = tk.Frame(cfg_card, bg="#131922")
+        top_en_row.pack(fill="x")
+        cb_d_wk_en = make_glass_checkbutton(
+            top_en_row,
+            text="Enable Weekly Loss Limit",
+            variable=d_wk_on,
+            font=("Arial", 10, "bold"),
+            fg="#dce4ee",
+            bg="#131922",
+            anchor="w",
+        )
+        cb_d_wk_en.pack(side="left")
+
+        mode_seg_wrap = tk.Frame(top_en_row, bg="#131922")
+        mode_seg_wrap.pack(side="right")
+        tk.Label(
+            mode_seg_wrap,
+            text="Mode:",
+            font=("Arial", 9, "bold"),
+            fg="#97a7b9",
+            bg="#131922",
+        ).pack(side="left", padx=(0, 6))
+
+        def _set_wk_mode(m_val):
+            if is_locked:
+                return
+            if (
+                wk_comm_box["committed"]
+                and _normalize_weekly_loss_mode(
+                    wk_comm_box["wg"].get("locked_mode", "net")
+                )
+                == "trailing"
+                and m_val == "net"
+            ):
+                lbl_d_err.config(
+                    text="🔒 Mode is locked to 'Trail Weekly Peak' until Monday 12:00 AM ET.",
+                    fg="#fbbf24",
+                )
+                return
+            d_wk_mode.set(m_val)
+            _sync_wk_modal_ui()
+
+        btn_mode_net = make_stadium_button(
+            mode_seg_wrap,
+            text="Net From $0",
+            font=("Arial", 8, "bold"),
+            fill_color="#141820",
+            fill_top_color="#1c212b",
+            border_color="#2e3746",
+            hover_fill="#182230",
+            hover_border="#38bdf8",
+            fg="#cbd5e1",
+            canvas_bg="#131922",
+            width=112,
+            height=24,
+            pad_x=12,
+            auto_width=False,
+            command=lambda: _set_wk_mode("net"),
+        )
+        btn_mode_net.pack(side="left", padx=(0, 5))
+        btn_mode_trl = make_stadium_button(
+            mode_seg_wrap,
+            text="Trail Weekly Peak",
+            font=("Arial", 8, "bold"),
+            fill_color="#141820",
+            fill_top_color="#1c212b",
+            border_color="#2e3746",
+            hover_fill="#182230",
+            hover_border="#38bdf8",
+            fg="#cbd5e1",
+            canvas_bg="#131922",
+            width=136,
+            height=24,
+            pad_x=12,
+            auto_width=False,
+            command=lambda: _set_wk_mode("trailing"),
+        )
+        btn_mode_trl.pack(side="left")
+
+        lbl_mode_desc = tk.Label(
+            cfg_card,
+            text="",
+            font=("Arial", 8, "bold"),
+            fg="#94a3b8",
+            bg="#131922",
+            anchor="w",
+        )
+        lbl_mode_desc.pack(fill="x", padx=(22, 0), pady=(5, 8))
+
+        inp_r1 = tk.Frame(cfg_card, bg="#131922")
+        inp_r1.pack(fill="x", pady=3)
+        lbl_d_wk_max = tk.Label(
+            inp_r1,
+            text="Weekly Max Loss ($):",
+            font=("Arial", 10, "bold"),
+            fg="#f26d6d",
+            bg="#131922",
+            anchor="w",
+        )
+        lbl_d_wk_max.pack(side="left")
+        ent_d_wk_max = tk.Entry(
+            inp_r1,
+            textvariable=d_wk_max,
+            font=("Consolas", 11, "bold"),
+            width=9,
+            bg="#2e151e",
+            fg="#ffffff",
+            disabledbackground="#11161e",
+            disabledforeground="#64748b",
+            insertbackground="#f1f5f9",
+            justify="center",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground="#b93848",
+            highlightcolor="#f87171",
+        )
+        ent_d_wk_max._orig_rim = "#b93848"
+        ent_d_wk_max.pack(side="right")
+        _attach_numeric_entry_behavior(ent_d_wk_max, d_wk_max, mode="loss_float")
+
+        inp_r2 = tk.Frame(cfg_card, bg="#131922")
+        inp_r2.pack(fill="x", pady=3)
+        cb_d_wk_warn = make_glass_checkbutton(
+            inp_r2,
+            text="Early Weekly Warning Siren ($):",
+            variable=d_wk_warn_on,
+            font=("Arial", 10, "bold"),
+            fg="#dce4ee",
+            bg="#131922",
+            anchor="w",
+        )
+        cb_d_wk_warn.pack(side="left")
+        ent_d_wk_warn = tk.Entry(
+            inp_r2,
+            textvariable=d_wk_warn,
+            font=("Consolas", 11, "bold"),
+            width=9,
+            bg="#24141a",
+            fg="#f8e4e7",
+            disabledbackground="#11161e",
+            disabledforeground="#64748b",
+            insertbackground="#f1f5f9",
+            justify="center",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground="#632d3b",
+            highlightcolor="#f43f5e",
+        )
+        ent_d_wk_warn._orig_rim = "#632d3b"
+        ent_d_wk_warn.pack(side="right")
+        _attach_numeric_entry_behavior(
+            ent_d_wk_warn, d_wk_warn, mode="loss_float"
+        )
+
+        tk.Frame(cfg_card, bg="#222d3d", height=1).pack(fill="x", pady=(8, 8))
+        lk_row = tk.Frame(cfg_card, bg="#131922")
+        lk_row.pack(fill="x")
+        lbl_cw_info = tk.Label(
+            lk_row,
+            text="",
+            font=("Arial", 8, "bold"),
+            fg="#94a3b8",
+            bg="#131922",
+            anchor="w",
+            justify="left",
+        )
+        lbl_cw_info.pack(side="left", fill="x", expand=True, padx=(0, 10))
+
+        def _parse_modal_wk_inputs(require_positive_max=False):
+            eff_en = bool(d_wk_on.get()) or bool(require_positive_max)
+            raw_m = str(d_wk_max.get()).strip()
+            try:
+                m_f = abs(float(raw_m))
+                if not math.isfinite(m_f):
+                    raise ValueError("nan")
+            except Exception:
+                if require_positive_max and not bool(d_wk_on.get()):
+                    d_wk_on.set(True)
+                ent_d_wk_max.config(highlightbackground="#f43f5e")
+                lbl_d_err.config(
+                    text="Enter a valid dollar amount for Weekly Max Loss ($) (e.g. -3000).",
+                    fg="#f87171",
+                )
+                return None
+            if eff_en and m_f <= 0.0:
+                if require_positive_max and not bool(d_wk_on.get()):
+                    d_wk_on.set(True)
+                ent_d_wk_max.config(highlightbackground="#f43f5e")
+                lbl_d_err.config(
+                    text="Weekly Max Loss ($) must be greater than $0 when enabled.",
+                    fg="#f87171",
+                )
+                return None
+            raw_w = str(d_wk_warn.get()).strip()
+            try:
+                w_f = abs(float(raw_w)) if raw_w else 0.0
+                if not math.isfinite(w_f):
+                    raise ValueError("nan")
+            except Exception:
+                if eff_en and bool(d_wk_warn_on.get()):
+                    if require_positive_max and not bool(d_wk_on.get()):
+                        d_wk_on.set(True)
+                    ent_d_wk_warn.config(highlightbackground="#f43f5e")
+                    lbl_d_err.config(
+                        text="Enter a valid dollar amount for Early Weekly Warning ($).",
+                        fg="#f87171",
+                    )
+                    return None
+                w_f = abs(
+                    float(
+                        config.get(
+                            "weekly_warn_loss",
+                            DEFAULT_CONFIG["weekly_warn_loss"],
+                        )
+                    )
+                )
+            if eff_en and bool(d_wk_warn_on.get()):
+                if w_f <= 0.0 or w_f >= m_f:
+                    if require_positive_max and not bool(d_wk_on.get()):
+                        d_wk_on.set(True)
+                    ent_d_wk_warn.config(highlightbackground="#f43f5e")
+                    lbl_d_err.config(
+                        text=f"Early Weekly Warning ($) must be between -$1 and -${m_f:,.0f} (smaller than Max Loss).",
+                        fg="#f87171",
+                    )
+                    return None
+            return (
+                bool(d_wk_on.get()),
+                _normalize_weekly_loss_mode(d_wk_mode.get()),
+                round(m_f, 2),
+                bool(d_wk_warn_on.get()),
+                round(w_f, 2),
+            )
+
+        def _on_click_commit_week():
+            global is_locked_down, active_breach_source
+            global daily_breach_settings_prompted, pending_weekly_carry_entry
+            if is_locked or wk_comm_box["committed"] or not s_k_dlg:
+                return
+            was_unchecked = not bool(d_wk_on.get())
+            parsed = _parse_modal_wk_inputs(require_positive_max=True)
+            if parsed is None:
+                return
+            _p_en, p_mode, p_max, p_w_en, p_w_loss = parsed
+            try:
+                cur_lm_cw = max(
+                    0.0, abs(float(str(var_daily_lock_mins.get()).strip()))
+                )
+            except Exception:
+                cur_lm_cw = max(0.0, float(config.get("daily_lock_mins", 15.0)))
+            lk_actions_payload = {
+                "alarms_only_allowed": bool(var_alarms_only.get()),
+                "auto_flatten": bool(var_flatten.get()),
+                "flatten_options": bool(
+                    var_flatten_options.get()
+                    and is_options_waiver_verified(config)
+                ),
+                "kill_tos": bool(var_kill_tos.get()),
+                "kill_wb": bool(var_kill_wb.get()),
+                "lock_os": bool(var_lock_os.get()),
+                "daily_lock_mins": round(cur_lm_cw, 2),
+            }
+            af_armed_cw = bool(
+                not lk_actions_payload["alarms_only_allowed"]
+                and lk_actions_payload["auto_flatten"]
+            )
+            live_ad_sk_cw = (
+                get_session_key(
+                    getattr(active_adapter, "name", ""),
+                    getattr(active_adapter, "account_id", ""),
+                )
+                if (
+                    active_adapter is not None
+                    and getattr(active_adapter, "account_id", "")
+                )
+                else ""
+            )
+            is_live_hud_acct_cw = bool(
+                parent is not None
+                and live_ad_sk_cw
+                and str(s_k_dlg) == str(live_ad_sk_cw)
+            )
+            cur_wk_s = get_week_start_str()
+            cand_snap_pre = _get_ui_weekly_preview_snapshot(
+                cand_en=True,
+                cand_mode=p_mode,
+                cand_max=p_max,
+                cand_warn_en=p_w_en,
+                cand_warn_loss=p_w_loss,
+            )
+            already_latched_pre = (
+                get_weekly_guard_entry(s_k_dlg, cfg=config).get(
+                    "breached_week_start"
+                )
+                == cur_wk_s
+            )
+            calm_ack_cw = False
+            if (
+                cand_snap_pre.get("is_weekly_breach")
+                and not already_latched_pre
+                and not (is_live_hud_acct_cw and is_locked_down)
+            ):
+                if not _prompt_calm_weekly_breach_entry_dialog(
+                    cand_snap_pre, af_armed_cw, parent_win=dlg
+                ):
+                    return
+                calm_ack_cw = True
+
+            if not _prompt_commit_week_confirm_dialog(
+                dlg,
+                s_k_dlg,
+                p_max,
+                p_mode,
+                p_w_en,
+                p_w_loss,
+                from_unchecked=was_unchecked,
+                locked_actions=lk_actions_payload,
+            ):
+                return
+
+            cur_wk_s = get_week_start_str()
+            cand_snap_post = _get_ui_weekly_preview_snapshot(
+                cand_en=True,
+                cand_mode=p_mode,
+                cand_max=p_max,
+                cand_warn_en=p_w_en,
+                cand_warn_loss=p_w_loss,
+            )
+            already_latched_post = (
+                get_weekly_guard_entry(s_k_dlg, cfg=config).get(
+                    "breached_week_start"
+                )
+                == cur_wk_s
+            )
+            needs_calm_arm = bool(
+                cand_snap_post.get("is_weekly_breach")
+                and not already_latched_post
+            )
+            if (
+                needs_calm_arm
+                and not calm_ack_cw
+                and not (is_live_hud_acct_cw and is_locked_down)
+            ):
+                if not _prompt_calm_weekly_breach_entry_dialog(
+                    cand_snap_post, af_armed_cw, parent_win=dlg
+                ):
+                    return
+                calm_ack_cw = True
+
+            now_et_s = get_eastern_now().strftime("%Y-%m-%d %H:%M:%S ET")
+            cw_upd = {
+                "locked_week_start": cur_wk_s,
+                "locked_at_et": now_et_s,
+                "locked_max_loss": float(p_max),
+                "locked_mode": str(p_mode),
+                "locked_warn_enabled": bool(p_w_en),
+                "locked_warn_loss": float(p_w_loss),
+                "locked_actions": lk_actions_payload,
+            }
+            if needs_calm_arm:
+                cw_upd["breached_week_start"] = cur_wk_s
+                cw_upd["breach_pushed_week_start"] = cur_wk_s
+                cw_upd["warn_fired_week_start"] = cur_wk_s
+                cw_upd["breach_trigger_wtd_pnl"] = _round_cents(
+                    float(cand_snap_post.get("wtd_net_pnl", 0.0) or 0.0)
+                )
+
+            d_wk_on.set(True)
+            var_weekly_enable.set(True)
+            var_weekly_mode.set(p_mode)
+            dollar_vars["weekly_max_loss"].set(
+                _fmt_ui_dollar("weekly_max_loss", p_max)
+            )
+            var_weekly_warn_on.set(bool(p_w_en))
+            dollar_vars["weekly_warn_loss"].set(
+                _fmt_ui_dollar("weekly_warn_loss", p_w_loss)
+            )
+
+            is_demo_cw = _is_demo_session_key(s_k_dlg)
+            if needs_calm_arm and is_live_hud_acct_cw and not is_locked_down:
+                is_locked_down = True
+                active_breach_source = (
+                    "DONE_RESTORE" if done_for_today else "WEEKLY_CARRYOVER"
+                )
+                daily_breach_settings_prompted = True
+
+            if is_demo_cw:
+                update_weekly_guard_entry(s_k_dlg, cw_upd, persist=False)
+            else:
+                with _config_io_lock:
+                    config["enable_weekly_loss_limit"] = True
+                    config["weekly_loss_mode"] = p_mode
+                    config["weekly_max_loss"] = float(p_max)
+                    config["enable_weekly_warn"] = bool(p_w_en)
+                    config["weekly_warn_loss"] = float(p_w_loss)
+                    if not lk_actions_payload["alarms_only_allowed"]:
+                        config["alarms_only_mode"] = False
+                    if lk_actions_payload["auto_flatten"]:
+                        config["enable_auto_flatten"] = True
+                    if lk_actions_payload[
+                        "flatten_options"
+                    ] and is_options_waiver_verified(config):
+                        config["enable_flatten_options"] = True
+                    if lk_actions_payload["kill_tos"]:
+                        config["enable_kill_tos"] = True
+                    if lk_actions_payload["kill_wb"]:
+                        config["enable_kill_webull"] = True
+                    if lk_actions_payload["lock_os"]:
+                        config["enable_lock_os"] = True
+                        config["daily_lock_mins"] = max(
+                            float(config.get("daily_lock_mins", 0.0) or 0.0),
+                            float(lk_actions_payload["daily_lock_mins"]),
+                        )
+                    update_weekly_guard_entry(
+                        s_k_dlg, cw_upd, cfg=config, persist=True
+                    )
+
+            if needs_calm_arm and is_live_hud_acct_cw:
+                pending_weekly_carry_entry = s_k_dlg
+                _wake_data_loop()
+                log_event(
+                    "GUARDRAIL",
+                    f"[WEEKLY] Calm Weekly Breach Carryover armed on Commit Week for "
+                    f"{_format_acct_mask_for_log(s_k_dlg)} "
+                    f"(WTD={format_dollar(cand_snap_post.get('wtd_net_pnl', 0.0))} vs "
+                    f"Stop={format_dollar(cand_snap_post.get('stop_wtd_pnl', 0.0))}; zero OS lock).",
+                )
+
+            wk_comm_box["committed"] = True
+            wk_comm_box["wg"] = get_weekly_guard_entry(s_k_dlg, cfg=config)
+            _enforce_commit_week_ui_clamps()
+
+            if (
+                not is_demo_cw
+                and _pf_undo_snapshot.get("ready")
+                and isinstance(_pf_undo_snapshot.get("data"), dict)
+            ):
+                fresh_u = _collect_pf_undo_state()
+                u_data = _pf_undo_snapshot["data"]
+                u_data["bools"]["weekly_enable"] = True
+                u_data["bools"]["weekly_warn_on"] = bool(p_w_en)
+                u_data["weekly_mode"] = str(p_mode)
+                u_data["dollars"]["weekly_max_loss"] = fresh_u["dollars"][
+                    "weekly_max_loss"
+                ]
+                u_data["dollars"]["weekly_warn_loss"] = fresh_u["dollars"][
+                    "weekly_warn_loss"
+                ]
+                if not lk_actions_payload["alarms_only_allowed"]:
+                    u_data["bools"]["alarms_only"] = False
+                if lk_actions_payload["auto_flatten"]:
+                    u_data["bools"]["flatten"] = True
+                if lk_actions_payload["flatten_options"]:
+                    u_data["bools"]["flatten_options"] = True
+                if lk_actions_payload["kill_tos"]:
+                    u_data["bools"]["kill_tos"] = True
+                if lk_actions_payload["kill_wb"]:
+                    u_data["bools"]["kill_wb"] = True
+                if lk_actions_payload["lock_os"]:
+                    u_data["bools"]["lock_os"] = True
+                    u_data["nums"]["daily_lock_mins"] = fresh_u["nums"][
+                        "daily_lock_mins"
+                    ]
+
+            u_inf = get_next_monday_unlock_info()
+            log_event(
+                "GUARDRAIL",
+                f"[WEEKLY] Commit Week activated on {_format_acct_mask_for_log(s_k_dlg)} "
+                f"(MaxLoss=-${p_max:,.2f}, Mode={p_mode}, Unlocks={u_inf['monday_label']}).",
+            )
+            _refresh_weekly_limit_pill()
+            refresh_preset_buttons_highlight()
+            refresh_smart_dimming()
+            _refresh_undo_edits_btn()
+            _render_card3_telemetry_live(force=True)
+            if default_status_lbl is not None:
+                default_status_lbl.config(
+                    text=(
+                        f"🧪 Demo Weekly Limit (-${p_max:,.0f}) locked for rehearsal until {u_inf['monday_label']}."
+                        if is_demo_cw
+                        else f"🔒 Weekly Loss Limit (-${p_max:,.0f}) locked until {u_inf['monday_label']} ({u_inf['remaining_str']} remaining)."
+                    ),
+                    fg="#c4b5fd" if is_demo_cw else "#4ade80",
+                )
+            _restore_pf_modal_focus(dlg)
+
+        btn_commit_week = make_stadium_button(
+            lk_row,
+            text="🔒 Lock Until Mon 12:00 AM ET...",
+            font=("Arial", 8, "bold"),
+            fill_color="#0f2537",
+            fill_top_color="#16354d",
+            border_color="#38bdf8",
+            hover_fill="#133047",
+            hover_fill_top="#1c4361",
+            hover_border="#7dd3fc",
+            fg="#e0f2fe",
+            canvas_bg="#131922",
+            width=216,
+            height=26,
+            pad_x=14,
+            auto_width=False,
+            command=_on_click_commit_week,
+        )
+        btn_commit_week.pack(side="right")
+
+        lbl_d_err = tk.Label(
+            dlg,
+            text="",
+            font=("Arial", 9, "bold"),
+            fg="#f87171",
+            bg="#0d1117",
+            anchor="w",
+        )
+        lbl_d_err.pack(fill="x", pady=(0, 8))
+
+        def _sync_wk_modal_ui(*_):
+            m_cur = _normalize_weekly_loss_mode(d_wk_mode.get())
+            if m_cur == "trailing":
+                lbl_mode_desc.config(
+                    text="Starts at -Weekly Max Loss ($) and trails behind your highest flat-confirmed banked WTD profit (ignores open wicks)."
+                )
+                btn_mode_trl.config(
+                    fill_color="#0f2537",
+                    fill_top_color="#16354d",
+                    border_color="#38bdf8",
+                    fg="#e0f2fe",
+                )
+                btn_mode_net.config(
+                    fill_color="#141820",
+                    fill_top_color="#1c212b",
+                    border_color="#2e3746",
+                    fg="#94a3b8",
+                )
+            else:
+                lbl_mode_desc.config(
+                    text="Fixed weekly floor from Monday $0.00 — triggers Card 2 Stop Actions if WTD Net PnL hits -Weekly Max Loss ($)."
+                )
+                btn_mode_net.config(
+                    fill_color="#0f2537",
+                    fill_top_color="#16354d",
+                    border_color="#38bdf8",
+                    fg="#e0f2fe",
+                )
+                btn_mode_trl.config(
+                    fill_color="#141820",
+                    fill_top_color="#1c212b",
+                    border_color="#2e3746",
+                    fg="#94a3b8",
+                )
+            snap_m = _get_ui_weekly_preview_snapshot(
+                cand_en=d_wk_on.get(),
+                cand_mode=m_cur,
+                cand_max=d_wk_max.get(),
+                cand_warn_en=d_wk_warn_on.get(),
+                cand_warn_loss=d_wk_warn.get(),
+            )
+            wtd_m = format_dollar(snap_m.get("wtd_net_pnl", 0.0))
+            if bool(d_wk_on.get()):
+                st_m = format_dollar(snap_m.get("stop_wtd_pnl", 0.0))
+                pk_part = (
+                    f"  ·  Banked Peak: {format_dollar(snap_m.get('banked_wtd_peak', 0.0))}"
+                    if m_cur == "trailing"
+                    else ""
+                )
+                if snap_m.get("weekly_breached_latched") or snap_m.get(
+                    "is_weekly_breach"
+                ):
+                    st_tail = "  ·  🚨 BREACHED"
+                else:
+                    st_tail = f"  ·  Cushion: ${float(snap_m.get('dist_to_weekly_stop', 0.0) or 0.0):,.2f}"
+                lbl_live_summary.config(
+                    text=f"WTD Net PnL: {wtd_m}{pk_part}  ·  Active Weekly Stop: {st_m}{st_tail}"
+                )
+            else:
+                lbl_live_summary.config(
+                    text=f"WTD Net PnL: {wtd_m}  ·  Weekly Loss Limit: OFF (Daily Ledger still records daily totals)"
+                )
+
+            u_inf = get_next_monday_unlock_info()
+            is_demo_m = _is_demo_session_key(s_k_dlg)
+            if wk_comm_box["committed"]:
+                lk_mx = abs(
+                    float(wk_comm_box["wg"].get("locked_max_loss", 0.0) or 0.0)
+                )
+                lbl_cw_info.config(
+                    text=f"🔒 Weekly Limit locked (<= -${lk_mx:,.0f}) until {u_inf['monday_label']} ({u_inf['remaining_str']} left).\n"
+                    "You can still tighten your dollar cap smaller mid-week.",
+                    fg="#7dd3fc",
+                )
+                btn_commit_week.config(
+                    text="🔒 Locked Until Mon ✓",
+                    fill_color="#0f2537",
+                    fill_top_color="#16354d",
+                    border_color="#38bdf8",
+                    fg="#bae6fd",
+                    disabledforeground="#bae6fd",
+                    state="disabled",
+                )
+            else:
+                lbl_cw_info.config(
+                    text="Optional anti-tamper lock: freezes Weekly Limit & Card 2 actions until Monday 12:00 AM ET\n"
+                    "(never saved into defaults or custom profiles).",
+                    fg="#94a3b8",
+                )
+                btn_commit_week.config(
+                    text=(
+                        "🧪 Lock Until Mon (Demo)..."
+                        if is_demo_m
+                        else "🔒 Lock Until Mon 12:00 AM ET..."
+                    ),
+                    state="disabled" if is_locked else "normal",
+                )
+
+            if is_locked:
+                cb_d_wk_en.config(state="disabled")
+                ent_d_wk_max.config(state="disabled")
+                cb_d_wk_warn.config(state="disabled")
+                ent_d_wk_warn.config(state="disabled")
+                btn_mode_net.config(state="disabled")
+                btn_mode_trl.config(state="disabled")
+                return
+
+            wk_en = bool(d_wk_on.get())
+            if wk_comm_box["committed"]:
+                cb_d_wk_en.config(state="disabled", disabledforeground="#fde68a")
+            else:
+                cb_d_wk_en.config(state="normal")
+            ent_d_wk_max.config(state="normal" if wk_en else "disabled")
+            lbl_d_wk_max.config(fg="#f26d6d" if wk_en else "#526070")
+            if wk_comm_box["committed"] and bool(
+                wk_comm_box["wg"].get("locked_warn_enabled", False)
+            ):
+                cb_d_wk_warn.config(
+                    state="disabled" if wk_en else "disabled",
+                    disabledforeground="#fde68a",
+                )
+            else:
+                cb_d_wk_warn.config(
+                    state="normal" if wk_en else "disabled",
+                    fg="#dce4ee" if (wk_en and d_wk_warn_on.get()) else "#526070",
+                )
+            ent_d_wk_warn.config(
+                state="normal"
+                if (wk_en and bool(d_wk_warn_on.get()))
+                else "disabled"
+            )
+
+        for _tr_w in (d_wk_on, d_wk_mode, d_wk_max, d_wk_warn_on, d_wk_warn):
+            _tr_w.trace_add("write", _sync_wk_modal_ui)
+        _sync_wk_modal_ui()
+
+        def _open_backfill_logs_modal(_sync_test_mode=False):
+            if is_locked or is_demo_bf or not dlg.winfo_exists():
+                return None
+            hide_all_tooltips()
+            _stop_control_pulse()
+
+            bf_dlg = tk.Toplevel(dlg)
+            bf_dlg.withdraw()
+            if os.path.exists(ICON_PATH):
+                try:
+                    bf_dlg.iconbitmap(ICON_PATH)
+                except Exception:
+                    pass
+            apply_dark_title_bar(bf_dlg)
+            bf_dlg.title("PnL Enforcer — Backfill Past Daily Logs (One-Time Import)")
+            bf_dlg.configure(bg="#0d1117", padx=24, pady=18)
+            bf_dlg.resizable(False, False)
+            bf_dlg.attributes("-topmost", True)
+            bf_dlg.transient(dlg)
+
+            bf_state = {
+                "scope": "week",
+                "scan_res": None,
+                "row_models": [],
+                "cur_wk_bundle_var": tk.BooleanVar(value=True),
+                "closed": False,
+                "poll_after_id": None,
+            }
+
+            def _cancel_bf_scan_poll():
+                aid = bf_state.get("poll_after_id")
+                if aid is not None:
+                    bf_state["poll_after_id"] = None
+                    try:
+                        bf_dlg.after_cancel(aid)
+                    except Exception:
+                        pass
+
+            def _close_bf_dlg(_ev=None):
+                bf_state["closed"] = True
+                _cancel_bf_scan_poll()
+                hide_all_tooltips()
+                try:
+                    bf_dlg.grab_release()
+                except Exception:
+                    pass
+                try:
+                    if bf_dlg.winfo_exists():
+                        bf_dlg.destroy()
+                except Exception:
+                    pass
+                try:
+                    if dlg.winfo_exists():
+                        dlg.lift()
+                        dlg.grab_set()
+                        dlg.focus_force()
+                except Exception:
+                    pass
+
+            bf_dlg.protocol("WM_DELETE_WINDOW", _close_bf_dlg)
+            bf_dlg.bind("<Escape>", _close_bf_dlg)
+            bf_dlg.bind(
+                "<Destroy>",
+                lambda ev: _cancel_bf_scan_poll()
+                if getattr(ev, "widget", None) is bf_dlg
+                else None,
+                add="+",
+            )
+
+            bf_hdr = tk.Frame(bf_dlg, bg="#0d1117")
+            bf_hdr.pack(fill="x", pady=(0, 4))
+            tk.Label(
+                bf_hdr,
+                text="▶  BACKFILL PAST LOGS INTO DAILY LEDGER",
+                font=("Arial", 12, "bold"),
+                fg="#7dd3fc",
+                bg="#0d1117",
+                anchor="w",
+            ).pack(side="left")
+            lbl_bf_locked_badge = _make_emoji_header_label(
+                bf_hdr,
+                text="🔒 IMMUTABLE ONCE SAVED",
+                font=("Arial", 8, "bold"),
+                fg="#bae6fd",
+                bg="#162231",
+                padx=8,
+                pady=3,
+            )
+            lbl_bf_locked_badge.pack(side="right", padx=(12, 0))
+
+            tk.Label(
+                bf_dlg,
+                text="Imports swing-neutralized sessions from ~/enforcer_logs/ (90-day archive) for Weekly PnL & upcoming Calendar View:",
+                font=("Arial", 9, "bold"),
+                fg="#94a3b8",
+                bg="#0d1117",
+                anchor="w",
+            ).pack(fill="x", pady=(0, 8))
+
+            scope_bar = tk.Frame(bf_dlg, bg="#0d1117")
+            scope_bar.pack(fill="x", pady=(0, 8))
+            tk.Label(
+                scope_bar,
+                text="Import Scope:",
+                font=("Arial", 9, "bold"),
+                fg="#97a7b9",
+                bg="#0d1117",
+            ).pack(side="left", padx=(0, 8))
+
+            btn_sc_week = make_stadium_button(
+                scope_bar,
+                text="This Week (Mon–Present)",
+                font=("Arial", 8, "bold"),
+                fill_color="#0f2537",
+                fill_top_color="#16354d",
+                border_color="#38bdf8",
+                fg="#e0f2fe",
+                canvas_bg="#0d1117",
+                width=168,
+                height=24,
+                pad_x=12,
+                auto_width=False,
+            )
+            btn_sc_week.pack(side="left", padx=(0, 6))
+
+            btn_sc_all = make_stadium_button(
+                scope_bar,
+                text="All Archived Logs (90d · Calendar)",
+                font=("Arial", 8, "bold"),
+                fill_color="#141820",
+                fill_top_color="#1c212b",
+                border_color="#2e3746",
+                fg="#94a3b8",
+                canvas_bg="#0d1117",
+                width=214,
+                height=24,
+                pad_x=12,
+                auto_width=False,
+            )
+            btn_sc_all.pack(side="left")
+
+            friendly_bf_acct, _ = resolve_friendly_account_display(
+                s_k_dlg, cfg=config, privacy_mode=bool(var_privacy_mode.get())
+            )
+            lbl_bf_acct = tk.Label(
+                scope_bar,
+                text=f"Account: {friendly_bf_acct}",
+                font=("Arial", 8, "bold"),
+                fg="#94a3b8",
+                bg="#0d1117",
+            )
+            lbl_bf_acct.pack(side="right")
+
+            tbl_outer = tk.Frame(
+                bf_dlg,
+                bg="#131922",
+                bd=0,
+                highlightthickness=1,
+                highlightbackground="#243040",
+            )
+            tbl_outer.pack(fill="x", pady=(0, 8))
+            NeonBarCanvas(
+                tbl_outer, core_color="#38bdf8", card_bg="#131922", glow_on=True
+            ).pack(side="left", fill="y")
+            tbl_card = tk.Frame(tbl_outer, bg="#131922", padx=14, pady=10)
+            tbl_card.pack(side="left", fill="both", expand=True)
+
+            rows_host = tk.Frame(tbl_card, bg="#131922")
+            rows_host.pack(fill="x")
+            tk.Label(
+                rows_host,
+                text="⏳ Scanning ~/enforcer_logs/ for unsaved trading days...",
+                font=("Segoe UI", 9, "bold"),
+                fg="#7dd3fc",
+                bg="#131922",
+                pady=18,
+            ).pack(fill="x")
+
+            prev_box = tk.Frame(
+                bf_dlg,
+                bg="#101823",
+                bd=0,
+                highlightthickness=1,
+                highlightbackground="#223044",
+                padx=14,
+                pady=8,
+            )
+            prev_box.pack(fill="x", pady=(0, 6))
+            lbl_bf_preview = tk.Label(
+                prev_box,
+                text="After Import Preview: scanning logs...",
+                font=("Segoe UI", 9, "bold"),
+                fg="#cbd5e1",
+                bg="#101823",
+                anchor="w",
+            )
+            lbl_bf_preview.pack(fill="x")
+            tk.Label(
+                prev_box,
+                text="🔒 One-time edit window: adjust Net PnL ($) above only if Enforcer closed early. Saved days are permanently locked.",
+                font=("Arial", 8, "bold"),
+                fg="#64748b",
+                bg="#101823",
+                anchor="w",
+            ).pack(fill="x", pady=(2, 0))
+
+            lbl_bf_err = tk.Label(
+                bf_dlg,
+                text="",
+                font=("Arial", 9, "bold"),
+                fg="#f87171",
+                bg="#0d1117",
+                anchor="w",
+                justify="left",
+            )
+            lbl_bf_err.pack(fill="x", pady=(0, 8))
+
+            bf_btn_row = tk.Frame(bf_dlg, bg="#0d1117")
+            bf_btn_row.pack(fill="x")
+            btn_bf_save = make_stadium_button(
+                bf_btn_row,
+                text="Save Imported Days ✓",
+                font=("Arial", 9, "bold"),
+                fill_color="#0d3b20",
+                fill_top_color="#14532d",
+                border_color="#10b981",
+                hover_fill="#114b29",
+                hover_fill_top="#196638",
+                hover_border="#34d399",
+                fg="#ffffff",
+                disabledforeground="#64748b",
+                canvas_bg="#0d1117",
+                width=176,
+                height=32,
+                auto_width=False,
+                state="disabled",
+            )
+            btn_bf_save.pack(side="right", padx=(8, 0))
+            make_stadium_button(
+                bf_btn_row,
+                text="Cancel",
+                font=("Arial", 9, "bold"),
+                fill_color="#141820",
+                fill_top_color="#1c212b",
+                border_color="#2e3746",
+                hover_fill="#1e293b",
+                hover_border="#475569",
+                fg="#94a3b8",
+                canvas_bg="#0d1117",
+                width=96,
+                height=32,
+                auto_width=False,
+                command=_close_bf_dlg,
+            ).pack(side="right")
+
+            def _parse_signed_entry_val(s_raw):
+                txt = str(s_raw or "").strip().replace("$", "").replace(",", "")
+                if not txt or txt in ("+", "-", ".", "+.", "-."):
+                    return None
+                try:
+                    fv = float(txt)
+                    if not math.isfinite(fv) or abs(fv) > 10_000_000.0:
+                        return None
+                    return _round_cents(fv)
+                except Exception:
+                    return None
+
+            def _collect_visible_selected(strict=False):
+                vis_sc = bf_state["scope"]
+                sel = []
+                for rm in bf_state["row_models"]:
+                    cand = rm["cand"]
+                    if vis_sc == "week" and not cand.get("is_current_week"):
+                        continue
+                    if not bool(rm["inc_var"].get()):
+                        continue
+                    pv = _parse_signed_entry_val(rm["pnl_var"].get())
+                    if pv is None:
+                        if strict:
+                            rm["entry"].config(highlightbackground="#f43f5e")
+                            return (
+                                None,
+                                f"Enter a valid signed dollar amount for {cand['date']} (e.g. -420.50 or +310.00).",
+                            )
+                        pv = _round_cents(float(cand.get("parsed_net_pnl", 0.0) or 0.0))
+                    else:
+                        rm["entry"].config(highlightbackground="#2e3b4e")
+                    sel.append((cand, pv))
+                return (sel, "")
+
+            def _refresh_bf_preview(*_):
+                if bf_state["closed"] or not bf_dlg.winfo_exists():
+                    return
+                lbl_bf_err.config(text="")
+                sel_pairs, _ = _collect_visible_selected(strict=False)
+                ov_map = build_backfill_overlay_days(sel_pairs or [])
+                probe_c = dict(config)
+                probe_c["enable_weekly_loss_limit"] = bool(d_wk_on.get())
+                probe_c["weekly_loss_mode"] = _normalize_weekly_loss_mode(
+                    d_wk_mode.get()
+                )
+                try:
+                    probe_c["weekly_max_loss"] = abs(float(str(d_wk_max.get()).strip()))
+                except Exception:
+                    pass
+                probe_c["enable_weekly_warn"] = bool(d_wk_warn_on.get())
+                try:
+                    probe_c["weekly_warn_loss"] = abs(float(str(d_wk_warn.get()).strip()))
+                except Exception:
+                    pass
+                proj = get_live_weekly_status_snapshot(
+                    cfg=probe_c, s_key=s_k_dlg, overlay_days=ov_map
+                )
+                n_sel = len(sel_pairs or [])
+                wtd_p = format_dollar(proj.get("wtd_net_pnl", 0.0))
+                if bool(d_wk_on.get()):
+                    st_p = format_dollar(proj.get("stop_wtd_pnl", 0.0))
+                    if proj.get("weekly_breached_latched") or proj.get(
+                        "is_weekly_breach"
+                    ):
+                        tail_p = "  ·  🚨 PAST WEEKLY STOP (calm Force-Flatten)"
+                        fg_p = "#fca5a5"
+                    else:
+                        tail_p = f"  ·  Room: ${float(proj.get('dist_to_weekly_stop', 0.0) or 0.0):,.2f}"
+                        fg_p = "#cbd5e1"
+                    lbl_bf_preview.config(
+                        text=f"Selected: {n_sel} day(s)  ·  After Import WTD: {wtd_p}  ·  Weekly Stop: {st_p}{tail_p}",
+                        fg=fg_p,
+                    )
+                else:
+                    lbl_bf_preview.config(
+                        text=f"Selected: {n_sel} day(s)  ·  After Import WTD Net PnL: {wtd_p}  (Weekly Limit currently OFF)",
+                        fg="#cbd5e1",
+                    )
+                btn_bf_save.config(state="normal" if n_sel > 0 else "disabled")
+
+            def _rebuild_rows_ui():
+                if bf_state["closed"] or not bf_dlg.winfo_exists():
+                    return
+                hide_all_tooltips()
+                sc_mode = bf_state["scope"]
+                if sc_mode == "week":
+                    btn_sc_week.config(
+                        fill_color="#0f2537",
+                        fill_top_color="#16354d",
+                        border_color="#38bdf8",
+                        fg="#e0f2fe",
+                    )
+                    btn_sc_all.config(
+                        fill_color="#141820",
+                        fill_top_color="#1c212b",
+                        border_color="#2e3746",
+                        fg="#94a3b8",
+                    )
+                else:
+                    btn_sc_all.config(
+                        fill_color="#0f2537",
+                        fill_top_color="#16354d",
+                        border_color="#38bdf8",
+                        fg="#e0f2fe",
+                    )
+                    btn_sc_week.config(
+                        fill_color="#141820",
+                        fill_top_color="#1c212b",
+                        border_color="#2e3746",
+                        fg="#94a3b8",
+                    )
+
+                for cw in list(rows_host.winfo_children()):
+                    try:
+                        cw.destroy()
+                    except Exception:
+                        pass
+
+                vis_models = [
+                    rm
+                    for rm in bf_state["row_models"]
+                    if sc_mode == "all" or rm["cand"].get("is_current_week")
+                ]
+                if not vis_models:
+                    empty_msg = (
+                        "✓ All logged days from this week are already saved & locked in your ledger.\n"
+                        "Switch to 'All Archived Logs (90d · Calendar)' above to check older weeks."
+                        if (sc_mode == "week" and len(bf_state["row_models"]) > 0)
+                        else "✓ No unsaved historical trading logs found in ~/enforcer_logs/ for this account."
+                    )
+                    tk.Label(
+                        rows_host,
+                        text=empty_msg,
+                        font=("Segoe UI", 9, "bold"),
+                        fg="#94a3b8",
+                        bg="#131922",
+                        justify="left",
+                        anchor="w",
+                        pady=12,
+                    ).pack(fill="x")
+                    _refresh_bf_preview()
+                    return
+
+                col_hdr = tk.Frame(rows_host, bg="#131922")
+                col_hdr.pack(fill="x", pady=(0, 4))
+                tk.Label(
+                    col_hdr,
+                    text="IMPORT   DATE & SESSION SUMMARY",
+                    font=("Arial", 8, "bold"),
+                    fg="#7dd3fc",
+                    bg="#131922",
+                    anchor="w",
+                ).pack(side="left")
+                tk.Label(
+                    col_hdr,
+                    text="NET PnL ($)",
+                    font=("Arial", 8, "bold"),
+                    fg="#7dd3fc",
+                    bg="#131922",
+                    anchor="e",
+                ).pack(side="right", padx=(0, 6))
+                tk.Frame(rows_host, bg="#222d3d", height=1).pack(fill="x", pady=(0, 4))
+
+                use_scroll = len(vis_models) > 6
+                if use_scroll:
+                    sc_wrap = tk.Frame(rows_host, bg="#131922")
+                    sc_wrap.pack(fill="x")
+                    cv_rows = tk.Canvas(
+                        sc_wrap,
+                        bg="#131922",
+                        bd=0,
+                        highlightthickness=0,
+                        height=228,
+                        width=610,
+                    )
+                    sb_rows = tk.Scrollbar(
+                        sc_wrap, orient="vertical", command=cv_rows.yview
+                    )
+                    cv_rows.configure(yscrollcommand=sb_rows.set)
+                    cv_rows.pack(side="left", fill="both", expand=True)
+                    sb_rows.pack(side="right", fill="y", padx=(4, 0))
+                    list_parent = tk.Frame(cv_rows, bg="#131922")
+                    win_id = cv_rows.create_window(
+                        (0, 0), window=list_parent, anchor="nw"
+                    )
+                    list_parent.bind(
+                        "<Configure>",
+                        lambda _e: cv_rows.configure(scrollregion=cv_rows.bbox("all")),
+                    )
+                    cv_rows.bind(
+                        "<Configure>",
+                        lambda ev: cv_rows.itemconfigure(win_id, width=ev.width),
+                    )
+                else:
+                    list_parent = tk.Frame(rows_host, bg="#131922")
+                    list_parent.pack(fill="x")
+
+                _wd_short = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+                for rm in vis_models:
+                    cand = rm["cand"]
+                    d_iso = cand["date"]
+                    try:
+                        d_obj = datetime.strptime(d_iso, "%Y-%m-%d").date()
+                        d_lbl = f"{_wd_short[d_obj.weekday()]} {d_iso[5:].replace('-', '/')}"
+                    except Exception:
+                        d_lbl = d_iso
+                    r_fr = tk.Frame(
+                        list_parent,
+                        bg="#0e131a",
+                        bd=0,
+                        highlightthickness=1,
+                        highlightbackground="#222d3d",
+                        padx=10,
+                        pady=5,
+                    )
+                    r_fr.pack(fill="x", pady=2)
+                    cb_r = make_glass_checkbutton(
+                        r_fr,
+                        text=d_lbl,
+                        variable=rm["inc_var"],
+                        font=("Arial", 9, "bold"),
+                        fg="#e2e8f0",
+                        bg="#0e131a",
+                        anchor="w",
+                    )
+                    cb_r.pack(side="left")
+                    if rm["is_atomic_cur_wk"]:
+                        attach_tooltip(
+                            cb_r,
+                            "Current-week sessions import together as a complete Mon–Present bundle\n"
+                            "so green days cannot be cherry-picked over red days of the same week.",
+                        )
+
+                    if cand.get("is_current_week"):
+                        tk.Label(
+                            r_fr,
+                            text="THIS WEEK",
+                            font=("Arial", 7, "bold"),
+                            fg="#bae6fd",
+                            bg="#1a2636",
+                            padx=5,
+                            pady=1,
+                        ).pack(side="left", padx=(6, 4))
+
+                    rz_sfx = (
+                        f" · {cand['rezero_count']} Re-Zero"
+                        if int(cand.get("rezero_count", 0) or 0) > 0
+                        else ""
+                    )
+                    wl_txt = f"W: {cand['win_trades']} / L: {cand['loss_trades']}{rz_sfx}"
+                    tk.Label(
+                        r_fr,
+                        text=wl_txt,
+                        font=("Arial", 8, "bold"),
+                        fg="#94a3b8",
+                        bg="#0e131a",
+                    ).pack(side="left", padx=(6, 8))
+
+                    w_badge = str(cand.get("warning_badge") or "").strip()
+                    lbl_st = tk.Label(
+                        r_fr,
+                        text=w_badge if w_badge else "✓ Flat close",
+                        font=("Arial", 8, "bold"),
+                        fg="#fbbf24" if w_badge else "#6ee7b7",
+                        bg="#0e131a",
+                        anchor="w",
+                    )
+                    lbl_st.pack(side="left", fill="x", expand=True)
+                    if cand.get("warning_detail"):
+                        attach_tooltip(lbl_st, cand["warning_detail"])
+
+                    ent_r = tk.Entry(
+                        r_fr,
+                        textvariable=rm["pnl_var"],
+                        font=("Consolas", 10, "bold"),
+                        width=10,
+                        bg="#161f2c",
+                        fg="#f8fafc",
+                        insertbackground="#f8fafc",
+                        justify="right",
+                        bd=0,
+                        highlightthickness=1,
+                        highlightbackground="#2e3b4e",
+                        highlightcolor="#38bdf8",
+                    )
+                    ent_r.pack(side="right")
+                    ent_r.bind("<KeyRelease>", _refresh_bf_preview)
+                    rm["entry"] = ent_r
+
+                _refresh_bf_preview()
+                try:
+                    bf_dlg.update_idletasks()
+                    center_dialog_over_parent(bf_dlg, parent=dlg)
+                except Exception:
+                    pass
+
+            def _set_bf_scope(new_sc):
+                bf_state["scope"] = new_sc
+                _rebuild_rows_ui()
+
+            btn_sc_week.config(command=lambda: _set_bf_scope("week"))
+            btn_sc_all.config(command=lambda: _set_bf_scope("all"))
+
+            def _on_save_backfill():
+                if is_in_trade_tamper_locked():
+                    lbl_bf_err.config(
+                        text="🔒 Cannot modify ledger while holding an open trade or active streak lock.",
+                        fg="#fbbf24",
+                    )
+                    return
+                sel_pairs, v_err = _collect_visible_selected(strict=True)
+                if sel_pairs is None:
+                    lbl_bf_err.config(text=v_err, fg="#f87171")
+                    return
+                if not sel_pairs:
+                    lbl_bf_err.config(
+                        text="Select at least one log day to import.", fg="#fbbf24"
+                    )
+                    return
+
+                _, wk_comm_now, _, _ = _get_pf_commit_week_state()
+                any_cur_wk_edited_up = any(
+                    bool(c_d.get("is_current_week"))
+                    and float(f_v) > float(c_d.get("parsed_net_pnl", 0.0) or 0.0) + 0.01
+                    for c_d, f_v in sel_pairs
+                )
+                ov_cand = build_backfill_overlay_days(sel_pairs)
+                old_cfg_sn = get_live_weekly_status_snapshot(cfg=config, s_key=s_k_dlg)
+                new_cfg_sn = get_live_weekly_status_snapshot(
+                    cfg=config, s_key=s_k_dlg, overlay_days=ov_cand
+                )
+                headroom_grew = bool(
+                    float(new_cfg_sn.get("dist_to_weekly_stop", 0.0) or 0.0)
+                    > float(old_cfg_sn.get("dist_to_weekly_stop", 0.0) or 0.0) + 0.01
+                )
+
+                if wk_comm_now:
+                    if any_cur_wk_edited_up:
+                        lbl_bf_err.config(
+                            text="🔒 Commit Week is active — current-week days cannot be manually adjusted higher than the logged session result.",
+                            fg="#fbbf24",
+                        )
+                        return
+                    if headroom_grew:
+                        lbl_bf_err.config(
+                            text="🔒 Commit Week is active — importing positive WTD headroom is locked until Monday 12:00 AM ET.",
+                            fg="#fbbf24",
+                        )
+                        return
+                elif (
+                    old_cfg_sn.get("enabled")
+                    and _is_weekly_snap_stressed(old_cfg_sn)
+                    and (headroom_grew or any_cur_wk_edited_up)
+                ):
+                    if not _prompt_loosen_weekly_limit_dialog(
+                        bf_dlg,
+                        old_cfg_sn,
+                        new_cfg_sn,
+                        True,
+                        context_mode="backfill",
+                    ):
+                        return
+                    if (
+                        bf_state["closed"]
+                        or not bf_dlg.winfo_exists()
+                        or is_in_trade_tamper_locked()
+                        or _get_pf_commit_week_state()[1]
+                    ):
+                        return
+                    log_event(
+                        "GUARDRAIL",
+                        f"[WEEKLY] User confirmed 5s loosening check for log backfill on {_format_acct_mask_for_log(s_k_dlg)}.",
+                    )
+
+                if (
+                    old_cfg_sn.get("enabled")
+                    and new_cfg_sn.get("is_weekly_breach")
+                    and not old_cfg_sn.get("is_weekly_breach")
+                ):
+                    _ao_bf, _af_bf, _, _, _, _ = apply_commit_week_action_clamps(
+                        config, s_key=s_k_dlg
+                    )
+                    if not _prompt_calm_weekly_breach_entry_dialog(
+                        new_cfg_sn,
+                        bool(not _ao_bf and _af_bf),
+                        parent_win=bf_dlg,
+                    ):
+                        return
+                    if bf_state["closed"] or not bf_dlg.winfo_exists():
+                        return
+
+                ok_sv, n_sv, err_sv = commit_backfilled_ledger_days(
+                    s_k_dlg, sel_pairs, cfg=config
+                )
+                if not ok_sv:
+                    lbl_bf_err.config(text=err_sv, fg="#f87171")
+                    return
+
+                wk_comm_box["wg"] = get_weekly_guard_entry(s_k_dlg, cfg=config)
+                _render_wk_days_strip()
+                _sync_wk_modal_ui()
+                _refresh_weekly_limit_pill()
+                _render_card3_telemetry_live(force=True)
+                lbl_d_err.config(
+                    text=f"✓ Imported {n_sv} historical log day(s) into your Daily Ledger (permanently locked).",
+                    fg="#6ee7b7",
+                )
+                _close_bf_dlg()
+
+            btn_bf_save.config(command=_on_save_backfill)
+
+            def _populate_scan_results(scan_res):
+                if bf_state["closed"] or not bf_dlg.winfo_exists():
+                    return
+                bf_state["scan_res"] = scan_res
+                svd_tot = int(scan_res.get("already_saved_count", 0) or 0)
+                lbl_bf_locked_badge.config(
+                    text=(
+                        f"🔒 {svd_tot} SAVED DAY(S) LOCKED"
+                        if svd_tot > 0
+                        else "🔒 IMMUTABLE ONCE SAVED"
+                    )
+                )
+                cands = list(scan_res.get("candidates") or [])
+                has_cur_wk = any(bool(c.get("is_current_week")) for c in cands)
+                bf_state["scope"] = (
+                    "week" if (has_cur_wk or len(cands) == 0) else "all"
+                )
+                bf_state["cur_wk_bundle_var"].set(True)
+                bf_state["row_models"].clear()
+                for c_item in cands:
+                    is_atomic_wk = bool(
+                        c_item.get("is_current_week")
+                        and not c_item.get("ambiguous_multi_acct")
+                    )
+                    inc_v = (
+                        bf_state["cur_wk_bundle_var"]
+                        if is_atomic_wk
+                        else tk.BooleanVar(
+                            value=not bool(c_item.get("ambiguous_multi_acct"))
+                        )
+                    )
+                    p_init = float(c_item.get("parsed_net_pnl", 0.0) or 0.0)
+                    p_str = f"{p_init:+.2f}" if abs(p_init) >= 0.005 else "0.00"
+                    p_var = tk.StringVar(value=p_str)
+                    inc_v.trace_add("write", _refresh_bf_preview)
+                    bf_state["row_models"].append(
+                        {
+                            "cand": c_item,
+                            "inc_var": inc_v,
+                            "pnl_var": p_var,
+                            "is_atomic_cur_wk": is_atomic_wk,
+                            "entry": None,
+                        }
+                    )
+                _rebuild_rows_ui()
+
+            bf_dlg._bf_refs = {
+                "state": bf_state,
+                "lbl_acct": lbl_bf_acct,
+                "btn_sc_week": btn_sc_week,
+                "btn_sc_all": btn_sc_all,
+                "btn_save": btn_bf_save,
+                "lbl_err": lbl_bf_err,
+                "lbl_preview": lbl_bf_preview,
+                "on_save": _on_save_backfill,
+                "close": _close_bf_dlg,
+                "set_scope": _set_bf_scope,
+            }
+
+            bf_dlg.update_idletasks()
+            center_dialog_over_parent(bf_dlg, parent=dlg)
+            bf_dlg.deiconify()
+            bf_dlg.grab_set()
+            bf_dlg.focus_force()
+
+            if _sync_test_mode:
+                _populate_scan_results(
+                    scan_archived_logs_for_backfill(s_k_dlg, cfg=config)
+                )
+                return bf_dlg
+
+            scan_box = {"done": False, "res": None}
+
+            def _scan_worker():
+                try:
+                    scan_box["res"] = scan_archived_logs_for_backfill(
+                        s_k_dlg, cfg=config
+                    )
+                except Exception:
+                    scan_box["res"] = {
+                        "eff_today": get_today_str(),
+                        "week_start": get_week_start_str(),
+                        "candidates": [],
+                        "already_saved_count": 0,
+                        "already_saved_week_count": 0,
+                    }
+                scan_box["done"] = True
+
+            def _poll_scan_box():
+                bf_state["poll_after_id"] = None
+                if bf_state["closed"] or not bf_dlg.winfo_exists():
+                    return
+                if scan_box["done"]:
+                    _populate_scan_results(scan_box["res"] or {})
+                    return
+                try:
+                    bf_state["poll_after_id"] = bf_dlg.after(25, _poll_scan_box)
+                except Exception:
+                    pass
+
+            threading.Thread(target=_scan_worker, daemon=True).start()
+            bf_state["poll_after_id"] = bf_dlg.after(25, _poll_scan_box)
+            dlg.wait_window(bf_dlg)
+            return None
+
+        btn_backfill_logs.config(command=lambda: _open_backfill_logs_modal(False))
+        dlg._open_backfill_logs_modal = _open_backfill_logs_modal
+
+        def _on_apply(_ev=None):
+            if is_locked:
+                _on_cancel()
+                return
+            parsed = _parse_modal_wk_inputs(require_positive_max=False)
+            if parsed is None:
+                return
+            p_en, p_mode, p_max, p_w_en, p_w_loss = parsed
+            if wk_comm_box["committed"]:
+                wg_c = wk_comm_box["wg"]
+                lk_mx = abs(float(wg_c.get("locked_max_loss", 0.0) or 0.0))
+                if not p_en:
+                    p_en = True
+                if lk_mx > 0.0 and p_max > lk_mx + 0.005:
+                    ent_d_wk_max.config(highlightbackground="#f59e0b")
+                    lbl_d_err.config(
+                        text=f"🔒 Committed Weekly Limit cannot be widened beyond -${lk_mx:,.0f} until Monday 12:00 AM ET.",
+                        fg="#fbbf24",
+                    )
+                    return
+                if (
+                    _normalize_weekly_loss_mode(wg_c.get("locked_mode", "net"))
+                    == "trailing"
+                    and p_mode != "trailing"
+                ):
+                    p_mode = "trailing"
+                if bool(wg_c.get("locked_warn_enabled", False)):
+                    p_w_en = True
+                    lk_wn = abs(float(wg_c.get("locked_warn_loss", 0.0) or 0.0))
+                    if lk_wn > 0.0 and p_w_loss > lk_wn + 0.005:
+                        ent_d_wk_warn.config(highlightbackground="#f59e0b")
+                        lbl_d_err.config(
+                            text=f"🔒 Committed Weekly Warning cannot be widened beyond -${lk_wn:,.0f}.",
+                            fg="#fbbf24",
+                        )
+                        return
+            else:
+                needs_l, old_sn, new_sn = _evaluate_weekly_loosening_stress(
+                    p_en, p_mode, p_max, p_w_en, p_w_loss, s_k=s_k_dlg
+                )
+                l_sig = (
+                    s_k_dlg,
+                    bool(p_en),
+                    str(p_mode),
+                    round(float(p_max), 2),
+                )
+                if needs_l and _pf_weekly_loosen_ack.get("sig") != l_sig:
+                    if not _prompt_loosen_weekly_limit_dialog(
+                        dlg, old_sn, new_sn, p_en
+                    ):
+                        return
+                    _pf_weekly_loosen_ack["sig"] = l_sig
+                    log_event(
+                        "GUARDRAIL",
+                        f"[WEEKLY] User confirmed 5s mid-week Weekly Loss Limit loosening in dialog on "
+                        f"{_format_acct_mask_for_log(s_k_dlg)}.",
+                    )
+
+            var_weekly_enable.set(bool(p_en))
+            var_weekly_mode.set(str(p_mode))
+            dollar_vars["weekly_max_loss"].set(
+                _fmt_ui_dollar("weekly_max_loss", p_max)
+            )
+            var_weekly_warn_on.set(bool(p_w_en))
+            dollar_vars["weekly_warn_loss"].set(
+                _fmt_ui_dollar("weekly_warn_loss", p_w_loss)
+            )
+            _enforce_commit_week_ui_clamps()
+            _refresh_weekly_limit_pill()
+            refresh_preset_buttons_highlight()
+            refresh_smart_dimming()
+            _restore_pf_modal_focus(dlg)
+
+        dlg.protocol("WM_DELETE_WINDOW", _on_cancel)
+        dlg.bind("<Escape>", _on_cancel)
+        if not is_locked:
+            dlg.bind("<Return>", _on_apply)
+
+        btn_row = tk.Frame(dlg, bg="#0d1117")
+        btn_row.pack(fill="x")
+        if is_locked:
+            make_stadium_button(
+                btn_row,
+                text="Close",
+                font=("Arial", 9, "bold"),
+                fill_color="#141820",
+                fill_top_color="#1c212b",
+                border_color="#475569",
+                hover_fill="#1e293b",
+                hover_border="#64748b",
+                fg="#e2e8f0",
+                canvas_bg="#0d1117",
+                width=110,
+                height=32,
+                auto_width=False,
+                command=_on_cancel,
+            ).pack(side="right")
+        else:
+            make_stadium_button(
+                btn_row,
+                text="Done ✓",
+                font=("Arial", 9, "bold"),
+                fill_color="#0d3b20",
+                fill_top_color="#14532d",
+                border_color="#10b981",
+                hover_fill="#114b29",
+                hover_fill_top="#196638",
+                hover_border="#34d399",
+                fg="#ffffff",
+                canvas_bg="#0d1117",
+                width=114,
+                height=32,
+                auto_width=False,
+                command=_on_apply,
+            ).pack(side="right", padx=(8, 0))
+            make_stadium_button(
+                btn_row,
+                text="Cancel",
+                font=("Arial", 9, "bold"),
+                fill_color="#141820",
+                fill_top_color="#1c212b",
+                border_color="#2e3746",
+                hover_fill="#1e293b",
+                hover_border="#475569",
+                fg="#94a3b8",
+                canvas_bg="#0d1117",
+                width=96,
+                height=32,
+                auto_width=False,
+                command=_on_cancel,
+            ).pack(side="right")
+
+        dlg.update_idletasks()
+        center_dialog_over_parent(dlg, parent=pf)
+        dlg.deiconify()
+        dlg.grab_set()
+        try:
+            dlg.focus_set()
+        except Exception:
+            pass
+        pf.wait_window(dlg)
+
+    r_weekly_limit = tk.Frame(c2, bg="#131922")
+    r_weekly_limit.pack(fill="x", pady=(2, 0))
+    lbl_weekly_limit = tk.Label(
+        r_weekly_limit,
+        text="Weekly Loss Limit (Mon–Fri):",
+        font=("Arial", 9, "bold"),
+        fg="#97a7b9",
+        bg="#131922",
+        anchor="w",
+    )
+    lbl_weekly_limit.pack(side="left")
+    btn_weekly_limit = make_stadium_button(
+        r_weekly_limit,
+        text=_format_weekly_limit_pill_text(),
+        font=("Arial", 8, "bold"),
+        fill_color="#141820",
+        fill_top_color="#1c212b",
+        border_color="#2e3746",
+        hover_fill="#181e28",
+        hover_fill_top="#232a36",
+        hover_border="#38bdf8",
+        fg="#94a3b8",
+        canvas_bg="#131922",
+        width=216,
+        height=24,
+        pad_x=16,
+        reserve_texts=(
+            "🔒 Wk -$9,999 / -$9,999 Trl ▸",
+            "🚨 Wk BREACHED (-$9,999) ▸",
+            "Weekly: OFF ▸",
+        ),
+        command=open_weekly_limit_dialog,
+    )
+    btn_weekly_limit.pack(side="right")
+
+    def _refresh_weekly_limit_pill(*_):
+        try:
+            if btn_weekly_limit is None or not btn_weekly_limit.winfo_exists():
+                return
+        except Exception:
+            return
+        btn_weekly_limit.config(
+            text=_format_weekly_limit_pill_text(
+                locked=is_in_trade_tamper_locked()
+            )
+        )
+
+    weekly_limit_tip = (
+        "Weekly Loss Limit (Monday 00:00 ET Rolling Cap):\n"
+        "• Full-Day Ledger Accuracy: Sums closed daily results + today's true full-day Net PnL across mid-day Re-Zeros.\n"
+        "• Net From $0 vs. Trail Weekly Peak: Choose a fixed Monday $0 floor or trail behind flat-confirmed banked WTD profit.\n"
+        "• Optional Lock Until Monday: Freeze your weekly cap & Card 2 stop actions until Monday 12:00 AM ET (Ignored swings stay untouched)."
+    )
+    attach_tooltip(lbl_weekly_limit, weekly_limit_tip)
+    attach_tooltip(btn_weekly_limit, weekly_limit_tip)
+
     # --- CARD 3: TODAY'S SESSION & BASELINE (WITH MULTI-COLOR TELEMETRY STRIP) ---
     c3_core = "#10b981"
     c3_h0 = tk.Frame(
@@ -45795,7 +56291,7 @@ def show_preflight_window(
         padx=1,
         pady=1
     )
-    c3_h0.pack(fill="both", expand=True, pady=4)
+    c3_h0.pack(fill="both", expand=True, pady=2 if _pf_compact_h else 4)
     c3_outer = tk.Frame(
         c3_h0,
         bg="#131922",
@@ -45808,7 +56304,9 @@ def show_preflight_window(
         c3_outer, core_color=c3_core, card_bg="#131922", glow_on=True
     )
     c3_bar.pack(side="left", fill="y")
-    c3 = tk.Frame(c3_outer, bg="#131922", padx=14, pady=13)
+    c3 = tk.Frame(
+        c3_outer, bg="#131922", padx=14, pady=7 if _pf_compact_h else 13
+    )
     c3.pack(side="left", fill="both", expand=True)
     c3_hdr_row = tk.Frame(c3, bg="#131922")
     c3_hdr_row.pack(fill="x")
@@ -45860,7 +56358,25 @@ def show_preflight_window(
             )
             var_reanchor.set(False)
             return
-        var_reanchor.set(not bool(var_reanchor.get()))
+        new_ra = not bool(var_reanchor.get())
+        var_reanchor.set(new_ra)
+        if (
+            new_ra
+            and default_status_lbl is not None
+            and default_status_lbl.winfo_exists()
+        ):
+            try:
+                _wk_ra_snap = _get_ui_weekly_preview_snapshot()
+                if _wk_ra_snap.get("enabled") and (
+                    _wk_ra_snap.get("weekly_breached_latched")
+                    or _wk_ra_snap.get("is_weekly_breach")
+                ):
+                    default_status_lbl.config(
+                        text="↺ Re-Zero armed for today's baseline — note: Weekly Loss Limit stays active until Monday 12:00 AM ET.",
+                        fg="#fbbf24",
+                    )
+            except Exception:
+                pass
 
     btn_reanchor_pill = make_stadium_button(
         c3_hdr_row,
@@ -47824,7 +58340,11 @@ def show_preflight_window(
                 rest_hi = round(folded_prev["daily_max_equity"] - rest_start, 2)
                 rest_lo = round(folded_prev["daily_min_equity"] - rest_start, 2)
                 _, rest_stop_pnl, _, rest_tier_s, _, _ = describe_active_floor(
-                    prev_cfg, start_eq=rest_start, hwm_eq=folded_prev["max_equity"]
+                    prev_cfg,
+                    start_eq=rest_start,
+                    hwm_eq=folded_prev["max_equity"],
+                    s_key=_cur_s_key_prefs,
+                    exclude_seg_ids=arch_now.get("covered_seg_ids"),
                 )
                 past_stop = rest_net <= rest_stop_pnl
 
@@ -50719,6 +61239,9 @@ def show_preflight_window(
         build_preflight_card4_subtitle(),
         accent="#5dade2",
         bar_color="#10b981",
+        card_pady=5 if _pf_compact_h else 8,
+        compact_hdr=_pf_compact_h,
+        outer_pady=2 if _pf_compact_h else 3,
         return_parts=True
     )
 
@@ -50850,6 +61373,9 @@ def show_preflight_window(
         accent="#5dade2",
         bar_color="#34495e",
         expand=True,
+        card_pady=5 if _pf_compact_h else 8,
+        compact_hdr=_pf_compact_h,
+        outer_pady=2 if _pf_compact_h else 3,
         return_parts=True
     )
 
@@ -50867,6 +61393,11 @@ def show_preflight_window(
         if is_committed_for_today():
             return (
                 "🔒 Rulebook committed until Midnight ET — rules set, trade your plan.",
+                "#7dd3fc",
+            )
+        if _get_pf_commit_week_state()[1]:
+            return (
+                "🔒 Weekly Loss Limit locked until Monday 12:00 AM ET — trade your plan.",
                 "#7dd3fc",
             )
         _sg = format_preflight_session_greeting(now_et_arg, var_broker.get())
@@ -51105,6 +61636,7 @@ def show_preflight_window(
     ]
 
     tier_widget_refs = []
+    _tier_row_py = 2 if _pf_compact_h else 4
     for idx, (
         t_name, t_cb_var, trig_var, fl_lbl, fl_var, cb_fg_col, t_tip
     ) in enumerate(tier_rows):
@@ -51117,7 +61649,7 @@ def show_preflight_window(
             bg="#131922",
             anchor="w"
         )
-        cb_t.grid(row=idx, column=0, sticky="w", pady=4)
+        cb_t.grid(row=idx, column=0, sticky="w", pady=_tier_row_py)
 
         lbl_trig = tk.Label(
             tbl,
@@ -51127,10 +61659,10 @@ def show_preflight_window(
             bg="#131922",
             anchor="e",
         )
-        lbl_trig.grid(row=idx, column=1, sticky="e", padx=(4, 6), pady=4)
+        lbl_trig.grid(row=idx, column=1, sticky="e", padx=(4, 6), pady=_tier_row_py)
 
         ent_trig = make_entry(tbl, trig_var, width=8)
-        ent_trig.grid(row=idx, column=2, pady=4)
+        ent_trig.grid(row=idx, column=2, pady=_tier_row_py)
 
         lbl_arrow = tk.Label(
             tbl,
@@ -51139,10 +61671,10 @@ def show_preflight_window(
             fg="#64748b",
             bg="#131922",
         )
-        lbl_arrow.grid(row=idx, column=3, padx=4, pady=4)
+        lbl_arrow.grid(row=idx, column=3, padx=4, pady=_tier_row_py)
 
         fl_cell = tk.Frame(tbl, bg="#131922")
-        fl_cell.grid(row=idx, column=4, pady=4, sticky="e")
+        fl_cell.grid(row=idx, column=4, pady=_tier_row_py, sticky="e")
         lbl_fl = tk.Label(
             fl_cell,
             text=fl_lbl,
@@ -51167,10 +61699,7 @@ def show_preflight_window(
     if ENABLE_RATCHET_PREVIEW:
         rp_hdr_font = tkfont.Font(root=pf, family="Arial", size=8, weight="bold")
         rp_lbl_font = tkfont.Font(root=pf, family="Arial", size=7, weight="bold")
-        try:
-            _rp_scr_h = int(pf.winfo_screenheight() or 1080)
-        except Exception:
-            _rp_scr_h = 1080
+        _rp_scr_h = _pf_scr_h
         rp_ls = max(12, int(rp_hdr_font.metrics("linespace")))
         rp_box_h = (
             max(80, rp_ls * 5 + 8)
@@ -51817,6 +62346,18 @@ def show_preflight_window(
                 "minutes >= 0, e.g. 60",
             ),
             (
+                dollar_vars["weekly_max_loss"],
+                "Card 2 — Weekly Loss Limit 'Max Weekly Loss ($)' (click Weekly button)",
+                btn_weekly_limit,
+                "a negative dollar amount, e.g. -3000",
+            ),
+            (
+                dollar_vars["weekly_warn_loss"],
+                "Card 2 — Weekly Loss Limit 'Weekly Warning ($)' (click Weekly button)",
+                btn_weekly_limit,
+                "a negative dollar amount, e.g. -2000",
+            ),
+            (
                 dollar_vars["pm_max_loss"],
                 "Card 4 (Extended Hours) — Starting Max Loss ($)",
                 ent_pm_max,
@@ -52035,12 +62576,17 @@ def show_preflight_window(
         ):
             c1_tamper_lbl.config(text=t_str, fg=fg_c, bg=bg_c)
 
+        _, _wk_comm_b, _, _ = _get_pf_commit_week_state()
         if only_tr:
             c2_txt = "🔒 IN TRADE — LOCKED"
             c2_fg = "#fde68a"
             c2_bg = "#451a03"
         elif comm_now:
             c2_txt = "🔒 COMMITTED FOR TODAY"
+            c2_fg = "#bae6fd"
+            c2_bg = "#0f2537"
+        elif _wk_comm_b:
+            c2_txt = "🔒 WEEKLY LIMIT LOCKED"
             c2_fg = "#bae6fd"
             c2_bg = "#0f2537"
         else:
@@ -52081,8 +62627,16 @@ def show_preflight_window(
             in_trade_locked = is_in_trade_tamper_locked()
         if tamper_locked is None:
             tamper_locked = is_tilt_streak_tamper_locked()
+        _, _wk_comm_ao, _, _lk_a_ao = _get_pf_commit_week_state()
+        _wk_blocks_ao = bool(
+            _wk_comm_ao and not bool(_lk_a_ao.get("alarms_only_allowed", True))
+        )
         ao_on_btn = bool(var_alarms_only.get())
-        ao_locked_btn = in_trade_locked or (tamper_locked and not ao_on_btn)
+        ao_locked_btn = (
+            in_trade_locked
+            or (tamper_locked and not ao_on_btn)
+            or (_wk_blocks_ao and not ao_on_btn)
+        )
         if ao_on_btn:
             btn_alarms_only.config(
                 text=(
@@ -52262,6 +62816,110 @@ def show_preflight_window(
                 fg="#94a3b8",
             )
 
+    def _refresh_weekly_limit_btn_style(in_trade_locked=None):
+        if btn_weekly_limit is None or not btn_weekly_limit.winfo_exists():
+            return
+        if in_trade_locked is None:
+            in_trade_locked = is_in_trade_tamper_locked()
+        snap = _get_ui_weekly_preview_snapshot()
+        w_on = bool(snap.get("enabled", False))
+        w_br = bool(
+            w_on
+            and (
+                snap.get("weekly_breached_latched", False)
+                or snap.get("is_weekly_breach", False)
+            )
+        )
+        w_wrn = bool(w_on and not w_br and snap.get("is_weekly_warn", False))
+        if in_trade_locked:
+            if lbl_weekly_limit is not None:
+                lbl_weekly_limit.config(
+                    fg="#f87171" if w_br else ("#fbbf24" if w_on else "#526070")
+                )
+            if w_br:
+                btn_weekly_limit.config(
+                    state="normal",
+                    fill_color="#4c0519",
+                    fill_top_color="#650922",
+                    border_color="#f43f5e",
+                    hover_fill="#5f0820",
+                    hover_fill_top="#7a0d2b",
+                    hover_border="#fb7185",
+                    fg="#fecdd3",
+                )
+            elif w_on:
+                btn_weekly_limit.config(
+                    state="normal",
+                    fill_color="#2a1f10",
+                    fill_top_color="#382814",
+                    border_color="#b45309",
+                    hover_fill="#332512",
+                    hover_fill_top="#443016",
+                    hover_border="#f59e0b",
+                    fg="#fde68a",
+                )
+            else:
+                btn_weekly_limit.config(
+                    state="disabled",
+                    fill_color="#11161e",
+                    fill_top_color="#161c26",
+                    border_color="#222d3d",
+                    fg="#526070",
+                    disabledforeground="#526070",
+                )
+        elif w_br:
+            if lbl_weekly_limit is not None:
+                lbl_weekly_limit.config(fg="#f87171")
+            btn_weekly_limit.config(
+                state="normal",
+                fill_color="#4c0519",
+                fill_top_color="#650922",
+                border_color="#f43f5e",
+                hover_fill="#5f0820",
+                hover_fill_top="#7a0d2b",
+                hover_border="#fb7185",
+                fg="#fecdd3",
+            )
+        elif w_wrn:
+            if lbl_weekly_limit is not None:
+                lbl_weekly_limit.config(fg="#fbbf24")
+            btn_weekly_limit.config(
+                state="normal",
+                fill_color="#33220c",
+                fill_top_color="#473010",
+                border_color="#f59e0b",
+                hover_fill="#3f2a0f",
+                hover_fill_top="#543813",
+                hover_border="#fbbf24",
+                fg="#fde68a",
+            )
+        elif w_on:
+            if lbl_weekly_limit is not None:
+                lbl_weekly_limit.config(fg="#dce4ee")
+            btn_weekly_limit.config(
+                state="normal",
+                fill_color="#0f2537",
+                fill_top_color="#16354d",
+                border_color="#38bdf8",
+                hover_fill="#133047",
+                hover_fill_top="#1c4361",
+                hover_border="#7dd3fc",
+                fg="#e0f2fe",
+            )
+        else:
+            if lbl_weekly_limit is not None:
+                lbl_weekly_limit.config(fg="#97a7b9")
+            btn_weekly_limit.config(
+                state="normal",
+                fill_color="#141820",
+                fill_top_color="#1c212b",
+                border_color="#2e3746",
+                hover_fill="#181e28",
+                hover_fill_top="#232a36",
+                hover_border="#38bdf8",
+                fg="#94a3b8",
+            )
+
     def refresh_smart_dimming(*_):
         if _tamper_sync_guard["busy"]:
             return
@@ -52351,45 +63009,59 @@ def show_preflight_window(
                 var_t2_on.set(bool(config.get("enable_t2", True)))
                 var_t3_on.set(bool(config.get("enable_t3", True)))
                 var_t4_on.set(bool(config.get("enable_t4", True)))
+                var_weekly_enable.set(
+                    bool(config.get("enable_weekly_loss_limit", False))
+                )
+                var_weekly_mode.set(
+                    _normalize_weekly_loss_mode(
+                        config.get("weekly_loss_mode", "net")
+                    )
+                )
+                var_weekly_warn_on.set(
+                    bool(config.get("enable_weekly_warn", True))
+                )
                 for k in dollar_keys:
                     dollar_vars[k].set(
                         _fmt_ui_dollar(k, config.get(k, DEFAULT_CONFIG[k]))
                     )
+                _enforce_commit_week_ui_clamps()
             finally:
                 _tamper_sync_guard["busy"] = False
-        elif tamper_locked:
+        else:
             _tamper_sync_guard["busy"] = True
             try:
-                if not config.get("alarms_only_mode", False) and var_alarms_only.get():
-                    var_alarms_only.set(False)
-                if not var_tilt_cd.get():
-                    var_tilt_cd.set(True)
-                var_tilt_count.set(
-                    str(max(2, int(round(float(config.get("consec_loss_count", 3))))))
-                )
-                dollar_vars["consec_loss_min_dollars"].set(
-                    _fmt_ui_dollar(
-                        "consec_loss_min_dollars",
-                        config.get("consec_loss_min_dollars", 25.0),
+                if tamper_locked:
+                    if not config.get("alarms_only_mode", False) and var_alarms_only.get():
+                        var_alarms_only.set(False)
+                    if not var_tilt_cd.get():
+                        var_tilt_cd.set(True)
+                    var_tilt_count.set(
+                        str(max(2, int(round(float(config.get("consec_loss_count", 3))))))
                     )
-                )
-                dollar_vars["consec_win_reset_dollars"].set(
-                    _fmt_ui_dollar(
-                        "consec_win_reset_dollars",
-                        config.get("consec_win_reset_dollars", 10.0),
+                    dollar_vars["consec_loss_min_dollars"].set(
+                        _fmt_ui_dollar(
+                            "consec_loss_min_dollars",
+                            config.get("consec_loss_min_dollars", 25.0),
+                        )
                     )
-                )
-                var_tilt_window.set(
-                    f"{config.get('consec_loss_window_mins', 15.0):g}"
-                )
-                if config.get("enable_open_cooldown", False):
-                    if not var_open_cd.get():
-                        var_open_cd.set(True)
-                    var_cd_mins.set(
-                        f"{config.get('open_cooldown_mins', 1.0):g}"
+                    dollar_vars["consec_win_reset_dollars"].set(
+                        _fmt_ui_dollar(
+                            "consec_win_reset_dollars",
+                            config.get("consec_win_reset_dollars", 10.0),
+                        )
                     )
-                if var_reanchor.get():
-                    var_reanchor.set(False)
+                    var_tilt_window.set(
+                        f"{config.get('consec_loss_window_mins', 15.0):g}"
+                    )
+                    if config.get("enable_open_cooldown", False):
+                        if not var_open_cd.get():
+                            var_open_cd.set(True)
+                        var_cd_mins.set(
+                            f"{config.get('open_cooldown_mins', 1.0):g}"
+                        )
+                    if var_reanchor.get():
+                        var_reanchor.set(False)
+                _enforce_commit_week_ui_clamps()
             finally:
                 _tamper_sync_guard["busy"] = False
 
@@ -52421,6 +63093,7 @@ def show_preflight_window(
         _refresh_reanchor_pill()
         _refresh_tilt_filter_pill()
         _refresh_session_pacing_pill()
+        _refresh_weekly_limit_pill()
         _sync_prefs_modal_state()
         if btn_restore_def is not None:
             btn_restore_def.config(
@@ -52614,6 +63287,7 @@ def show_preflight_window(
             lbl_daily_lock_mins.config(
                 fg="#fbbf24" if lk_armed else "#526070"
             )
+            _refresh_weekly_limit_btn_style(in_trade_locked=True)
 
             # Card 4 (Extended Hours Rulebook) — Locked in trade
             cb_pm_w1.config(
@@ -52764,6 +63438,7 @@ def show_preflight_window(
             cb_lock_os.config(state="disabled")
             ent_daily_lock_mins.config(state="disabled")
             lbl_daily_lock_mins.config(fg="#526070")
+            _refresh_weekly_limit_btn_style(in_trade_locked=False)
         else:
             cb_open_flat.config(
                 state="normal",
@@ -52860,24 +63535,71 @@ def show_preflight_window(
                     lbl_cd_mins.config(fg="#526070")
             _refresh_session_pacing_btn_style(in_trade_locked=False)
 
-            cb_day_flat.config(state="normal")
-            if var_open_flat.get() or var_tilt_cd.get() or var_flatten.get():
+            _, _wk_comm_sd, _, _lk_a_sd = _get_pf_commit_week_state()
+            if bool(_lk_a_sd.get("auto_flatten", False)):
+                cb_day_flat.config(
+                    state="disabled",
+                    fg="#fde68a",
+                    disabledforeground="#fde68a",
+                )
+            else:
+                cb_day_flat.config(state="normal", fg="#dce4ee")
+            if bool(_lk_a_sd.get("flatten_options", False)) and bool(
+                var_flatten_options.get()
+            ):
+                cb_opt_flat.config(
+                    state="disabled",
+                    fg="#fde68a",
+                    disabledforeground="#fde68a",
+                )
+            elif var_open_flat.get() or var_tilt_cd.get() or var_flatten.get():
                 cb_opt_flat.config(
                     state="normal",
                     fg="#f5b041" if var_flatten_options.get() else "#c8d4e0",
                 )
             else:
                 cb_opt_flat.config(state="disabled")
-            lbl_kill.config(fg="#97a7b9")
-            cb_kill_tos.config(state="normal")
-            cb_kill_wb.config(state="normal")
-            cb_lock_os.config(state="normal")
-            if var_lock_os.get():
-                ent_daily_lock_mins.config(state="normal")
-                lbl_daily_lock_mins.config(fg="#97a7b9")
+            lbl_kill.config(
+                fg="#fbbf24"
+                if (
+                    bool(_lk_a_sd.get("kill_tos", False))
+                    or bool(_lk_a_sd.get("kill_wb", False))
+                )
+                else "#97a7b9"
+            )
+            if bool(_lk_a_sd.get("kill_tos", False)):
+                cb_kill_tos.config(
+                    state="disabled",
+                    fg="#fde68a",
+                    disabledforeground="#fde68a",
+                )
             else:
-                ent_daily_lock_mins.config(state="disabled")
-                lbl_daily_lock_mins.config(fg="#526070")
+                cb_kill_tos.config(state="normal", fg="#dc6d72")
+            if bool(_lk_a_sd.get("kill_wb", False)):
+                cb_kill_wb.config(
+                    state="disabled",
+                    fg="#fde68a",
+                    disabledforeground="#fde68a",
+                )
+            else:
+                cb_kill_wb.config(state="normal", fg="#dc6d72")
+            if bool(_lk_a_sd.get("lock_os", False)):
+                cb_lock_os.config(
+                    state="disabled",
+                    fg="#fde68a",
+                    disabledforeground="#fde68a",
+                )
+                ent_daily_lock_mins.config(state="normal")
+                lbl_daily_lock_mins.config(fg="#fbbf24")
+            else:
+                cb_lock_os.config(state="normal", fg="#dce4ee")
+                if var_lock_os.get():
+                    ent_daily_lock_mins.config(state="normal")
+                    lbl_daily_lock_mins.config(fg="#97a7b9")
+                else:
+                    ent_daily_lock_mins.config(state="disabled")
+                    lbl_daily_lock_mins.config(fg="#526070")
+            _refresh_weekly_limit_btn_style(in_trade_locked=False)
 
         # Card 4: Pre-Market Warning Alarms & Profit Lock
         cb_pm_w1.config(
@@ -52947,6 +63669,9 @@ def show_preflight_window(
         var_tw_enable,
         var_tw_flat_end,
         var_mt_enable,
+        var_weekly_enable,
+        var_weekly_mode,
+        var_weekly_warn_on,
         var_pm_w1_on, var_pm_w2_on, var_pm_lock_on,
         var_t1_w1_on, var_t1_w2_on, var_t2_on, var_t3_on, var_t4_on
     ):
@@ -52959,6 +63684,9 @@ def show_preflight_window(
         var_tw_end,
         var_mt_max,
         var_daily_lock_mins,
+        var_weekly_enable,
+        var_weekly_mode,
+        var_weekly_warn_on,
         var_poll,
         var_alarm_volume,
         var_tts_voice,
@@ -52991,6 +63719,9 @@ def show_preflight_window(
         var_kill_wb,
         var_lock_os,
         var_daily_lock_mins,
+        var_weekly_enable,
+        var_weekly_mode,
+        var_weekly_warn_on,
         var_reset925,
         var_ignore_preexisting,
         var_pm_w1_on,
@@ -53012,6 +63743,14 @@ def show_preflight_window(
         var_mt_max,
     ):
         _sp_tr.trace_add("write", _refresh_session_pacing_pill)
+    for _wk_tr in (
+        var_weekly_enable,
+        var_weekly_mode,
+        var_weekly_warn_on,
+        dollar_vars["weekly_max_loss"],
+        dollar_vars["weekly_warn_loss"],
+    ):
+        _wk_tr.trace_add("write", _refresh_weekly_limit_pill)
     refresh_smart_dimming()
 
     _pf_streak_prev_locked = {
@@ -53128,6 +63867,7 @@ def show_preflight_window(
         except Exception:
             has_open_opts_fp = False
 
+        _wk_fp_snap = _get_ui_weekly_preview_snapshot()
         fp_dict = {
             "broker_name": str(var_broker.get() or "SCHWAB").upper(),
             "done_for_today": bool(done_for_today),
@@ -53162,6 +63902,23 @@ def show_preflight_window(
             "enable_kill_webull": bool(var_kill_wb.get()),
             "enable_lock_os": bool(var_lock_os.get()),
             "daily_lock_mins": var_daily_lock_mins.get(),
+            "enable_weekly_loss_limit": bool(_wk_fp_snap.get("enabled", False)),
+            "weekly_loss_mode": str(_wk_fp_snap.get("mode", "net")),
+            "weekly_max_loss": _wk_fp_snap.get("max_loss", 0.0),
+            "enable_weekly_warn": bool(_wk_fp_snap.get("warn_enabled", True)),
+            "weekly_warn_loss": _wk_fp_snap.get("warn_loss", 0.0),
+            "wtd_net_pnl": float(_wk_fp_snap.get("wtd_net_pnl", 0.0) or 0.0),
+            "weekly_stop_wtd_pnl": float(
+                _wk_fp_snap.get("stop_wtd_pnl", 0.0) or 0.0
+            ),
+            "weekly_banked_peak": float(
+                _wk_fp_snap.get("banked_wtd_peak", 0.0) or 0.0
+            ),
+            "weekly_committed": bool(_wk_fp_snap.get("committed", False)),
+            "weekly_breached": bool(
+                _wk_fp_snap.get("weekly_breached_latched", False)
+                or _wk_fp_snap.get("is_weekly_breach", False)
+            ),
             "reset_at_925": bool(var_reset925.get()),
             "ignore_preexisting_positions": bool(var_ignore_preexisting.get()),
             "enable_pm_warn_1": bool(var_pm_w1_on.get()),
@@ -53377,6 +64134,9 @@ def show_preflight_window(
         var_mt_enable,
         var_mt_max,
         var_daily_lock_mins,
+        var_weekly_enable,
+        var_weekly_mode,
+        var_weekly_warn_on,
         var_reset925,
         var_ignore_preexisting,
         var_flatten_options,
@@ -53389,7 +64149,7 @@ def show_preflight_window(
 
     # --- BOTTOM ACTION BAR (GLASSMORPHIC STADIUMS) ---
     btn_frame = tk.Frame(pf, bg="#0d1117", height=38)
-    btn_frame.pack(fill="x", pady=(5, 2))
+    btn_frame.pack(fill="x", pady=(2, 1) if _pf_compact_h else (5, 2))
     btn_frame.pack_propagate(False)
 
     btn_restore_def = make_stadium_button(
@@ -53471,6 +64231,9 @@ def show_preflight_window(
         if is_tilt_streak_tamper_locked() and not config.get(
             "alarms_only_mode", False
         ):
+            return
+        _, _wk_comm_t, _, _lk_a_t = _get_pf_commit_week_state()
+        if _wk_comm_t and not bool(_lk_a_t.get("alarms_only_allowed", True)):
             return
         var_alarms_only.set(not bool(var_alarms_only.get()))
 
@@ -53609,7 +64372,7 @@ def show_preflight_window(
     _sync_demo_pf_chrome()
 
     ver_outer = tk.Frame(pf, bg="#0d1117", height=22)
-    ver_outer.pack(fill="x", pady=(4, 0))
+    ver_outer.pack(fill="x", pady=(1, 0) if _pf_compact_h else (4, 0))
     ver_outer.pack_propagate(False)
 
     ver_frame = tk.Frame(ver_outer, bg="#0d1117")
@@ -53638,6 +64401,7 @@ def show_preflight_window(
         "load_profile": apply_named_rule_profile,
         "open_manager": open_rule_profiles_dialog,
         "open_pacing": open_session_pacing_dialog,
+        "open_weekly": open_weekly_limit_dialog,
         "rebuild_menu": rebuild_preset_dropdown,
         "detect_state": _detect_active_preset_state,
     }
@@ -53777,10 +64541,24 @@ def show_preflight_window(
                     fg="#cbd5e1",
                 )
 
+        def _restore_weekly_btn():
+            _clear_hover(btn_weekly_limit)
+            _refresh_weekly_limit_btn_style()
+
+        def _on_weekly_fallback():
+            if lbl_weekly_limit is not None and lbl_weekly_limit.winfo_exists():
+                lbl_weekly_limit.config(fg="#67e8f9")
+            if btn_weekly_limit is not None and btn_weekly_limit.winfo_exists():
+                btn_weekly_limit.config(border_color=spotlight_theme["border"])
+
         pf_target_registry = {
             "btn_session_pacing": (
                 lambda: _pulse_stadium(btn_session_pacing, _on_pacing_fallback),
                 _restore_pacing_btn,
+            ),
+            "btn_weekly_limit": (
+                lambda: _pulse_stadium(btn_weekly_limit, _on_weekly_fallback),
+                _restore_weekly_btn,
             ),
             "btn_preset_menu": (
                 lambda: _pulse_stadium(btn_preset_menu, _on_preset_fallback),
@@ -53846,6 +64624,7 @@ def show_preflight_window(
                 "btn_preset_menu",
                 "btn_tilt_filter",
                 "btn_session_pacing",
+                "btn_weekly_limit",
                 "btn_review_ignored",
                 "btn_commit_today_pill",
                 "btn_done_today_pill",
@@ -54700,7 +65479,7 @@ def show_preflight_window(
         (
             act_fl,
             st_pnl_val,
-            _,
+            tier_hdr_tag,
             tier_short_label,
             tier_full_desc,
             setting_field_hint,
@@ -54758,21 +65537,38 @@ def show_preflight_window(
             else:
                 over_str = "TRIPPED INTRADAY"
 
-        ff_armed = bool(
-            is_sim
-            or (
-                not config.get("alarms_only_mode", False)
-                and config.get("enable_auto_flatten", False)
+        ao_eff_dlg, flat_eff_dlg, _, _, _, _ = apply_commit_week_action_clamps(
+            config
+        )
+        ff_armed = bool(is_sim or (not ao_eff_dlg and flat_eff_dlg))
+        reset_on = bool(config.get("reset_at_925", True))
+        is_wk_breach_dlg = bool(
+            not is_sim
+            and (
+                tier_hdr_tag == "WK CAP"
+                or str(active_breach_source or "").strip().upper()
+                == "WEEKLY_CARRYOVER"
             )
         )
-        reset_on = bool(config.get("reset_at_925", True))
+        wk_comm_dlg = bool(
+            is_wk_breach_dlg and is_weekly_limit_committed(cfg=config)
+        )
+        wk_snap_dlg = (
+            get_live_weekly_status_snapshot(cfg=config)
+            if is_wk_breach_dlg
+            else {}
+        )
 
         dlg = tk.Toplevel(pf)
         dlg.withdraw()
         dlg.title(
             "PnL Enforcer — Daily Stop Breached (Preview)"
             if is_sim
-            else "PnL Enforcer — Daily Stop Breached (Force-Flatten Active)"
+            else (
+                "PnL Enforcer — Weekly Stop Breached (Force-Flatten Active)"
+                if is_wk_breach_dlg
+                else "PnL Enforcer — Daily Stop Breached (Force-Flatten Active)"
+            )
         )
         dlg.configure(bg="#0d1117", padx=24, pady=20)
         dlg.resizable(False, False)
@@ -54824,7 +65620,11 @@ def show_preflight_window(
 
         tk.Label(
             hdr_row,
-            text="▶  DAILY STOP BREACHED — REVIEW OR ADJUST YOUR LIMITS",
+            text=(
+                "▶  WEEKLY LOSS LIMIT BREACHED — REVIEW YOUR WEEKLY CAP"
+                if is_wk_breach_dlg
+                else "▶  DAILY STOP BREACHED — REVIEW OR ADJUST YOUR LIMITS"
+            ),
             font=("Arial", 12, "bold"),
             fg="#f87171",
             bg="#0d1117",
@@ -54836,7 +65636,11 @@ def show_preflight_window(
             text=(
                 "🚨 NEW TRADES AUTO-FLATTENED"
                 if ff_armed
-                else "⚠️ DAILY STOP BREACHED"
+                else (
+                    "⚠️ WEEKLY STOP BREACHED"
+                    if is_wk_breach_dlg
+                    else "⚠️ DAILY STOP BREACHED"
+                )
             ),
             font=("Arial", 8, "bold"),
             fg="#ffffff" if ff_armed else "#fecdd3",
@@ -54867,8 +65671,18 @@ def show_preflight_window(
             tk.Label(
                 warn_banner,
                 text=(
-                    "Your account is in Post-Breach Lockout Mode. Until you raise your Daily Stop limit below\n"
-                    "or Re-Zero your baseline (or close PnL Enforcer), any new tracked position opened will be closed immediately."
+                    (
+                        "Your Weekly Loss Limit is locked until Monday 12:00 AM ET. Any new tracked daytrade position\n"
+                        "opened this week will be closed immediately (Ignored swing positions remain untouched)."
+                        if wk_comm_dlg
+                        else "Your account is in Weekly Post-Breach Lockout Mode. Until Monday 12:00 AM ET — or until you adjust\n"
+                        "your Weekly Loss Limit in Card 2 — any new tracked daytrade position will be closed immediately."
+                    )
+                    if is_wk_breach_dlg
+                    else (
+                        "Your account is in Post-Breach Lockout Mode. Until you raise your Daily Stop limit below\n"
+                        "or Re-Zero your baseline (or close PnL Enforcer), any new tracked position opened will be closed immediately."
+                    )
                 ),
                 font=("Arial", 10, "bold"),
                 fg="#fee2e2",
@@ -54879,7 +65693,11 @@ def show_preflight_window(
         else:
             tk.Label(
                 dlg,
-                text="Your Daily Stop lockout has finished. Before placing another trade, please review your Daily Stop:",
+                text=(
+                    "Your Weekly Loss Limit was reached. Before placing another trade, please review your Weekly Cap:"
+                    if is_wk_breach_dlg
+                    else "Your Daily Stop lockout has finished. Before placing another trade, please review your Daily Stop:"
+                ),
                 font=("Arial", 9, "bold"),
                 fg="#94a3b8",
                 bg="#0d1117",
@@ -54976,10 +65794,24 @@ def show_preflight_window(
 
         txt_box.insert(
             "end",
-            "⚠️  1. YOUR DAILY STOP WAS BREACHED\n",
+            (
+                "⚠️  1. YOUR WEEKLY LOSS LIMIT WAS BREACHED\n"
+                if is_wk_breach_dlg
+                else "⚠️  1. YOUR DAILY STOP WAS BREACHED\n"
+            ),
             "hdr_red",
         )
-        if bounced_above_floor:
+        if is_wk_breach_dlg:
+            wk_wtd_s = format_dollar(float(wk_snap_dlg.get("wtd_net_pnl", 0.0) or 0.0))
+            wk_stop_s = format_dollar(float(wk_snap_dlg.get("stop_wtd_pnl", 0.0) or 0.0))
+            s1_head = [
+                ("    Your Week-to-Date Net PnL (", ("body",)),
+                (f" {wk_wtd_s} ", ("body", "pill_red")),
+                (") reached your active Weekly Stop (", ("body",)),
+                (f" {wk_stop_s} · WK CAP ", ("body", "pill_blue")),
+                (").\n", ("body",)),
+            ]
+        elif bounced_above_floor:
             if trig_net_str is not None:
                 s1_head = [
                     ("    Your intraday Net PnL hit ", ("body",)),
@@ -55020,14 +65852,29 @@ def show_preflight_window(
             (f" {tier_full_desc} ", ("body", "pill_amber")),
             ("\n", ("body",)),
             (
-                "    To enforce your daily rulebook, your account is held in ",
+                "    To enforce your weekly cap, your account is held in "
+                if is_wk_breach_dlg
+                else "    To enforce your daily rulebook, your account is held in ",
                 ("body",),
             ),
             (
-                " POST-BREACH FORCE-FLATTEN " if ff_armed else " DAY STOP: BREACHED ",
+                (
+                    " POST-BREACH FORCE-FLATTEN "
+                    if ff_armed
+                    else (
+                        " WEEKLY STOP: BREACHED "
+                        if is_wk_breach_dlg
+                        else " DAY STOP: BREACHED "
+                    )
+                ),
                 ("body", "pill_red"),
             ),
-            (" mode until you adjust your limits.\n", ("body",)),
+            (
+                " mode.\n"
+                if wk_comm_dlg
+                else " mode until you adjust your limits.\n",
+                ("body",),
+            ),
         ]
         for s_txt, s_tags in s1_spans:
             txt_box.insert("end", s_txt, s_tags)
@@ -55035,25 +65882,64 @@ def show_preflight_window(
         txt_box.insert("end", "─" * 78 + "\n", "div_line")
 
         comm_now = is_committed_for_today()
+        any_locked_dlg = bool(comm_now or wk_comm_dlg)
         txt_box.insert(
             "end",
             (
-                "🔒  2. RULEBOOK COMMITTED FOR TODAY — LOCKED UNTIL MIDNIGHT ET\n"
-                if comm_now
-                else "✔  2. TO UNLOCK & RESUME TRADING TODAY\n"
+                "🔒  2. WEEKLY LIMIT LOCKED UNTIL MONDAY 12:00 AM ET\n"
+                if wk_comm_dlg
+                else (
+                    "🔒  2. RULEBOOK COMMITTED FOR TODAY — LOCKED UNTIL MIDNIGHT ET\n"
+                    if comm_now
+                    else (
+                        "✔  2. HOW WEEKLY POST-BREACH PROTECTION WORKS\n"
+                        if is_wk_breach_dlg
+                        else "✔  2. TO UNLOCK & RESUME TRADING TODAY\n"
+                    )
+                )
             ),
-            "hdr_amber" if comm_now else "hdr_green",
+            "hdr_amber" if any_locked_dlg else "hdr_green",
         )
-        if comm_now:
+        if wk_comm_dlg:
+            _unlk_wk = get_next_monday_unlock_info()
+            s2_spans = [
+                ("    • Because ", ("body",)),
+                (" 🔒 Lock Weekly Limit Until Monday ", ("body", "pill_blue")),
+                (" is active, your Weekly Cap and Card 2 Stop Actions\n      stay frozen until ", ("body",)),
+                (f" {_unlk_wk['label_str']} ", ("body", "pill_amber")),
+                (".\n", ("body",)),
+                ("    • Presets, Restore Defaults, ", ("body",)),
+                (" ↺ Re-Zero Baseline ", ("body", "pill_blue")),
+                (", and restarts will not unlock this week's cap.\n", ("body",)),
+            ]
+        elif comm_now:
             s2_spans = [
                 ("    • Because ", ("body",)),
                 (" 🔒 Commit Today ", ("body", "pill_blue")),
-                (" is active, your Daily Stop limit and ", ("body",)),
+                (" is active, your stop limits and ", ("body",)),
                 (" ↺ Re-Zero Baseline ", ("body", "pill_blue")),
                 ("\n      are frozen until ", ("body",)),
                 (" 00:00 Midnight ET ", ("body", "pill_amber")),
                 (".\n", ("body",)),
                 ("    • Your session remains protected in Post-Breach Lockout for the rest of today's session.\n", ("body",)),
+            ]
+        elif is_wk_breach_dlg:
+            wk_wtd_req = format_dollar(float(wk_snap_dlg.get("wtd_net_pnl", 0.0) or 0.0))
+            s2_spans = [
+                (
+                    "    • Your Weekly Stop did its job — protecting the rest of your week's capital.\n"
+                    "      Note: ",
+                    ("body",),
+                ),
+                (" ↺ Re-Zero Baseline ", ("body", "pill_blue")),
+                (" resets today's HUD baseline only and does NOT clear a Weekly breach.\n", ("body",)),
+                ("    • If you intentionally choose to re-arm before Monday: open ", ("body",)),
+                (" Weekly Loss Limit ", ("body", "pill_blue")),
+                (" in Card 2,\n      widen your cap past ", ("body",)),
+                (f" {wk_wtd_req} ", ("body", "pill_red")),
+                (" (5s confirm), and click ", ("body",)),
+                (" SAVE & APPLY CHANGES >> ", ("body", "pill_green")),
+                (".\n", ("body",)),
             ]
         else:
             s2_spans = [
@@ -55093,17 +65979,38 @@ def show_preflight_window(
         )
         if ff_armed:
             s3_spans = [
-                ("    • If you close Settings without raising your limit, the entire HUD turns crimson:\n", ("body",)),
+                ("    • If you close Settings without widening your limit, the entire HUD stays crimson:\n", ("body",)),
                 ("      ", ("body",)),
-                (" 🚨 DAILY STOP BREACHED — NEW POSITIONS WILL BE FORCE-FLATTENED ", ("body", "pill_red")),
+                (
+                    " 🚨 WEEKLY STOP BREACHED — NEW POSITIONS WILL BE FORCE-FLATTENED "
+                    if is_wk_breach_dlg
+                    else " 🚨 DAILY STOP BREACHED — NEW POSITIONS WILL BE FORCE-FLATTENED ",
+                    ("body", "pill_red"),
+                ),
                 (".\n", ("body",)),
                 ("    • ", ("body",)),
                 (" ANY NEW POSITION YOU OPEN WILL BE IMMEDIATELY AUTO-FLATTENED ", ("body", "pill_red")),
-                (" until you raise your Daily Stop in ", ("body",)),
-                (" ⚙ Settings ", ("body", "pill_blue")),
-                (".\n", ("body",)),
-                ("    • Pre-existing Ignored Swing positions remain untouched.", ("body",)),
+                (
+                    " until Monday 12:00 AM ET.\n"
+                    if wk_comm_dlg
+                    else (
+                        " until Monday 12:00 AM ET or you widen Weekly Cap in "
+                        if is_wk_breach_dlg
+                        else " until you raise your Daily Stop in "
+                    ),
+                    ("body",),
+                ),
             ]
+            if not wk_comm_dlg:
+                s3_spans.extend(
+                    [
+                        (" ⚙ Settings ", ("body", "pill_blue")),
+                        (".\n", ("body",)),
+                    ]
+                )
+            s3_spans.append(
+                ("    • Pre-existing Ignored Swing positions remain untouched.", ("body",))
+            )
         else:
             s3_spans = [
                 ("    • If you close Settings or save without raising your limit, the HUD displays ", ("body",)),
@@ -55124,7 +66031,11 @@ def show_preflight_window(
 
         make_stadium_button(
             btn_row,
-            text="🔒 Stay Locked Out Today",
+            text=(
+                "🔒 Stay Locked Out This Week"
+                if is_wk_breach_dlg
+                else "🔒 Stay Locked Out Today"
+            ),
             font=("Arial", 10, "bold"),
             fill_color="#141820",
             fill_top_color="#1c212b",
@@ -55134,7 +66045,7 @@ def show_preflight_window(
             hover_border="#7dd3fc",
             fg="#e0f2fe",
             canvas_bg="#0d1117",
-            width=226,
+            width=242 if is_wk_breach_dlg else 226,
             height=34,
             auto_width=False,
             command=on_close_keep_as_is,
@@ -55142,23 +66053,31 @@ def show_preflight_window(
 
         make_stadium_button(
             btn_row,
-            text="View Settings (Committed)" if comm_now else "Review & Edit Limits ✓",
+            text=(
+                "View Settings (Locked)"
+                if any_locked_dlg
+                else "Review & Edit Limits ✓"
+            ),
             font=("Arial", 10, "bold"),
-            fill_color="#0f2537" if comm_now else "#0d3b20",
-            fill_top_color="#16354d" if comm_now else "#14532d",
-            border_color="#38bdf8" if comm_now else "#10b981",
-            hover_fill="#133047" if comm_now else "#114b29",
-            hover_fill_top="#1c4361" if comm_now else "#196638",
-            hover_border="#7dd3fc" if comm_now else "#34d399",
+            fill_color="#0f2537" if any_locked_dlg else "#0d3b20",
+            fill_top_color="#16354d" if any_locked_dlg else "#14532d",
+            border_color="#38bdf8" if any_locked_dlg else "#10b981",
+            hover_fill="#133047" if any_locked_dlg else "#114b29",
+            hover_fill_top="#1c4361" if any_locked_dlg else "#196638",
+            hover_border="#7dd3fc" if any_locked_dlg else "#34d399",
             fg="#ffffff",
             canvas_bg="#0d1117",
-            width=216 if comm_now else 200,
+            width=216 if any_locked_dlg else 200,
             height=34,
             auto_width=False,
             command=on_keep_watching,
         ).pack(side="right")
 
-        if not is_tilt_streak_tamper_locked() and not is_in_trade_tamper_locked():
+        if (
+            not is_wk_breach_dlg
+            and not is_tilt_streak_tamper_locked()
+            and not is_in_trade_tamper_locked()
+        ):
             make_stadium_button(
                 btn_row,
                 text="↺ Arm Re-Zero Baseline ($0.00)",
@@ -55330,15 +66249,6 @@ def show_preflight_window(
                                 and get_adapter_epoch() == _bg_sync_epoch
                             ):
                                 bg_has_fills_today = None
-                                if _is_untouched_fee_drift_candidate(
-                                    snap[0], snap[1], adapter_override=ad
-                                ) and hasattr(ad, "has_any_filled_orders_today"):
-                                    bg_has_fills_today = bool(
-                                        ad.has_any_filled_orders_today()
-                                    )
-                                if _bg_sync_abort():
-                                    _flush_bg_auth_if_launched()
-                                    return
                                 eff_bg_since = (
                                     float(_reconciled_through_epoch)
                                     if float(_reconciled_through_epoch or 0.0) > 0.0
@@ -55367,6 +66277,11 @@ def show_preflight_window(
                                         ad, eff_bg_since, fast_recent_only=bg_use_fast
                                     )
                                     if (
+                                        isinstance(bg_prefetched_fills, list)
+                                        and len(bg_prefetched_fills) > 0
+                                    ):
+                                        bg_has_fills_today = True
+                                    if (
                                         bg_use_fast
                                         and isinstance(bg_prefetched_fills, list)
                                         and len(bg_prefetched_fills) == 0
@@ -55377,6 +66292,11 @@ def show_preflight_window(
                                         bg_prefetched_fills = _call_fetch_filled_orders_since(
                                             ad, eff_bg_since, fast_recent_only=False
                                         )
+                                        if (
+                                            isinstance(bg_prefetched_fills, list)
+                                            and len(bg_prefetched_fills) > 0
+                                        ):
+                                            bg_has_fills_today = True
                                     if (
                                         bg_prefetched_fills is None
                                         and snap[1]
@@ -55393,6 +66313,17 @@ def show_preflight_window(
                                                 was_flat_at_save=_restored_session_was_flat,
                                             )
                                         )
+                                if (
+                                    bg_has_fills_today is None
+                                    and not _bg_sync_abort()
+                                    and _is_untouched_fee_drift_candidate(
+                                        snap[0], snap[1], adapter_override=ad
+                                    )
+                                    and hasattr(ad, "has_any_filled_orders_today")
+                                ):
+                                    bg_has_fills_today = bool(
+                                        ad.has_any_filled_orders_today()
+                                    )
                                 break
                         except Exception:
                             snap = None
@@ -55972,10 +66903,13 @@ def _get_hud_breach_banner_text(n_cols=None):
     is_prev_sim = bool(breach_visual_sim_active and not is_locked_down)
     live_cd_locked = bool(cooldown_active and not demo_now)
     demo_cd_locked = bool(cooldown_active and demo_now)
+    wk_breach_now = bool(not is_prev_sim and _is_active_breach_weekly(config))
+    wk_comm_now = bool(wk_breach_now and is_weekly_limit_committed(cfg=config))
     if demo_now and not is_prev_sim:
+        _demo_stop_lbl = "WEEKLY STOP" if wk_breach_now else "DAILY STOP"
         if n_cols <= 2:
             return (
-                "🧪 [DEMO] BREACH MODE",
+                "🧪 [DEMO] WK BREACH" if wk_breach_now else "🧪 [DEMO] BREACH MODE",
                 ("Arial", 10, "bold"),
                 (
                     "DEMO PREVIEW ACTIVE..."
@@ -55986,7 +66920,7 @@ def _get_hud_breach_banner_text(n_cols=None):
             )
         if n_cols == 3:
             return (
-                "🧪 [DEMO] DAILY STOP BREACHED",
+                f"🧪 [DEMO] {_demo_stop_lbl} BREACHED",
                 ("Arial", 10, "bold"),
                 (
                     "DEMO LOCKOUT PREVIEW RUNNING..."
@@ -55997,7 +66931,7 @@ def _get_hud_breach_banner_text(n_cols=None):
             )
         if n_cols == 4:
             return (
-                "🧪 [DEMO] DAILY STOP BREACHED — NEW TRADES AUTO-FLATTEN",
+                f"🧪 [DEMO] {_demo_stop_lbl} BREACHED — NEW TRADES AUTO-FLATTEN",
                 ("Arial", 11, "bold"),
                 (
                     "Demo Lockout Preview Active  ·  Reset unlocks when preview finishes"
@@ -56007,7 +66941,7 @@ def _get_hud_breach_banner_text(n_cols=None):
                 ("Arial", 8, "bold" if demo_cd_locked else "bold underline"),
             )
         return (
-            "🧪 [DEMO] DAILY STOP BREACHED — NEW TRADES WILL AUTO-FLATTEN",
+            f"🧪 [DEMO] {_demo_stop_lbl} BREACHED — NEW TRADES WILL AUTO-FLATTEN",
             ("Arial", 11, "bold"),
             (
                 "Demo Lockout Preview Active  ·  Reset unlocks when preview finishes"
@@ -56015,6 +66949,66 @@ def _get_hud_breach_banner_text(n_cols=None):
                 else "Try '+100 NVDA' on Demo Pad to see revenge trades auto-flatten  ·  Click Here to Reset Demo ($25k) ↺"
             ),
             ("Arial", 9, "bold" if demo_cd_locked else "bold underline"),
+        )
+    if wk_breach_now:
+        if n_cols <= 2:
+            return (
+                "🚨 WEEKLY BREACH",
+                ("Arial", 10, "bold"),
+                (
+                    "OS LOCK TIMER ACTIVE"
+                    if live_cd_locked
+                    else (
+                        "LOCKED UNTIL MON 12AM ET"
+                        if wk_comm_now
+                        else "NEW TRADES AUTO-FLATTENED"
+                    )
+                ),
+                ("Arial", 8, "bold"),
+            )
+        if n_cols == 3:
+            return (
+                "🚨 WEEKLY STOP BREACHED — LOCKOUT MODE",
+                ("Arial", 10, "bold"),
+                (
+                    "OS LOCK COOLDOWN ACTIVE · SETTINGS UNLOCKS AFTER TIMER"
+                    if live_cd_locked
+                    else (
+                        "LOCKED UNTIL MONDAY 12:00 AM ET"
+                        if wk_comm_now
+                        else "NEW POSITIONS AUTO-FLATTENED · ADJUST WEEKLY LIMIT"
+                    )
+                ),
+                ("Arial", 8, "bold"),
+            )
+        if n_cols == 4:
+            return (
+                "🚨 WEEKLY STOP BREACHED — NEW POSITIONS WILL BE AUTO-FLATTENED",
+                ("Arial", 11, "bold"),
+                (
+                    "OS Lock Cooldown Active — '⚙ RAISE LIMITS' unlocks when timer finishes"
+                    if live_cd_locked
+                    else (
+                        "Locked Until Monday 12:00 AM ET  ·  New Positions Auto-Flattened"
+                        if wk_comm_now
+                        else "Click '⚙ RAISE LIMITS' below to adjust Weekly Loss Limit in Card 2"
+                    )
+                ),
+                ("Arial", 8, "bold"),
+            )
+        return (
+            "🚨 WEEKLY STOP BREACHED — ANY NEW POSITIONS WILL BE IMMEDIATELY FORCE-FLATTENED",
+            ("Arial", 11, "bold"),
+            (
+                "OS Lock Cooldown Active  ·  '⚙ RAISE LIMITS' unlocks when the cooldown timer finishes"
+                if live_cd_locked
+                else (
+                    "Weekly Limit Locked Until Monday 12:00 AM ET  ·  New Positions Will Be Auto-Flattened"
+                    if wk_comm_now
+                    else "Weekly Cap Reached  ·  Click '⚙ RAISE LIMITS' below to adjust Weekly Loss Limit in Card 2"
+                )
+            ),
+            ("Arial", 9, "bold"),
         )
     if n_cols <= 2:
         return (
@@ -56488,7 +67482,63 @@ def toggle_acct_badge(event=None):
     refresh_acct_badge()
 
 
-# === HUD PNL SPARKLINE ENGINE (RENDER & TOOLTIP) ===
+# === HUD PNL SPARKLINE & WEEKLY PNL TOOLTIPS ===
+def _format_weekly_pnl_hud_tooltip():
+    s_k = (
+        get_session_key(
+            getattr(active_adapter, "name", ""),
+            getattr(active_adapter, "account_id", ""),
+        )
+        if active_adapter is not None
+        else None
+    )
+    snap = get_live_weekly_status_snapshot(cfg=config, s_key=s_k)
+    wtd_v = float(snap.get("wtd_net_pnl", 0.0) or 0.0)
+    wk_days = snap.get("week_days") or []
+    day_parts = []
+    for d_row in wk_days:
+        if not d_row.get("has_entry") and d_row.get("weekday_idx", 0) >= 5:
+            continue
+        lbl_d = d_row.get("label", "")
+        val_d = (
+            format_dollar(d_row.get("net_pnl", 0.0))
+            if d_row.get("has_entry")
+            else "—"
+        )
+        day_parts.append(f"{lbl_d}: {val_d}")
+    lines = [
+        "WEEKLY PnL (Week-to-Date True Net PnL — Resets Mon 12:00 AM ET):",
+        "---",
+        f"• Week-to-Date Net | {format_dollar(wtd_v)}",
+    ]
+    if day_parts:
+        lines.append(f"• This Week | {'  ·  '.join(day_parts)}")
+    if snap.get("enabled"):
+        mode_lbl = (
+            "Trail Weekly Peak (Banked)"
+            if snap.get("mode") == "trailing"
+            else "Net From $0"
+        )
+        lk_tag = " (🔒 Locked Until Mon)" if snap.get("committed") else ""
+        lines.append(f"• Weekly Rule | {mode_lbl}{lk_tag}")
+        if snap.get("mode") == "trailing":
+            lines.append(
+                f"• Banked WTD Peak | {format_dollar(snap.get('banked_wtd_peak', 0.0))}"
+            )
+        lines.append(
+            f"• Active Weekly Stop | {format_dollar(snap.get('stop_wtd_pnl', 0.0))}"
+        )
+        if snap.get("weekly_breached_latched") or snap.get("is_weekly_breach"):
+            lines.append("• Status | 🚨 WEEKLY STOP BREACHED (Active Until Mon 12:00 AM ET)")
+        else:
+            lines.append(
+                f"• $ To Weekly Stop | ${float(snap.get('dist_to_weekly_stop', 0.0) or 0.0):,.2f}"
+            )
+    else:
+        lines.append("• Weekly Loss Limit | OFF (Enable in Settings -> Card 2)")
+    return "\n".join(lines)
+
+
 def _format_sparkline_tooltip():
     snap = _hud_last_spark_snap
     if not isinstance(snap, dict):
@@ -57207,7 +68257,11 @@ def rebuild_hud_columns():
             hdr_fg = (
                 "#6ee7b7"
                 if hud_tag in ("T2", "T3", "T4", "EXT LOCK")
-                else ("#e9d5ff" if is_demo else "#cccccc")
+                else (
+                    "#fde68a"
+                    if hud_tag == "WK CAP"
+                    else ("#e9d5ff" if is_demo else "#cccccc")
+                )
             )
         else:
             hdr_fg = "#e9d5ff" if is_demo else "#cccccc"
@@ -57253,6 +68307,12 @@ def rebuild_hud_columns():
                 relx=0.0, rely=1.0, relwidth=1.0, anchor="sw", height=5
             )
             hud_leash_bar.bind("<Configure>", _redraw_hud_leash_canvas)
+
+        if col_id == "weekly_pnl":
+            for _wkw in (col_frame, hdr_lbl, val_lbl):
+                attach_hud_widget_tooltip(
+                    _wkw, hud_root, _format_weekly_pnl_hud_tooltip
+                )
 
         if col_id == "pnl_sparkline" and ENABLE_HUD_SPARKLINE:
             hud_sparkline_idx = i
@@ -57468,13 +68528,15 @@ def _seed_hud_columns_from_known_state():
             eff_last_flat_eq=lf_f,
             eff_daily_min_eq=daily_min_equity,
             neutral_pending=True,
+            s_key=s_key,
+            live_seg_flat_high=seg_flat_realized_high_pnl,
         )
         can_seed_open = bool(
             _restored_session_was_flat
             or (_off_session_reconciled and current_is_flat)
         )
         if not can_seed_open:
-            for k_open in ("open_pnl", "net_pnl", "dist_to_term", "from_high"):
+            for k_open in ("open_pnl", "net_pnl", "weekly_pnl", "dist_to_term", "from_high"):
                 col_map[k_open] = ("---", "#262a2e")
             if "pnl_sparkline" in col_map:
                 col_map["pnl_sparkline"] = ("---", "#262a2e")
@@ -57591,7 +68653,11 @@ def update_gui(
                     new_hdr_fg = (
                         "#6ee7b7"
                         if hud_tag in ("T2", "T3", "T4", "EXT LOCK")
-                        else ("#e9d5ff" if is_demo_mode_active() else "#cccccc")
+                        else (
+                            "#fde68a"
+                            if hud_tag == "WK CAP"
+                            else ("#e9d5ff" if is_demo_mode_active() else "#cccccc")
+                        )
                     )
                     if (
                         hdr_w.cget("text") != new_hdr_txt
@@ -58182,7 +69248,7 @@ def reset_demo_sandbox_state(on_done=None):
     simulated locks, cooldowns, halts, and alarms. Fail-closed: returns False
     immediately whenever active_adapter is not DemoBrokerAdapter."""
     global start_equity, last_flat_equity, prev_flat_realized_pnl
-    global _last_round_trip_close_ts, _pending_subpoll_consec_reason
+    global _last_round_trip_close_ts, _pending_subpoll_consec_reason, _last_flat_rt_score_ctx
     global settled_realized_pnl, max_equity, daily_max_equity, daily_min_equity
     global win_trades, loss_trades, is_locked_down, active_breach_source
     global last_breach_trigger_net_pnl, _breach_pin_rt_pending, _breach_pin_retired, _lock_from_presync_save
@@ -58197,6 +69263,7 @@ def reset_demo_sandbox_state(on_done=None):
     global _off_session_peak_reconstructed
     global current_upside_tier, _cooldown_seq_id
     global daily_breach_settings_prompted
+    global active_seg_id, seg_flat_realized_high_pnl, net_at_rth_open, net_at_rth_close
 
     if not isinstance(active_adapter, DemoBrokerAdapter):
         return False
@@ -58208,6 +69275,12 @@ def reset_demo_sandbox_state(on_done=None):
         _cooldown_seq_id += 1
         ad.sim_reset_account(25000.0)
         demo_s_key = get_session_key("DEMO", ad.account_id)
+        _demo_memory_ledger.pop(demo_s_key, None)
+        _demo_memory_weekly_guard.pop(demo_s_key, None)
+        active_seg_id = _generate_segment_id()
+        seg_flat_realized_high_pnl = 0.0
+        net_at_rth_open = None
+        net_at_rth_close = None
         _clear_pnl_curve(demo_s_key)
         demo_pts_reset = _record_pnl_curve_point(
             demo_s_key,
@@ -58234,6 +69307,7 @@ def reset_demo_sandbox_state(on_done=None):
         settled_realized_pnl = 0.0
         _last_round_trip_close_ts = 0.0
         _pending_subpoll_consec_reason = None
+        _last_flat_rt_score_ctx = None
         max_equity = 25000.0
         daily_max_equity = 25000.0
         daily_min_equity = 25000.0
@@ -58262,6 +69336,7 @@ def reset_demo_sandbox_state(on_done=None):
         breach_visual_sim_active = False
         current_is_flat = True
         prev_pos_snapshot = {}
+        _reset_open_wave_state(cold_launch=True)
         ov_ref = _active_penalty_box_overlay
         _active_penalty_box_overlay = None
     stop_active_tts()
@@ -58298,6 +69373,7 @@ def reset_demo_sandbox_state(on_done=None):
                     "realized_pnl": ("$0.00", "#2c3e50"),
                     "open_pnl": ("$0.00", "#2c3e50"),
                     "net_pnl": ("$0.00", "#2c3e50"),
+                    "weekly_pnl": ("$0.00", "#2c3e50"),
                     "pnl_sparkline": ("" if ENABLE_HUD_SPARKLINE else "---", "#262a2e"),
                     "terminate_lvl": (format_dollar(st_pnl_r), c3_bg_r),
                     "dist_to_term": (format_dist_to_stop_hud(dist_r, False), "#2c3e50"),
@@ -59097,6 +70173,7 @@ def open_demo_simulator_pad(parent_win=None, from_user_click=False):
                 current_upside_tier = compute_upside_tier(is_rth(), 0.0, config)
                 current_is_flat = True
                 prev_pos_snapshot = {}
+                _reset_open_wave_state(cold_launch=True)
             else:
                 ad.sim_close_all_manual()
                 eq_after, _, _, _, _ = ad.fetch_account_data()
@@ -59109,6 +70186,7 @@ def open_demo_simulator_pad(parent_win=None, from_user_click=False):
                         settled_realized_pnl = prev_flat_realized_pnl
                 current_is_flat = True
                 prev_pos_snapshot = {}
+                _reset_open_wave_state(cold_launch=True)
         stop_active_tts()
         if ov_ref is not None:
             try:
@@ -59171,6 +70249,7 @@ def open_demo_simulator_pad(parent_win=None, from_user_click=False):
     def _trig_tilt_loss():
         global loss_trades, last_flat_equity, prev_flat_realized_pnl
         global settled_realized_pnl, prev_pos_snapshot, current_is_flat
+        global _open_wave_cursor
         ad = _get_demo_adapter()
         if ad is None:
             return
@@ -59181,6 +70260,7 @@ def open_demo_simulator_pad(parent_win=None, from_user_click=False):
             loss_trades = int(loss_trades or 0) + 1
             recent_loss_timestamps.append(time.time())
             prev_pos_snapshot = {}
+            _reset_open_wave_state(cold_launch=False)
         min_l = abs(float(config.get("consec_loss_min_dollars", 25.0)))
         loss_amt = round(min_l + 15.0, 2)
         _prepare_for_demo_scenario(
@@ -59203,6 +70283,10 @@ def open_demo_simulator_pad(parent_win=None, from_user_click=False):
         prev_flat_realized_pnl = pre_real
         settled_realized_pnl = pre_real
         prev_pos_snapshot = {k: dict(v) for k, v in (open_snap or {}).items()}
+        _reset_open_wave_state(cold_launch=False)
+        _open_wave_cursor = pre_real
+        _open_wave_realized["NVDA"] = 0.0
+        _open_wave_acted_syms.add("NVDA")
         ad.sim_close_all_manual()
         eq_now, _, _, _, _ = ad.fetch_account_data()
         if eq_now is not None:
@@ -59838,10 +70922,13 @@ def start_gui():
                         "GUARDRAIL",
                         "User confirmed app exit during active session lock (never ask again — confirm_quit_during_lockout=False).",
                     )
-                elif "commit_today" in (q_ev_hud.get("reasons") or ()):
+                elif any(
+                    r in (q_ev_hud.get("reasons") or ())
+                    for r in ("commit_today", "commit_week")
+                ):
                     log_event(
                         "GUARDRAIL",
-                        "User confirmed app exit during COMMITTED session (10s Commit Today check acknowledged).",
+                        "User confirmed app exit during COMMITTED session (10s Commit Today / Commit Week check acknowledged).",
                     )
                 else:
                     log_event(
@@ -61657,6 +72744,36 @@ def _check_version_switch_guardrails(
             f"BLOCKED: Attempted {action_label.lower()} while 'Commit Rulebook for Today' is active.",
             f"{action_label} is locked until 00:00 Midnight ET because 'Commit Rulebook for Today' is active.",
         )
+
+    wk_start_ver = get_week_start_str(today_str)
+    if (
+        callable(globals().get("is_real_broker_weekly_committed"))
+        and globals()["is_real_broker_weekly_committed"](mem_cfg, today_override=today_str)
+    ) or (
+        not in_demo_now
+        and callable(globals().get("is_weekly_limit_committed"))
+        and globals()["is_weekly_limit_committed"](mem_cfg, today_override=today_str)
+    ):
+        return _deny(
+            "GUARDRAIL",
+            f"[WEEKLY] BLOCKED: Attempted {action_label.lower()} while 'Lock Weekly Limit Until Monday' is active.",
+            f"{action_label} is locked until Monday 12:00 AM ET because 'Lock Weekly Limit' is active.",
+        )
+
+    wk_en_ver = bool(mem_cfg.get("enable_weekly_loss_limit", False))
+    for wg_k, wg_v in (mem_cfg.get("weekly_guard") or {}).items():
+        if _is_demo_session_key(wg_k) or not isinstance(wg_v, dict):
+            continue
+        wg_locked_wk = str(wg_v.get("locked_week_start") or "")[:10] == wk_start_ver
+        if (
+            str(wg_v.get("breached_week_start") or "")[:10] == wk_start_ver
+            and (wk_en_ver or wg_locked_wk)
+        ):
+            return _deny(
+                "GUARDRAIL",
+                f"[WEEKLY] BLOCKED: Attempted {action_label.lower()} while Weekly Loss Limit Breach Lockout is active on {_format_acct_mask_for_log(wg_k)}.",
+                f"{action_label} is blocked while your Weekly Loss Limit is breached.",
+            )
 
     if not in_demo_now and globals().get("done_for_today", False):
         return _deny(

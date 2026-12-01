@@ -2,6 +2,7 @@
 conf/
 *token*
 enforcer_config.json
+enforcer_daily_ledger.json
 enforcer_log.txt
 *.log
 *.log.*
@@ -23,10 +24,12 @@ dist/
 AGENTS.md
 GEMINI.md
 ask_claude.py
+tools/
 .claude/
 .claude_debate_prompt.txt
 .claude_last_session.json
 test_enforcer.py
+.test_tmp/
 beta_logs/
 PnL_Enforcer_Beta_Logs/
 external_patches/
