@@ -5,7 +5,7 @@ Not financial advice; no guarantee of loss prevention; not affiliated with Schwa
 See LICENSE.txt for full terms, limitation of liability, and indemnification.
 """
 
-APP_VERSION = "0.9.95"
+APP_VERSION = "0.9.96"
 
 import os
 import io
@@ -1098,14 +1098,19 @@ class NeonBarCanvas(tk.Canvas):
             self.create_rectangle(0, 0, 3, h, fill=self._core_color, outline="")
 
 
-_ASTRAL_EMOJI_RUN_RE = re.compile(r"((?:[\U0001F000-\U0001FAFF]\uFE0F?)+)")
+_ASTRAL_EMOJI_RUN_RE = re.compile(
+    r"((?:[\U0001F000-\U0001FAFF]\uFE0F?|\u26A0\uFE0F|\u2728\uFE0F?)+)"
+)
 _FONT_MEASURE_INT_CACHE = {}
 
 
 def _has_astral_emoji(text):
     if not text:
         return False
-    for ch in str(text):
+    s = str(text)
+    if "\u26a0\ufe0f" in s or "\u2728" in s:
+        return True
+    for ch in s:
         o = ord(ch)
         if 0x1F000 <= o <= 0x1FAFF:
             return True
@@ -1163,11 +1168,12 @@ def _measure_tk_text_px(widget, font_spec, seg_text, asc_px=None):
 
 def _compute_emoji_lift_px(asc_px, y_center=None, linespace_px=None):
     """Computes the upward baseline lift in pixels for Win32 Segoe UI Emoji
-    fallback glyphs (2px at 100% DPI 8-12pt; scales cleanly at 125%/150% DPI),
-    clamped so top ink never clips above y=0 on compact capsules."""
-    lift = max(2, int(round(float(asc_px) * 0.16)))
-    if y_center is not None and linespace_px is not None:
-        headroom = int(float(y_center) - (float(linespace_px) / 2.0))
+    fallback glyphs (2px at 100% DPI 8-10pt; 3px on 11-13pt ALL-CAPS headers;
+    scales cleanly at 125%/150% DPI), clamped so top ink never clips above y=0
+    on ultra-compact capsules."""
+    lift = max(2, int(round(float(asc_px) * 0.19)))
+    if y_center is not None:
+        headroom = int(float(y_center) - (float(asc_px) * 0.5))
         if headroom >= 1:
             lift = min(lift, headroom)
     return max(1, lift)
@@ -1374,10 +1380,11 @@ class AlignedEmojiLabel(tk.Canvas):
         asc_px, lsp_px = _get_tk_font_metrics_px(self, self._font)
         txt_w = _measure_tk_text_px(self, self._font, self._text, asc_px)
         req_w = max(2, int(txt_w + (2 * self._padx) + 2))
+        extra_h = 4 if _has_astral_emoji(self._text) else 2
         req_h = (
             int(self._fixed_height)
             if self._fixed_height is not None
-            else max(2, int(lsp_px + (2 * self._pady) + 2))
+            else max(2, int(lsp_px + (2 * self._pady) + extra_h))
         )
         return req_w, req_h
 
@@ -1467,10 +1474,11 @@ class AlignedEmojiLabel(tk.Canvas):
 
 def _make_emoji_header_label(parent, **kwargs):
     """Factory for single-line modal/banner headers: returns AlignedEmojiLabel
-    only when text contains U+1F000..U+1FAFF and has no wraplength, otherwise
-    returns a standard tk.Label."""
+    only when text contains U+1F000..U+1FAFF / ⚠️ / ✨ and has no wraplength,
+    otherwise returns a standard tk.Label."""
     if "wraplength" not in kwargs and _has_astral_emoji(kwargs.get("text", "")):
         return AlignedEmojiLabel(parent, **kwargs)
+    kwargs.pop("fixed_height", None)
     return tk.Label(parent, **kwargs)
 
 
@@ -14201,15 +14209,15 @@ def prompt_schwab_oauth_url_dialog(auth_url=""):
 
     hdr_row = tk.Frame(dlg, bg="#0d1117")
     hdr_row.pack(fill="x", pady=(0, 8))
-    tk.Label(
+    _make_emoji_header_label(
         hdr_row,
-        text="🔐 SCHWAB 7-DAY SECURITY LOGIN (STEP-BY-STEP)",
+        text="🔐  SCHWAB 7-DAY SECURITY LOGIN (STEP-BY-STEP)",
         font=("Arial", 12, "bold"),
         fg="#5dade2",
         bg="#0d1117",
         anchor="w",
     ).pack(side="left")
-    tk.Label(
+    _make_emoji_header_label(
         hdr_row,
         text="🔒 7-DAY TOKEN RENEWAL",
         font=("Arial", 8, "bold"),
@@ -14227,11 +14235,11 @@ def prompt_schwab_oauth_url_dialog(auth_url=""):
         steps_outer, core_color="#38bdf8", card_bg="#131922", glow_on=True
     ).pack(side="left", fill="y")
     steps_frame = tk.Frame(
-        steps_outer, bg="#131922", padx=18, pady=14
+        steps_outer, bg="#131922", padx=18, pady=12
     )
     steps_frame.pack(side="left", fill="both", expand=True)
 
-    def _add_login_step_line(parent_f, segments, pady=(0, 2)):
+    def _add_login_step_line(parent_f, segments, pady=(0, 3)):
         row = tk.Frame(parent_f, bg="#131922")
         row.pack(fill="x", pady=pady)
         for seg_txt, seg_fg, seg_font, seg_bg in segments:
@@ -14254,65 +14262,85 @@ def prompt_schwab_oauth_url_dialog(auth_url=""):
         steps_frame,
         [
             (" STEP 1 ", "#7dd3fc", _c_fnt, "#1a2636"),
-            ("  Log into Charles Schwab in the browser window that just opened and click ", "#dce4ee", _s_fnt, None),
-            (" Approve ", "#6ee7b7", _c_fnt, "#112a20"),
-            (".", "#dce4ee", _s_fnt, None),
+            ("  Log in to ", "#dce4ee", _s_fnt, None),
+            ("Charles Schwab", "#ffffff", _s_bld, None),
+            (" in the browser window that just opened.", "#dce4ee", _s_fnt, None),
         ],
-        pady=(0, 4),
+        pady=(0, 2),
     )
 
     link_lbl = tk.Label(
         steps_frame,
-        text="🌐 Click Here to Open / Re-Open the Charles Schwab Login Page in Your Browser ↗",
-        font=("Arial", 10, "bold underline"),
+        text="Click Here to Open / Re-Open the Charles Schwab Login Page in Your Browser ↗",
+        font=("Arial", 9, "bold underline"),
         fg="#38bdf8",
         bg="#131922",
         cursor="hand2",
         anchor="w",
     )
-    link_lbl.pack(fill="x", padx=8, pady=(0, 8))
+    link_lbl.pack(fill="x", padx=(76, 4), pady=(0, 6))
     link_lbl.bind("<Button-1>", lambda _e: webbrowser.open(login_url))
-
-    tk.Frame(steps_frame, bg="#222d3d", height=1).pack(fill="x", pady=(0, 8))
 
     _add_login_step_line(
         steps_frame,
         [
             (" STEP 2 ", "#7dd3fc", _c_fnt, "#1a2636"),
-            ("  Your browser will redirect to a blank ", "#dce4ee", _s_fnt, None),
-            (" This site can't be reached (127.0.0.1) ", "#fde68a", _c_fnt, "#33220c"),
-            (" page — ", "#dce4ee", _s_fnt, None),
-            (" 100% Normal! ", "#6ee7b7", _c_fnt, "#112a20"),
+            ("  Scroll down, check the box to approve, click ", "#dce4ee", _s_fnt, None),
+            (" Continue ", "#bae6fd", _s_bld, "#1a2636"),
+            (", then click ", "#dce4ee", _s_fnt, None),
+            (" Accept ", "#6ee7b7", _c_fnt, "#112a20"),
+            (".", "#dce4ee", _s_fnt, None),
         ],
-        pady=(0, 8),
+        pady=(2, 4),
     )
-
-    tk.Frame(steps_frame, bg="#222d3d", height=1).pack(fill="x", pady=(0, 8))
 
     _add_login_step_line(
         steps_frame,
         [
             (" STEP 3 ", "#7dd3fc", _c_fnt, "#1a2636"),
+            ("  If you have more than one account, check the box for the account you ", "#dce4ee", _s_fnt, None),
+            ("Day Trade", "#ffffff", _s_bld, None),
+            (" in, then click ", "#dce4ee", _s_fnt, None),
+            (" Continue ", "#bae6fd", _s_bld, "#1a2636"),
+            (".", "#dce4ee", _s_fnt, None),
+        ],
+        pady=(2, 4),
+    )
+
+    _add_login_step_line(
+        steps_frame,
+        [
+            (" STEP 4 ", "#7dd3fc", _c_fnt, "#1a2636"),
+            ("  Click ", "#dce4ee", _s_fnt, None),
+            (" Done ", "#6ee7b7", _c_fnt, "#112a20"),
+            (" — your browser will redirect to a blank ", "#dce4ee", _s_fnt, None),
+            (" This site can't be reached (127.0.0.1) ", "#fde68a", _c_fnt, "#33220c"),
+            (" page (", "#dce4ee", _s_fnt, None),
+            ("100% Normal!", "#6ee7b7", _s_bld, None),
+            (").", "#dce4ee", _s_fnt, None),
+        ],
+        pady=(2, 6),
+    )
+
+    tk.Frame(steps_frame, bg="#222d3d", height=1).pack(fill="x", pady=(0, 6))
+
+    _add_login_step_line(
+        steps_frame,
+        [
+            (" STEP 5 ", "#7dd3fc", _c_fnt, "#1a2636"),
             ("  Copy the full ", "#dce4ee", _s_fnt, None),
             (" https://127.0.0.1/?code=... ", "#6ee7b7", _c_fnt, "#112a20"),
-            (" URL from your browser address bar", "#dce4ee", _s_fnt, None),
+            (" URL from your browser address bar,", "#dce4ee", _s_fnt, None),
         ],
         pady=(0, 2),
     )
     _add_login_step_line(
         steps_frame,
-        (
-            [
-                ("           — auto-fills from your clipboard ", "#94a3b8", _s_fnt, None),
-                (" when you switch back here! ", "#7dd3fc", _s_bld, None),
-            ]
-            if auto_clip
-            else [
-                ("           — then click ", "#94a3b8", _s_fnt, None),
-                (" Paste from Clipboard ", "#bae6fd", _s_bld, "#1a2636"),
-                (" below (or press Ctrl+V in the box).", "#94a3b8", _s_fnt, None),
-            ]
-        ),
+        [
+            ("           then click ", "#94a3b8", _s_fnt, None),
+            (" Paste from Clipboard ", "#bae6fd", _s_bld, "#1a2636"),
+            (" below (or press Ctrl+V in the box).", "#94a3b8", _s_fnt, None),
+        ],
         pady=(0, 0),
     )
 
@@ -14341,9 +14369,7 @@ def prompt_schwab_oauth_url_dialog(auth_url=""):
     url_entry.focus_set()
 
     waiting_status_txt = (
-        "⏳ Waiting for https://127.0.0.1/?code=... URL — auto-fills when you switch back to this window."
-        if auto_clip
-        else "⏳ Waiting for https://127.0.0.1/?code=... URL — click 'Paste from Clipboard' or press Ctrl+V after copying."
+        "⏳ Waiting for https://127.0.0.1/?code=... URL — click 'Paste from Clipboard' or press Ctrl+V after copying."
     )
 
     status_lbl = tk.Label(
@@ -14415,7 +14441,7 @@ def prompt_schwab_oauth_url_dialog(auth_url=""):
                 url_entry.delete(0, "end")
                 url_entry.insert(0, clip)
                 status_lbl.config(
-                    text="✓ Redirect URL auto-detected from your clipboard! Click 'Complete Schwab Login >>' below.",
+                    text="✓ Valid Schwab redirect URL entered! Click 'Complete Schwab Login >>' below.",
                     fg="#58d68d"
                 )
         except Exception:
@@ -23066,9 +23092,9 @@ def show_liability_waiver():
     w.resizable(False, False)
     w.attributes("-topmost", True)
 
-    tk.Label(
+    _make_emoji_header_label(
         w,
-        text=f"⚠️ EXPERIMENTAL BETA SOFTWARE — ASSUMPTION OF RISK (v{WAIVER_VERSION})",
+        text=f"⚠️  EXPERIMENTAL BETA SOFTWARE — ASSUMPTION OF RISK (v{WAIVER_VERSION})",
         font=("Arial", 13, "bold"),
         fg="#fbbf24",
         bg="#0d1117",
@@ -23393,10 +23419,10 @@ def show_options_flatten_beta_waiver(parent=None, force_prompt=True):
 
     dlg.protocol("WM_DELETE_WINDOW", on_decline)
 
-    tk.Label(
+    _make_emoji_header_label(
         dlg,
         text=(
-            f"⚠️ EXPERIMENTAL BETA FEATURE — OPTIONS AUTO-FLATTEN WAIVER "
+            f"⚠️  EXPERIMENTAL BETA FEATURE — OPTIONS AUTO-FLATTEN WAIVER "
             f"(v{OPTIONS_WAIVER_VERSION})"
         ),
         font=("Arial", 13, "bold"),
@@ -23684,9 +23710,9 @@ def show_broker_setup_wizard(broker_name, parent=None):
 
     hdr_row = tk.Frame(wiz, bg="#0d1117")
     hdr_row.pack(fill="x", pady=(0, 10))
-    tk.Label(
+    _make_emoji_header_label(
         hdr_row,
-        text=f"▶ 🔑 {broker_name} API CREDENTIAL SETUP",
+        text=f"🔑  {broker_name} API CREDENTIAL SETUP",
         font=("Arial", 12, "bold"),
         fg="#38bdf8",
         bg="#0d1117",
@@ -23695,11 +23721,11 @@ def show_broker_setup_wizard(broker_name, parent=None):
 
     if broker_name == "SCHWAB":
         portal_url = "https://developer.schwab.com"
-        portal_btn_lbl = "🌐 Open Schwab Developer Portal ↗"
-        guide_title = "HOW TO GET YOUR SCHWAB API KEYS (One-Time Setup)"
+        portal_btn_lbl = "Open Schwab Developer Portal ↗"
+        guide_title = "HOW TO GET YOUR SCHWAB CLIENT ID & SECRET (One-Time Setup)"
     else:
         portal_url = "https://developer.webull.com/apis/docs/authentication/IndividualApplicationAPI"
-        portal_btn_lbl = "🌐 Open Webull API Setup Guide ↗"
+        portal_btn_lbl = "Open Webull API Setup Guide ↗"
         guide_title = "HOW TO GET YOUR WEBULL OPENAPI KEYS (One-Time Setup)"
 
     make_stadium_button(
@@ -23843,9 +23869,9 @@ def show_broker_setup_wizard(broker_name, parent=None):
                     ("Once your App status changes to ", "#b8c7d9", ("Arial", 10, "bold"), None),
                     ("Ready for Use", "#69f0ae", ("Arial", 10, "bold"), "#122b22"),
                     (", paste your ", "#b8c7d9", ("Arial", 10, "bold"), None),
-                    ("App Key", "#ffffff", ("Arial", 10, "bold"), None),
+                    ("Client ID", "#ffffff", ("Arial", 10, "bold"), None),
                     (" & ", "#b8c7d9", ("Arial", 10, "bold"), None),
-                    ("App Secret", "#ffffff", ("Arial", 10, "bold"), None),
+                    ("Client Secret", "#ffffff", ("Arial", 10, "bold"), None),
                     (" into the fields below.", "#b8c7d9", ("Arial", 10, "bold"), None),
                 ]
             ],
@@ -23859,13 +23885,14 @@ def show_broker_setup_wizard(broker_name, parent=None):
                     (", your browser will open to log into Schwab and approve your account.", "#b8c7d9", ("Arial", 10, "bold"), None),
                 ],
                 [
-                    ("After approving, copy the full ", "#b8c7d9", ("Arial", 10, "bold"), None),
+                    ("Once redirected to the blank ", "#b8c7d9", ("Arial", 10, "bold"), None),
                     ("https://127.0.0.1/?code=...", "#7dd3fc", ("Consolas", 10, "bold"), "#192536"),
-                    (" URL from your browser address bar", "#b8c7d9", ("Arial", 10, "bold"), None),
+                    (" page, copy that full URL from your", "#b8c7d9", ("Arial", 10, "bold"), None),
                 ],
                 [
-                    ("— our popup window will ", "#94a3b8", ("Arial", 10, "bold"), None),
-                    ("auto-detect it directly from your clipboard!", "#ffffff", ("Arial", 10, "bold"), None),
+                    ("browser address bar and click ", "#94a3b8", ("Arial", 10, "bold"), None),
+                    ("Paste from Clipboard", "#bae6fd", ("Arial", 10, "bold"), "#1a2636"),
+                    (" (or press Ctrl+V) in the login popup.", "#94a3b8", ("Arial", 10, "bold"), None),
                 ],
             ],
         )
@@ -23931,13 +23958,22 @@ def show_broker_setup_wizard(broker_name, parent=None):
     form = tk.Frame(wiz, bg="#0d1117")
     form.pack(fill="x", pady=4)
 
+    key_lbl_txt = (
+        "SCHWAB Client ID:" if broker_name == "SCHWAB" else f"{broker_name} App Key:"
+    )
+    sec_lbl_txt = (
+        "SCHWAB Client Secret:"
+        if broker_name == "SCHWAB"
+        else f"{broker_name} App Secret:"
+    )
+
     tk.Label(
         form,
-        text=f"{broker_name} App Key:",
+        text=key_lbl_txt,
         font=("Arial", 10, "bold"),
         fg="#dce4ee",
         bg="#0d1117",
-        width=18,
+        width=21,
         anchor="w"
     ).grid(row=0, column=0, pady=6, sticky="w")
     tk.Entry(
@@ -23956,11 +23992,11 @@ def show_broker_setup_wizard(broker_name, parent=None):
 
     tk.Label(
         form,
-        text=f"{broker_name} App Secret:",
+        text=sec_lbl_txt,
         font=("Arial", 10, "bold"),
         fg="#dce4ee",
         bg="#0d1117",
-        width=18,
+        width=21,
         anchor="w"
     ).grid(row=1, column=0, pady=6, sticky="w")
     tk.Entry(
@@ -23982,9 +24018,14 @@ def show_broker_setup_wizard(broker_name, parent=None):
         k = var_key.get().strip()
         s = var_sec.get().strip()
         if not k or not s:
+            missing_pair = (
+                "Schwab Client ID and Client Secret"
+                if broker_name == "SCHWAB"
+                else f"{broker_name} App Key and App Secret"
+            )
             messagebox.showwarning(
                 "Missing Credentials",
-                f"Please paste both your {broker_name} App Key and App Secret.",
+                f"Please paste both your {missing_pair}.",
                 parent=wiz
             )
             return
@@ -48401,7 +48442,7 @@ def show_preflight_window(
 
         hdr_r = tk.Frame(dlg, bg="#0d1117")
         hdr_r.pack(fill="x", pady=(0, 6))
-        tk.Label(
+        _make_emoji_header_label(
             hdr_r,
             text="🔒  WTD PnL IS ALREADY PAST THIS WEEKLY LIMIT",
             font=("Arial", 12, "bold"),
@@ -53742,7 +53783,7 @@ def show_preflight_window(
 
         hdr_row = tk.Frame(dlg, bg="#0d1117")
         hdr_row.pack(fill="x", pady=(0, 6))
-        tk.Label(
+        _make_emoji_header_label(
             hdr_row,
             text=f"⚠️  ENABLE {app_label.upper()} KILL-SWITCH (WHEN FLAT)?",
             font=("Arial", 12, "bold"),
@@ -54118,7 +54159,7 @@ def show_preflight_window(
 
         hdr_r = tk.Frame(dlg, bg="#0d1117")
         hdr_r.pack(fill="x", pady=(0, 6))
-        tk.Label(
+        _make_emoji_header_label(
             hdr_r,
             text=(
                 "🧪  DEMO REHEARSAL — LOCK WEEKLY LIMIT UNTIL MONDAY?"
@@ -54150,7 +54191,7 @@ def show_preflight_window(
             pady=10,
         )
         wb.pack(fill="x", pady=(0, 12))
-        tk.Label(
+        _make_emoji_header_label(
             wb,
             text=f"🔒  LOCKED UNTIL {unlock_info['monday_label'].upper()} ({unlock_info['remaining_str']} REMAINING)",
             font=("Arial", 10, "bold"),
@@ -56909,7 +56950,7 @@ def show_preflight_window(
             bg="#0d1117",
             anchor="w",
         ).pack(side="left")
-        tk.Label(
+        _make_emoji_header_label(
             hdr_row,
             text=(
                 "ACTIVE UNTIL 00:00 MIDNIGHT ET"
@@ -64354,7 +64395,7 @@ def show_preflight_window(
         "Open the interactive Demo Simulator Controls pad to test simulated positions,\n"
         "nudge live PnL, and rehearse stop/halt/lockout scenarios with zero real orders.",
     )
-    demo_pf_banner_lbl = tk.Label(
+    demo_pf_banner_lbl = _make_emoji_header_label(
         demo_footer_banner,
         text="🧪 DEMO SANDBOX ($25K)",
         font=("Arial", 8, "bold"),
@@ -69630,9 +69671,9 @@ def open_demo_simulator_pad(parent_win=None, from_user_click=False):
 
     hdr_row = tk.Frame(win, bg="#0d1117")
     hdr_row.pack(fill="x", pady=(0, 6))
-    tk.Label(
+    _make_emoji_header_label(
         hdr_row,
-        text="🧪 DEMO SIMULATOR CONTROLS",
+        text="🧪  DEMO SIMULATOR CONTROLS",
         font=("Arial", 10, "bold"),
         fg="#c4b5fd",
         bg="#0d1117",
@@ -70971,13 +71012,14 @@ def start_gui():
         height=20,
     )
     hud_demo_top_bar.pack_propagate(False)
-    hud_demo_top_lbl = tk.Label(
+    hud_demo_top_lbl = _make_emoji_header_label(
         hud_demo_top_bar,
         text="🧪 DEMO SIMULATOR SANDBOX ($25K PAPER) — ZERO REAL ORDERS · OS LOCKS DISABLED",
         font=("Arial", 8, "bold"),
         fg="#f3e8ff",
         bg="#3b0764",
         anchor="center",
+        fixed_height=18,
     )
     hud_demo_top_lbl.pack(fill="both", expand=True)
     for _dw in (hud_demo_top_bar, hud_demo_top_lbl):
@@ -74327,9 +74369,9 @@ def prompt_desktop_tidy_dialog(parent_pf=None, cancel_pf_fn=None):
     dlg.resizable(False, False)
     dlg.attributes("-topmost", True)
 
-    tk.Label(
+    _make_emoji_header_label(
         dlg,
-        text="▶ ✨ KEEP YOUR DESKTOP TIDY?  (100% OPTIONAL)",
+        text="✨  KEEP YOUR DESKTOP TIDY?  (100% OPTIONAL)",
         font=("Arial", 11, "bold"),
         fg="#7dd3fc",
         bg="#0d1117",
@@ -74704,7 +74746,7 @@ def show_release_notes_dialog(
     )
     _make_emoji_header_label(
         hdr_row,
-        text=f"▶ 📋 RELEASE NOTES & CHANGELOG  ({_rn_ver_badge})",
+        text=f"📋  RELEASE NOTES & CHANGELOG  ({_rn_ver_badge})",
         font=("Arial", 12, "bold"),
         fg="#38bdf8",
         bg="#0d1117",

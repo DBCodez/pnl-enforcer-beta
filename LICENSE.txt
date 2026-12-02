@@ -1,6 +1,6 @@
-MIT License & Experimental Trading Software Disclaimer
+MIT License & Trading Software Risk Disclaimer
 
-Copyright (c) 2026 PnL Enforcer Beta Contributors
+Copyright (c) 2026 PnL Enforcer Contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -9,9 +9,9 @@ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
 copies of the Software, and to permit persons to whom the Software is
 furnished to do so, subject to the following conditions:
 
-The above copyright notice, this permission notice, and the Trading & Financial
-Risk Disclaimer below shall be included in all copies or substantial portions
-of the Software.
+The above copyright notice, this permission notice, and the Trading, Financial
+Risk & Regulatory Disclaimer below shall be included in all copies or
+substantial portions of the Software.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
@@ -32,45 +32,58 @@ TRADING, FINANCIAL RISK & REGULATORY DISCLAIMER:
    spreads, market gaps, trading halts, and software bugs. The Software DOES NOT
    and CANNOT guarantee that trading losses will be capped at your configured
    thresholds. Actual account losses may significantly exceed configured limits.
-   Post-Breach Force-Flatten, voluntary session locks (`Done for Today` and
-   `Commit Today`), and manual emergency liquidation (`HOLD 2s: FLATTEN`) rely
-   on client-side API polling and order routing rather than a broker-side account
-   restriction; new orders can still be submitted and filled at your broker
-   before the next polling cycle detects them, and all such controls carry the
-   same outage, latency, rate-limit, halt, spread, and slippage risks. When
-   `Auto-Flatten Equities` is OFF or `Alarms Only` is ON, breaches produce
-   alerts only and a breached Daily Stop remains disarmed until re-armed or
-   re-zeroed. Any `Trade API` permission check (`VERIFIED`, `BLOCKED`, or
-   `UNCONFIRMED`) is a point-in-time informational check and does not guarantee
-   that future live orders will be accepted. In-app version rollback (`Revert to
-   Previous Version`) restores only local program files (`enforcer.py.prev` /
-   `CHANGELOG.md.prev`) and does not roll back saved configuration, session
-   baselines, or active lockouts in your user directory.
+   Post-Breach Force-Flatten, Single-Trade (`Open PnL`) wave stops, Rolling
+   `Weekly Loss Limit` (`Net From $0` / `Trail Weekly Peak` and `Backfill Past
+   Logs` via local `enforcer_daily_ledger.json`), `Session Pacing` (`Allowed
+   Trading Window ET` and `Max Trades Per Day`), `Consecutive Loss` / `Open Loss`
+   cooldowns, voluntary session/weekly commitments (`Done for Today`, `Commit
+   Today`, and `Lock Weekly Limit Until Monday`), and manual emergency
+   liquidation (`HOLD 2s: FLATTEN`) rely exclusively on local client-side API
+   polling, local disk state, and order routing rather than a broker-side account
+   restriction: new orders can still be submitted and filled at your broker
+   before the next polling cycle detects them or whenever the Software is closed,
+   and `Weekly Loss Limit` tracks only days recorded while the Software was
+   running or manually backfilled by you. Local Windows workstation locks
+   (`LockWorkStation`), trading-platform process termination, and `Post-Lockout
+   Quit Check` countdown dialogs operate solely as local PC deterrents and do not
+   restrict broker access from mobile devices, web browsers, or other machines.
+   When `Auto-Flatten Equities` is OFF or `Alarms Only` is ON, breaches produce
+   alerts only and a breached stop remains disarmed until re-armed or re-zeroed.
+   Any `Trade API` permission check (`VERIFIED`, `BLOCKED`, or `UNCONFIRMED`) is
+   a point-in-time informational check and does not guarantee that future live
+   orders will be accepted. Optional `Mobile Push Alerts` (`ntfy` / `Pushover`)
+   are best-effort third-party informational notifications with no delivery or
+   latency guarantee. In-app version rollback (`Revert to Previous Version`) and
+   `Switch Release Channel` update local program files (`enforcer.py.prev` /
+   `CHANGELOG.md.prev`) only and do not roll back saved configuration,
+   `enforcer_daily_ledger.json`, session baselines, or active lockouts in your
+   user directory.
 
 3. EQUITIES, OPTIONS, IGNORED POSITIONS & DEMO SIMULATOR:
    (a) Equities (Stocks): Tracked for HUD PnL display, warning sirens, and
        automated Market (9:30 AM – 4:00 PM ET) or Extended-Hours Limit liquidation.
    (b) Options Contracts: Tracked for HUD PnL display and audio warning sirens
        ONLY by default (`Include Options in Auto-Flatten` is OFF by default).
-       Automated stops, `Done for Today`, Post-Breach Force-Flatten, and manual
-       `HOLD 2s: FLATTEN` liquidate tracked equities ONLY unless you explicitly
-       enable the optional experimental BETA Options Auto-Flatten feature,
-       accept the separate BETA Options Auto-Flatten Risk Waiver, and are within
-       Regular Trading Hours (9:30 AM – 4:00 PM ET), in which case the Software
-       submits single-leg Market orders (`BUY_TO_CLOSE` / `SELL_TO_CLOSE`) that
-       carry severe bid-ask spread, illiquidity, multi-leg legging, and market-
-       order slippage risks. Otherwise, option positions remain open and you are
-       100% solely responsible for closing them manually.
+       Automated stops, `Done for Today`, Post-Breach Force-Flatten, `Session
+       Pacing`, and manual `HOLD 2s: FLATTEN` liquidate tracked equities ONLY
+       unless you explicitly enable the optional experimental BETA Options
+       Auto-Flatten feature, accept the separate BETA Options Auto-Flatten Risk
+       Waiver, and are within Regular Trading Hours (9:30 AM – 4:00 PM ET), in
+       which case the Software submits single-leg Market orders (`BUY_TO_CLOSE` /
+       `SELL_TO_CLOSE`) that carry severe bid-ask spread, illiquidity, multi-leg
+       legging, and market-order slippage risks. Otherwise, option positions
+       remain open and you are 100% solely responsible for closing them manually.
    (c) Ignored Pre-Existing Positions (`Swing / Hold`): Any position marked as
        Ignored is excluded from daytrade PnL calculations, warning sirens, daily
-       stops, order cancellation, and automated liquidation. You are 100% solely
-       responsible for monitoring and managing all ignored positions directly in
-       your brokerage platform.
+       and weekly stops, order cancellation, and automated liquidation. You are
+       100% solely responsible for monitoring and managing all ignored positions
+       directly in your brokerage platform.
    (d) Demo Simulator Mode (`DEMO`): Operates exclusively on local synthetic
        paper state (`$25,000` sandbox) with zero brokerage orders submitted and
        Windows OS lockouts disabled. Demo-mode session locks (including `Commit
-       Today` and `Done Today`) do not apply to live brokerage accounts; switching
-       back to a live broker immediately resumes your configured live rules.
+       Today`, `Lock Weekly Limit`, and `Done Today`) do not apply to live
+       brokerage accounts; switching back to a live broker immediately resumes
+       your configured live rules.
 
 4. NO BROKER AFFILIATION: This Software is an independent third-party tool and is
    not affiliated with, endorsed by, or sponsored by Charles Schwab Corporation,
