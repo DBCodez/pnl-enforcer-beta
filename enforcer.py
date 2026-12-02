@@ -431,11 +431,18 @@ def _render_glass_pill_image(
         base_img = _PILImage.new("RGBA", (w, h), (bg_r, bg_g, bg_b, 255))
         pill_layer = _PILImage.frombytes("RGBA", (w, h), bytes(raw_buf))
         final_img = _PILImage.alpha_composite(base_img, pill_layer).convert("RGB")
-        if len(_GLASS_PIL_IMAGE_CACHE) > 400:
-            _GLASS_PIL_IMAGE_CACHE.clear()
+        _trim_dict_cache_fifo(_GLASS_PIL_IMAGE_CACHE, 560)
         _GLASS_PIL_IMAGE_CACHE[cache_key] = final_img
         return final_img
     return bytes(raw_buf)
+
+
+def _trim_dict_cache_fifo(cache_dict, max_entries=560):
+    """Evicts the oldest half of an insertion-ordered cache instead of wiping hot entries."""
+    if len(cache_dict) > max_entries:
+        drop_n = max(1, len(cache_dict) // 2)
+        for old_k in list(cache_dict.keys())[:drop_n]:
+            cache_dict.pop(old_k, None)
 
 
 def _get_glass_pill_photo(
@@ -512,8 +519,7 @@ def _get_glass_pill_photo(
         png_bytes = _pack_rgba_png(w, h, b"".join(rows))
         photo = tk.PhotoImage(master=widget, data=png_bytes)
 
-    if len(_GLASS_PHOTO_CACHE) > 400:
-        _GLASS_PHOTO_CACHE.clear()
+    _trim_dict_cache_fifo(_GLASS_PHOTO_CACHE, 560)
     _GLASS_PHOTO_CACHE[photo_key] = photo
     return photo
 
@@ -993,6 +999,17 @@ class GlassCheckbutton(tk.Label):
             pass
 
     def _on_click(self, _event=None):
+        hide_fn = getattr(self, "_hide_tooltip_fn", None)
+        if callable(hide_fn):
+            hide_fn()
+        try:
+            top_w = self.winfo_toplevel()
+            for _stop_attr in ("_pf_stop_pulse_fn", "_stop_prefs_pulse_fn"):
+                stop_pulse_fn = getattr(top_w, _stop_attr, None)
+                if callable(stop_pulse_fn):
+                    stop_pulse_fn()
+        except Exception:
+            pass
         if self._disabled:
             return "break"
         if self._variable is not None:
@@ -2259,6 +2276,8 @@ class DarkDropdownMenu:
                 w.destroy()
             except Exception:
                 pass
+            hide_all_tooltips()
+            _stamp_tooltip_motion_gate(self._parent)
         if self._owner is not None:
             try:
                 self._owner._menu_open = False
@@ -2606,6 +2625,8 @@ class GlassStadiumButton(tk.Canvas):
         self._progress_color = "#dc2626"
         self._reserve_texts = tuple(reserve_texts) if reserve_texts else ()
         self._reserved_text_w = None
+        self._spotlight_style = None
+        self._last_paint = {}
 
         self.bind("<Configure>", self._redraw, add="+")
         self.bind("<Enter>", self._on_enter, add="+")
@@ -2628,19 +2649,21 @@ class GlassStadiumButton(tk.Canvas):
         hide_fn = getattr(self, "_hide_tooltip_fn", None)
         if callable(hide_fn):
             hide_fn()
-        if self._state != "normal":
-            return "break"
         try:
             top_w = self.winfo_toplevel()
-            stop_pulse_fn = getattr(top_w, "_pf_stop_pulse_fn", None)
-            if callable(stop_pulse_fn):
-                stop_pulse_fn()
+            for _stop_attr in ("_pf_stop_pulse_fn", "_stop_prefs_pulse_fn"):
+                stop_pulse_fn = getattr(top_w, _stop_attr, None)
+                if callable(stop_pulse_fn):
+                    stop_pulse_fn()
         except Exception:
             pass
+        if self._state != "normal":
+            return "break"
         if self._menu is not None:
             def _after_menu_close():
                 if callable(hide_fn):
                     hide_fn()
+                _stamp_tooltip_motion_gate(self)
                 try:
                     if self.winfo_exists():
                         self._hovered = False
@@ -2799,6 +2822,60 @@ class GlassStadiumButton(tk.Canvas):
         if redraw_needed:
             self._redraw()
 
+    def set_spotlight(self, style=None):
+        """Applies or clears a non-mutating spotlight visual overlay without
+        modifying underlying fill, border, fg, hover, or width attributes."""
+        new_st = dict(style) if isinstance(style, dict) else None
+        if new_st == getattr(self, "_spotlight_style", None):
+            return
+        self._spotlight_style = new_st
+        if new_st is None:
+            hov_now = False
+            if self._state == "normal":
+                try:
+                    if self.winfo_exists():
+                        px, py = self.winfo_pointerxy()
+                        hov_now = self.winfo_containing(px, py) is self
+                except Exception:
+                    hov_now = False
+            self._hovered = hov_now
+        self._redraw()
+
+    def prewarm_spotlight_levels(self, styles):
+        """Pre-renders and caches pill PhotoImages for `styles` at the button's
+        current dimensions during the opening peak hold so breathing slopes hit cache."""
+        try:
+            if not self.winfo_exists() or self._state != "normal":
+                return
+            w = int(self.winfo_width())
+            h = int(self.winfo_height())
+            if w <= 10:
+                w = int(self["width"])
+            if h <= 6:
+                h = int(self["height"])
+            for st in styles:
+                _get_glass_pill_photo(
+                    self,
+                    w,
+                    h,
+                    bg_hex=self._canvas_bg,
+                    fill_hex=st["fill"],
+                    fill_top_hex=st["fill_top"],
+                    border_hex=st["border"],
+                    hover=bool(st.get("rim_lift", False)),
+                    corner_radius=self._corner_radius,
+                )
+                if self._toggle_state is not None:
+                    _get_glass_toggle_switch_photo(
+                        self,
+                        bg_hex=st["fill"],
+                        is_on=bool(self._toggle_state),
+                        on_hex=self._toggle_on_hex,
+                        dimmed=False,
+                    )
+        except Exception:
+            pass
+
     def _redraw(self, _event=None):
         self.delete("all")
         w = self.winfo_width()
@@ -2843,7 +2920,21 @@ class GlassStadiumButton(tk.Canvas):
                 super().configure(width=target_w)
             w = max(w, target_w) if w <= target_w + 4 else target_w
 
-        if self._state != "normal":
+        spot_st = getattr(self, "_spotlight_style", None)
+        if spot_st is not None:
+            if self._state != "normal":
+                cur_fill = self._fill
+                cur_top = self._fill_top
+                cur_border = spot_st.get("border", self._border)
+                cur_fg = self._disabled_fg or self._fg
+                is_hov = False
+            else:
+                cur_fill = spot_st.get("fill", self._fill)
+                cur_top = spot_st.get("fill_top", self._fill_top)
+                cur_border = spot_st.get("border", self._border)
+                cur_fg = spot_st.get("fg", self._fg)
+                is_hov = bool(spot_st.get("rim_lift", False))
+        elif self._state != "normal":
             cur_fill = self._fill
             cur_top = self._fill_top
             cur_border = self._border
@@ -2869,6 +2960,16 @@ class GlassStadiumButton(tk.Canvas):
             cur_border = self._border
             cur_fg = self._fg
             is_hov = False
+
+        self._last_paint = {
+            "fill": cur_fill,
+            "fill_top": cur_top,
+            "border": cur_border,
+            "fg": cur_fg,
+            "hover": is_hov,
+            "state": self._state,
+            "spotlight": bool(spot_st is not None),
+        }
 
         self._bg_photo = _get_glass_pill_photo(
             self,
@@ -2926,11 +3027,12 @@ class GlassStadiumButton(tk.Canvas):
                 self._font,
                 cur_fg,
             )
-            c_col = (
-                _blend_hex(self._chevron_color or cur_border, "#ffffff", 0.35)
-                if self._hovered
-                else (self._chevron_color or cur_border)
-            )
+            if spot_st is not None:
+                c_col = cur_border
+            elif self._hovered:
+                c_col = _blend_hex(self._chevron_color or cur_border, "#ffffff", 0.35)
+            else:
+                c_col = self._chevron_color or cur_border
             self.create_text(
                 int(w - 14),
                 cy_i,
@@ -3403,17 +3505,93 @@ def should_auto_open_layout_tour(
     return ack_t < target_t
 
 
+SPOTLIGHT_MAX_LEVEL = 6
+
+
+def _build_spotlight_breath_styles():
+    styles = []
+    for lvl in range(SPOTLIGHT_MAX_LEVEL + 1):
+        if lvl == 0:
+            styles.append(
+                {
+                    "level": 0,
+                    "fill": "#131c28",
+                    "fill_top": "#192535",
+                    "border": "#3c6373",
+                    "fg": "#f8fafc",
+                    "label_fg": "#9cc7db",
+                    "slider_fill": "#1d5d7a",
+                    "rim_lift": False,
+                }
+            )
+        elif lvl == SPOTLIGHT_MAX_LEVEL:
+            styles.append(
+                {
+                    "level": SPOTLIGHT_MAX_LEVEL,
+                    "fill": "#163450",
+                    "fill_top": "#1f476b",
+                    "border": "#67e8f9",
+                    "fg": "#f8fafc",
+                    "label_fg": "#67e8f9",
+                    "slider_fill": "#38bdf8",
+                    "rim_lift": True,
+                }
+            )
+        else:
+            u = float(lvl) / float(SPOTLIGHT_MAX_LEVEL)
+            styles.append(
+                {
+                    "level": lvl,
+                    "fill": _blend_hex("#131c28", "#163450", u),
+                    "fill_top": _blend_hex("#192535", "#1f476b", u),
+                    "border": _blend_hex("#3c6373", "#67e8f9", u),
+                    "fg": "#f8fafc",
+                    "label_fg": _blend_hex("#9cc7db", "#67e8f9", u),
+                    "slider_fill": _blend_hex("#1d5d7a", "#38bdf8", u),
+                    "rim_lift": bool(lvl >= 4),
+                }
+            )
+    return tuple(styles)
+
+
+SPOTLIGHT_BREATH_STYLES = _build_spotlight_breath_styles()
+
+
 def build_tour_pulse_schedule():
-    """Returns [(is_on, duration_ms), ...] for the Quick Tour control spotlight:
-    starts immediately ON for 480ms so controls pop right as the modal closes,
-    followed by 10 crisp, snappy pulses (160ms rest / 360ms bright glow = ~6.1s
-    total, ~74% cumulative lit time, ending on a clean 420ms lit hold)."""
-    sched = [(True, 480)]
-    for _ in range(10):
-        sched.append((False, 160))
-        sched.append((True, 360))
-    sched[-1] = (True, 420)
-    return sched
+    """Returns [(level, duration_ms), ...] for the calm 4-breath Spotlight glow
+    (0 = unified dark-slate sky trough, 6 = restrained dark-glass sky peak):
+    starts synchronously at peak (level 6) for >= 450ms so controls illuminate
+    as soon as Quick Tour closes, glides smoothly through 3.5 cosine cycles
+    (4 peaks total, adjacent entries differing by 1 level), and settles at
+    trough (level 0) for seamless handoff back to native styles (~6.5s total)."""
+    raw_samples = [(SPOTLIGHT_MAX_LEVEL, 450)]
+    wave_ms = 5810
+    dt_ms = 10
+    for t_ms in range(dt_ms, wave_ms + dt_ms, dt_ms):
+        phase = (7.0 * math.pi) * (min(t_ms, wave_ms) / float(wave_ms))
+        u = 0.5 * (1.0 + math.cos(phase))
+        lvl = max(
+            0, min(SPOTLIGHT_MAX_LEVEL, int(round(SPOTLIGHT_MAX_LEVEL * u)))
+        )
+        raw_samples.append((lvl, dt_ms))
+    raw_samples.append((0, 220))
+
+    merged = []
+    for lvl, dur in raw_samples:
+        if not merged:
+            merged.append([lvl, dur])
+            continue
+        prev_lvl = merged[-1][0]
+        if lvl == prev_lvl:
+            merged[-1][1] += dur
+        else:
+            step_dir = 1 if lvl > prev_lvl else -1
+            cur = prev_lvl
+            while cur + step_dir != lvl:
+                cur += step_dir
+                merged.append([cur, dt_ms])
+            merged.append([lvl, dur])
+    return [(int(lv), int(ms)) for lv, ms in merged]
 
 DEFAULT_CONFIG = {
     "waiver_accepted": False,
@@ -40675,6 +40853,144 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
 # ==========================================
 _active_hide_tooltips_fn = None
 _hud_tooltip_hide_fns = []
+_tooltip_motion_gate = {"active": False, "closed_xy": None}
+
+
+def _stamp_tooltip_motion_gate(ref_widget=None):
+    """Records the current OS pointer coordinates after a modal dialog, dropdown
+    menu, or spotlight overlay closes so synthetic Win32 <Enter> events under a
+    stationary cursor cannot pop up tooltips until the pointer moves >= 6px."""
+    probe = ref_widget
+    if probe is None:
+        probe = globals().get("active_preflight_win") or globals().get("hud_root")
+    if probe is None:
+        return
+    try:
+        if not probe.winfo_exists():
+            probe = globals().get("active_preflight_win") or globals().get("hud_root")
+        if probe is None or not probe.winfo_exists():
+            return
+        px, py = probe.winfo_pointerxy()
+        px_i, py_i = int(px), int(py)
+        if px_i > -20000 and py_i > -20000:
+            _tooltip_motion_gate["active"] = True
+            _tooltip_motion_gate["closed_xy"] = (px_i, py_i)
+    except Exception:
+        pass
+
+
+def _clear_tooltip_motion_gate(_event=None):
+    _tooltip_motion_gate["active"] = False
+    _tooltip_motion_gate["closed_xy"] = None
+
+
+def _is_tooltip_blocked_by_spotlight(host_win):
+    """Returns True while Pre-Flight or Preferences & Audio spotlight breathing
+    is active (or on HUD widgets while Settings is open over the HUD)."""
+    if host_win is None:
+        return False
+    try:
+        tour_acts = getattr(host_win, "_pf_tour_actions", None)
+        if isinstance(tour_acts, dict):
+            t_st = tour_acts.get("timer_state")
+            if isinstance(t_st, dict) and t_st.get("pulse_stop_fn") is not None:
+                return True
+        p_st = getattr(host_win, "_prefs_pulse_state", None)
+        if isinstance(p_st, dict) and p_st.get("active"):
+            return True
+        hr = globals().get("hud_root")
+        if hr is not None and host_win is hr and bool(globals().get("settings_win_open")):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _evaluate_tooltip_motion_gate(probe_widget):
+    """Evaluates `_tooltip_motion_gate` against current pointer coordinates.
+    Returns:
+      - `'clear'`: gate is inactive (show tooltip immediately)
+      - `'hold'`: pointer has moved < 6px Manhattan since gate stamp (re-poll in 250ms)
+      - `'unlocked'`: pointer moved >= 6px; gate cleared (start fresh hover dwell)
+    """
+    if not _tooltip_motion_gate.get("active"):
+        return "clear"
+    closed_xy = _tooltip_motion_gate.get("closed_xy")
+    if not closed_xy or probe_widget is None:
+        _clear_tooltip_motion_gate()
+        return "clear"
+    try:
+        px, py = probe_widget.winfo_pointerxy()
+        dist = abs(int(px) - int(closed_xy[0])) + abs(int(py) - int(closed_xy[1]))
+        if dist < 6:
+            return "hold"
+    except Exception:
+        pass
+    _clear_tooltip_motion_gate()
+    return "unlocked"
+
+
+def _is_pointer_over_widget_or_child(widget):
+    """Verifies that the OS pointer still resolves to `widget` (or one of its
+    descendants) after a delayed post-gate re-poll so occluded/Alt-Tabbed
+    windows never pop `-topmost` tooltips over another application."""
+    if widget is None:
+        return False
+    try:
+        if not widget.winfo_exists() or not widget.winfo_ismapped():
+            return False
+        px, py = widget.winfo_pointerxy()
+        hit = widget.winfo_containing(px, py)
+        if hit is None:
+            return False
+        if hit is widget:
+            return True
+        w_prefix = str(widget) + "."
+        return str(hit).startswith(w_prefix)
+    except Exception:
+        return False
+
+
+def bind_press_guarded_release(
+    widget, callback, *, require_inside=True, allow_press_fn=None
+):
+    """Binds <ButtonPress-1> and <ButtonRelease-1> so `callback(ev)` only runs
+    when the press originated directly on `widget` (while `allow_press_fn()`, if
+    given, returned True at press time) — preventing orphan <ButtonRelease-1>
+    click-throughs from closing modals and spotlight-dismiss clicks."""
+    press_state = {"armed": False}
+
+    def _on_press(_ev=None):
+        if callable(allow_press_fn):
+            try:
+                if not allow_press_fn():
+                    press_state["armed"] = False
+                    return
+            except Exception:
+                press_state["armed"] = False
+                return
+        press_state["armed"] = True
+
+    def _on_release(ev=None):
+        was_armed = press_state["armed"]
+        press_state["armed"] = False
+        if not was_armed:
+            return
+        if require_inside and ev is not None:
+            try:
+                w = int(widget.winfo_width())
+                h = int(widget.winfo_height())
+                ex = int(getattr(ev, "x", -1))
+                ey = int(getattr(ev, "y", -1))
+                if w > 1 and h > 1 and not (0 <= ex <= w and 0 <= ey <= h):
+                    return
+            except Exception:
+                return
+        callback(ev)
+
+    widget.bind("<ButtonPress-1>", _on_press, add="+")
+    widget.bind("<ButtonRelease-1>", _on_release, add="+")
+    return press_state
 
 
 _TOOLTIP_NOISY_EMOJI_PAT = r"[\U0001F300-\U0001FAFF\u2699\u26A0\uFE0F]"
@@ -42218,6 +42534,8 @@ def show_preflight_window(
         "ratchet_prev_after_id": None,
         "pulse_stop_fn": None,
         "card3_pulse_keys": (),
+        "card3_pulse_level": None,
+        "card3_span_widgets": {},
         "pending_prefs_spotlight": (),
         "closing": False,
     }
@@ -42300,6 +42618,7 @@ def show_preflight_window(
     def _restore_pf_modal_focus(closed_dlg=None):
         """Releases any modal grab held by a child dialog before destroying it
         and restores focus/grab to an active visible Preferences dialog or Pre-Flight."""
+        hide_all_tooltips()
         _stop_control_pulse()
         if closed_dlg is not None:
             try:
@@ -42326,6 +42645,7 @@ def show_preflight_window(
                     prefs_dlg.lift()
                     prefs_dlg.focus_force()
                     prefs_dlg.grab_set()
+                    _stamp_tooltip_motion_gate(prefs_dlg)
                     return
                 try:
                     if p_alive:
@@ -42338,6 +42658,7 @@ def show_preflight_window(
             if not pf_timer_state.get("closing") and pf.winfo_exists():
                 pf.lift()
                 pf.focus_force()
+                _stamp_tooltip_motion_gate(pf)
         except Exception:
             pass
 
@@ -42385,6 +42706,7 @@ def show_preflight_window(
         "full_headline": "",
         "tooltip": "",
         "last_w": 0,
+        "spot_level": None,
     }
     _rp_refs = {"frame": None}
     _fp_hooks = {"schedule": lambda *_: None, "refresh": lambda *_: None}
@@ -42670,11 +42992,12 @@ def show_preflight_window(
 
     _active_hide_tooltips_fn = _pf_hide_tooltips
 
-    def attach_tooltip(widget, text, max_wrap_px=440, fallback_text=""):
+    def attach_tooltip(widget, text, max_wrap_px=440, fallback_text="", delay_ms=320):
         """Attaches a clean dark-themed hover tooltip card (static or dynamic callable) to any widget."""
-        tip_state = {"win": None, "after_id": None}
+        tip_state = {"win": None, "after_id": None, "was_gated": False}
+        dwell_ms = max(60, int(delay_ms))
 
-        def show_tip():
+        def show_tip(force=False):
             tip_state["after_id"] = None
             hide_all_tooltips()
             if (
@@ -42688,6 +43011,22 @@ def show_preflight_window(
                 cur_grab = host_win.grab_current()
                 if cur_grab is not None and cur_grab is not host_win:
                     return
+                if not force:
+                    if _is_tooltip_blocked_by_spotlight(host_win):
+                        return
+                    gate_st = _evaluate_tooltip_motion_gate(widget)
+                    if gate_st == "hold":
+                        tip_state["was_gated"] = True
+                        tip_state["after_id"] = widget.after(250, show_tip)
+                        return
+                    if gate_st == "unlocked":
+                        tip_state["was_gated"] = True
+                        tip_state["after_id"] = widget.after(dwell_ms, show_tip)
+                        return
+                    if tip_state.get("was_gated"):
+                        tip_state["was_gated"] = False
+                        if not _is_pointer_over_widget_or_child(widget):
+                            return
                 if callable(text):
                     try:
                         resolved_tip = str(text() or "")
@@ -42741,6 +43080,7 @@ def show_preflight_window(
                 pass
 
         def hide_tip(_event=None):
+            tip_state["was_gated"] = False
             if tip_state["after_id"] is not None:
                 try:
                     widget.after_cancel(tip_state["after_id"])
@@ -42754,12 +43094,20 @@ def show_preflight_window(
                     pass
                 tip_state["win"] = None
 
+        def _on_press_tip(_event=None):
+            _clear_tooltip_motion_gate()
+            hide_tip()
+
         def schedule_tip(_event=None):
+            tip_state["was_gated"] = False
             hide_all_tooltips()
             if getattr(widget, "_menu_open", False):
                 return
             try:
-                tip_state["after_id"] = widget.after(320, show_tip)
+                host_win = widget.winfo_toplevel() or pf
+                if _is_tooltip_blocked_by_spotlight(host_win):
+                    return
+                tip_state["after_id"] = widget.after(dwell_ms, show_tip)
             except Exception:
                 pass
 
@@ -42772,10 +43120,11 @@ def show_preflight_window(
 
         _all_hide_tip_callbacks.append(hide_tip)
         widget._hide_tooltip_fn = hide_tip
-        widget._show_tooltip_now_fn = show_tip
+        widget._show_tooltip_now_fn = lambda: show_tip(force=True)
         widget.bind("<Enter>", schedule_tip, add="+")
         widget.bind("<Leave>", hide_tip, add="+")
-        widget.bind("<ButtonPress>", hide_tip, add="+")
+        widget.bind("<Button-1>", _on_press_tip, add="+")
+        widget.bind("<ButtonPress>", _on_press_tip, add="+")
         widget.bind("<Destroy>", _on_destroy_tip, add="+")
 
     # --- STATE VARIABLES ---
@@ -43455,6 +43804,7 @@ def show_preflight_window(
         )
         sib_req_h = max(14, int(ref_lbl_probe.winfo_reqheight()))
         ref_lbl_probe.destroy()
+        pf_timer_state["card3_span_widgets"] = {}
 
         def _populate_span_row(row_parent, row_items):
             for span_item in row_items:
@@ -43472,9 +43822,19 @@ def show_preflight_window(
                     or act_key == "open_demo_pad"
                 )
                 pulse_keys = pf_timer_state.get("card3_pulse_keys") or ()
-                is_pulsed = bool(act_key and act_key in pulse_keys)
-                eff_fg = "#ffffff" if is_pulsed else seg_col
-                eff_bg = "#0284c7" if is_pulsed else "#131922"
+                pulse_lv = pf_timer_state.get("card3_pulse_level")
+                is_pulsed = bool(
+                    act_key and act_key in pulse_keys and pulse_lv is not None
+                )
+                spot_fg = (
+                    SPOTLIGHT_BREATH_STYLES[
+                        max(0, min(SPOTLIGHT_MAX_LEVEL, int(pulse_lv)))
+                    ]["label_fg"]
+                    if is_pulsed
+                    else None
+                )
+                eff_fg = spot_fg or seg_col
+                eff_bg = "#131922"
                 if (not is_clickable) and _has_astral_emoji(seg_txt):
                     lbl = AlignedEmojiLabel(
                         row_parent,
@@ -43482,7 +43842,7 @@ def show_preflight_window(
                         font=("Arial", 9, "bold"),
                         fg=eff_fg,
                         bg=eff_bg,
-                        padx=4 if is_pulsed else 0,
+                        padx=0,
                         pady=0,
                         anchor="w",
                         cursor="arrow",
@@ -43496,11 +43856,15 @@ def show_preflight_window(
                         fg=eff_fg,
                         bg=eff_bg,
                         bd=0,
-                        padx=4 if is_pulsed else 0,
+                        padx=0,
                         pady=0,
                         anchor="w",
                         cursor="hand2" if is_clickable else "arrow",
                     )
+                lbl._base_rest_fg = seg_col
+                lbl._spot_fg = spot_fg
+                if act_key:
+                    pf_timer_state["card3_span_widgets"][act_key] = lbl
                 lbl.pack(side="left")
                 if is_clickable:
                     lbl.bind(
@@ -43511,8 +43875,16 @@ def show_preflight_window(
                     )
                     lbl.bind(
                         "<Leave>",
-                        lambda _e, w=lbl, c=eff_fg: w.config(
-                            fg=c, font=("Arial", 9, "bold")
+                        lambda _e, w=lbl: (
+                            w.config(
+                                fg=(
+                                    getattr(w, "_spot_fg", None)
+                                    or getattr(w, "_base_rest_fg", "#cbd5e1")
+                                ),
+                                font=("Arial", 9, "bold"),
+                            )
+                            if w.winfo_exists()
+                            else None
                         ),
                     )
                     if act_key == "edit_api_keys":
@@ -43701,11 +44073,7 @@ def show_preflight_window(
                     "Switch to the built-in Demo Simulator in the top BROKER ▾ menu to test all guardrails and lockouts safely.",
                 )
             ]
-            combined_key = (
-                row1_spans,
-                row2_spans,
-                tuple(pf_timer_state.get("card3_pulse_keys") or ()),
-            )
+            combined_key = (row1_spans, row2_spans)
             if force or combined_key != _card3_base_cache["last_spans"]:
                 _card3_base_cache["last_spans"] = combined_key
                 _render_baseline_telemetry_spans(row1_spans, row2_spans)
@@ -43880,11 +44248,7 @@ def show_preflight_window(
         if _c3_wk_sk and is_weekly_limit_committed(cfg=config, s_key=_c3_wk_sk):
             row2_spans.append((" | ", "#475569"))
             row2_spans.append(("🔒 WK LOCKED", "#7dd3fc"))
-        combined_key = (
-            row1_spans,
-            row2_spans,
-            tuple(pf_timer_state.get("card3_pulse_keys") or ()),
-        )
+        combined_key = (row1_spans, row2_spans)
         if force or combined_key != _card3_base_cache["last_spans"]:
             _card3_base_cache["last_spans"] = combined_key
             _render_baseline_telemetry_spans(row1_spans, row2_spans)
@@ -58711,7 +59075,7 @@ def show_preflight_window(
         _vol_slider_h = 22
         _vol_pad_x = 10
         _vol_span_px = _vol_slider_w - (2 * _vol_pad_x)
-        _vol_ui_state = {"hover": False, "pulse": False}
+        _vol_ui_state = {"hover": False, "pulse": False, "pulse_level": None}
 
         cv_vol_slider = tk.Canvas(
             r_vol_slider,
@@ -58741,7 +59105,10 @@ def show_preflight_window(
                 return
             v_i = _clamp_alarm_volume_pct(var_alarm_volume.get())
             muted_now = bool(var_mute_all_audio.get())
-            pulsing_vol = bool(_vol_ui_state.get("pulse"))
+            pulsing_vol = bool(
+                _vol_ui_state.get("pulse")
+                or _vol_ui_state.get("pulse_level") is not None
+            )
             cy = _vol_slider_h // 2
             x0 = _vol_pad_x
             x1 = _vol_slider_w - _vol_pad_x
@@ -58769,11 +59136,19 @@ def show_preflight_window(
                 txt_fg = "#6ee7b7"
 
             if pulsing_vol:
-                fill_col = "#0284c7"
-                rim_col = "#67e8f9"
-                txt_fg = "#7dd3fc"
-                track_rim = "#67e8f9"
-                lbl_master_vol.config(fg="#67e8f9")
+                _v_lv = (
+                    SPOTLIGHT_MAX_LEVEL
+                    if _vol_ui_state.get("pulse_level") is None
+                    else int(_vol_ui_state["pulse_level"])
+                )
+                _sp_vol = SPOTLIGHT_BREATH_STYLES[
+                    max(0, min(SPOTLIGHT_MAX_LEVEL, _v_lv))
+                ]
+                fill_col = _sp_vol["slider_fill"]
+                rim_col = _sp_vol["border"]
+                txt_fg = _sp_vol["label_fg"]
+                track_rim = _sp_vol["border"]
+                lbl_master_vol.config(fg=_sp_vol["label_fg"])
             else:
                 track_rim = "#2e3746"
                 lbl_master_vol.config(fg="#cbd5e1")
@@ -58843,7 +59218,7 @@ def show_preflight_window(
 
         cv_vol_slider.bind("<Button-1>", _on_vol_click)
         cv_vol_slider.bind("<B1-Motion>", _on_vol_drag)
-        cv_vol_slider.bind("<ButtonRelease-1>", _on_vol_release)
+        bind_press_guarded_release(cv_vol_slider, _on_vol_release, require_inside=False)
         cv_vol_slider.bind(
             "<Enter>",
             lambda _e: (_vol_ui_state.update(hover=True), _redraw_master_vol_slider()),
@@ -60071,43 +60446,67 @@ def show_preflight_window(
         lbl_prefs_footer_hint = None
         _is_beta_ch_static = _is_beta_channel_build()
 
-        def _apply_prefs_off_step(active_p_keys):
+        _prefs_pulse_saved = {
+            "cb_boot_fg": "#cbd5e1",
+            "cb_quit_fg": "#dce4ee",
+            "cb_quit_dfg": "#526070",
+            "rel_badge_fg": "#7dd3fc" if _is_beta_ch_static else "#cbd5e1",
+            "rel_badge_bg": "#1a2636",
+        }
+
+        def _clear_prefs_spotlight_overlays(active_p_keys):
             _vol_ui_state["pulse"] = False
+            _vol_ui_state["pulse_level"] = None
             if "master_volume" in active_p_keys:
-                _redraw_master_vol_slider()
-            if "voice_menu" in active_p_keys and voice_menu.winfo_exists():
-                voice_menu._hovered = False
-                voice_menu.config(
-                    fill_color="#141820",
-                    fill_top_color="#1c212b",
-                    border_color="#2e3746",
-                    fg="#cbd5e1",
-                )
-            if "btn_mobile_push" in active_p_keys and btn_mobile_push.winfo_exists():
-                btn_mobile_push._hovered = False
-                _refresh_mobile_push_btn()
+                try:
+                    _redraw_master_vol_slider()
+                except Exception:
+                    pass
+            if "voice_menu" in active_p_keys:
+                try:
+                    if voice_menu.winfo_exists():
+                        voice_menu.set_spotlight(None)
+                except Exception:
+                    pass
+            if "btn_mobile_push" in active_p_keys:
+                try:
+                    if btn_mobile_push.winfo_exists():
+                        btn_mobile_push.set_spotlight(None)
+                except Exception:
+                    pass
             if "btn_switch_channel" in active_p_keys:
-                if btn_switch_channel.winfo_exists():
-                    btn_switch_channel._hovered = False
-                    btn_switch_channel.config(
-                        fill_color="#141820",
-                        fill_top_color="#1c212b",
-                        border_color="#2e3746",
-                        fg="#7dd3fc",
-                    )
-                if lbl_rel_ch_badge.winfo_exists():
-                    lbl_rel_ch_badge.config(
-                        fg="#7dd3fc" if _is_beta_ch_static else "#cbd5e1",
-                        bg="#1a2636",
-                    )
-            if "cb_win_boot" in active_p_keys and cb_win_boot.winfo_exists():
-                cb_win_boot.config(fg="#cbd5e1")
-            if (
-                "cb_confirm_quit_lockout" in active_p_keys
-                and cb_confirm_quit_lockout.winfo_exists()
-            ):
-                cb_confirm_quit_lockout.config(fg="#dce4ee")
-            _sync_prefs_modal_state()
+                try:
+                    if btn_switch_channel.winfo_exists():
+                        btn_switch_channel.set_spotlight(None)
+                except Exception:
+                    pass
+                try:
+                    if lbl_rel_ch_badge.winfo_exists():
+                        lbl_rel_ch_badge.config(
+                            fg=_prefs_pulse_saved["rel_badge_fg"],
+                            bg=_prefs_pulse_saved["rel_badge_bg"],
+                        )
+                except Exception:
+                    pass
+            if "cb_win_boot" in active_p_keys:
+                try:
+                    if cb_win_boot.winfo_exists():
+                        cb_win_boot.config(fg=_prefs_pulse_saved["cb_boot_fg"])
+                except Exception:
+                    pass
+            if "cb_confirm_quit_lockout" in active_p_keys:
+                try:
+                    if cb_confirm_quit_lockout.winfo_exists():
+                        cb_confirm_quit_lockout.config(
+                            fg=_prefs_pulse_saved["cb_quit_fg"],
+                            disabledforeground=_prefs_pulse_saved["cb_quit_dfg"],
+                        )
+                except Exception:
+                    pass
+            try:
+                _sync_prefs_modal_state()
+            except Exception:
+                pass
 
         def _stop_prefs_pulse(from_destroy=False):
             aid_p = _prefs_pulse_state.get("after_id")
@@ -60120,11 +60519,12 @@ def show_preflight_window(
             was_act = bool(_prefs_pulse_state.get("active"))
             _prefs_pulse_state["active"] = False
             _vol_ui_state["pulse"] = False
+            _vol_ui_state["pulse_level"] = None
             if not was_act or from_destroy or _prefs_cleaned["done"]:
                 return
             try:
                 if dlg.winfo_exists():
-                    _apply_prefs_off_step(pending_prefs_spot)
+                    _clear_prefs_spotlight_overlays(pending_prefs_spot)
                     if (
                         lbl_prefs_footer_hint is not None
                         and lbl_prefs_footer_hint.winfo_exists()
@@ -60134,19 +60534,41 @@ def show_preflight_window(
                             fg="#64748b",
                             font=("Arial", 8),
                         )
+                    _stamp_tooltip_motion_gate(dlg)
             except Exception:
                 pass
 
         def _start_prefs_spotlight(p_keys):
             if not p_keys or _prefs_cleaned["done"] or not dlg.winfo_exists():
                 return
+            hide_all_tooltips()
             p_sched = build_tour_pulse_schedule()
-            p_theme = {
-                "border": "#67e8f9",
-                "fill": "#075985",
-                "fill_top": "#0284c7",
-                "fg": "#ffffff",
-            }
+            if not p_sched:
+                return
+            try:
+                if cb_win_boot.winfo_exists():
+                    _prefs_pulse_saved["cb_boot_fg"] = str(
+                        getattr(cb_win_boot, "_fg_normal", "#cbd5e1") or "#cbd5e1"
+                    )
+                if cb_confirm_quit_lockout.winfo_exists():
+                    _prefs_pulse_saved["cb_quit_fg"] = str(
+                        getattr(cb_confirm_quit_lockout, "_fg_normal", "#dce4ee")
+                        or "#dce4ee"
+                    )
+                    _prefs_pulse_saved["cb_quit_dfg"] = str(
+                        getattr(cb_confirm_quit_lockout, "_fg_disabled", "#526070")
+                        or "#526070"
+                    )
+                if lbl_rel_ch_badge.winfo_exists():
+                    _prefs_pulse_saved["rel_badge_fg"] = str(
+                        lbl_rel_ch_badge.cget("fg")
+                    )
+                    _prefs_pulse_saved["rel_badge_bg"] = str(
+                        lbl_rel_ch_badge.cget("bg")
+                    )
+            except Exception:
+                pass
+
             _prefs_pulse_state["active"] = True
             if (
                 lbl_prefs_footer_hint is not None
@@ -60157,6 +60579,62 @@ def show_preflight_window(
                     fg="#7dd3fc",
                     font=("Arial", 8, "bold"),
                 )
+
+            def _apply_prefs_level(lvl):
+                st = SPOTLIGHT_BREATH_STYLES[
+                    max(0, min(SPOTLIGHT_MAX_LEVEL, int(lvl)))
+                ]
+                if "master_volume" in p_keys:
+                    _vol_ui_state["pulse"] = True
+                    _vol_ui_state["pulse_level"] = st["level"]
+                    _redraw_master_vol_slider()
+                if "voice_menu" in p_keys and voice_menu.winfo_exists():
+                    voice_menu.set_spotlight(st)
+                if "btn_mobile_push" in p_keys and btn_mobile_push.winfo_exists():
+                    btn_mobile_push.set_spotlight(st)
+                if "btn_switch_channel" in p_keys:
+                    if (
+                        btn_switch_channel.winfo_exists()
+                        and getattr(btn_switch_channel, "_state", "normal")
+                        == "normal"
+                    ):
+                        btn_switch_channel.set_spotlight(st)
+                    else:
+                        if btn_switch_channel.winfo_exists():
+                            btn_switch_channel.set_spotlight(st)
+                        if lbl_rel_ch_badge.winfo_exists():
+                            lbl_rel_ch_badge.config(
+                                fg=st["fg"],
+                                bg=st["fill_top"],
+                            )
+                if "cb_win_boot" in p_keys and cb_win_boot.winfo_exists():
+                    cb_win_boot.config(fg=st["label_fg"])
+                if (
+                    "cb_confirm_quit_lockout" in p_keys
+                    and cb_confirm_quit_lockout.winfo_exists()
+                ):
+                    cb_confirm_quit_lockout.config(
+                        fg=st["label_fg"], disabledforeground=st["label_fg"]
+                    )
+
+            def _prewarm_prefs():
+                if not _prefs_pulse_state.get("active") or not dlg.winfo_exists():
+                    return
+                warm_styles = SPOTLIGHT_BREATH_STYLES[:-1]
+                for _k_pw, _b_pw in (
+                    ("voice_menu", voice_menu),
+                    ("btn_mobile_push", btn_mobile_push),
+                    ("btn_switch_channel", btn_switch_channel),
+                ):
+                    if _k_pw in p_keys and _b_pw is not None:
+                        _b_pw.prewarm_spotlight_levels(warm_styles)
+
+            cum_deadlines = []
+            acc_ms = 0
+            for _lv_p, _ms_p in p_sched:
+                acc_ms += max(10, int(_ms_p))
+                cum_deadlines.append(acc_ms / 1000.0)
+            t0_p = time.monotonic()
 
             def _step_p_pulse(idx=0):
                 _prefs_pulse_state["after_id"] = None
@@ -60170,60 +60648,22 @@ def show_preflight_window(
                     if idx >= len(p_sched):
                         _stop_prefs_pulse(from_destroy=False)
                         return
-                    is_on, dur_ms = p_sched[idx]
-                    if not is_on:
-                        _apply_prefs_off_step(p_keys)
-                    else:
-                        if "master_volume" in p_keys:
-                            _vol_ui_state["pulse"] = True
-                            _redraw_master_vol_slider()
-                        if "voice_menu" in p_keys and voice_menu.winfo_exists():
-                            if getattr(voice_menu, "_state", "normal") == "normal":
-                                voice_menu.config(
-                                    fill_color=p_theme["fill"],
-                                    fill_top_color=p_theme["fill_top"],
-                                    border_color=p_theme["border"],
-                                    fg=p_theme["fg"],
-                                )
-                        if (
-                            "btn_mobile_push" in p_keys
-                            and btn_mobile_push.winfo_exists()
-                            and getattr(btn_mobile_push, "_state", "normal") == "normal"
+                    if idx > 0:
+                        now_p = time.monotonic() - t0_p
+                        while (
+                            idx + 1 < len(p_sched)
+                            and now_p >= cum_deadlines[idx]
                         ):
-                            btn_mobile_push.config(
-                                fill_color=p_theme["fill"],
-                                fill_top_color=p_theme["fill_top"],
-                                border_color=p_theme["border"],
-                                fg=p_theme["fg"],
-                            )
-                        if "btn_switch_channel" in p_keys:
-                            if (
-                                btn_switch_channel.winfo_exists()
-                                and getattr(btn_switch_channel, "_state", "normal")
-                                == "normal"
-                            ):
-                                btn_switch_channel.config(
-                                    fill_color=p_theme["fill"],
-                                    fill_top_color=p_theme["fill_top"],
-                                    border_color=p_theme["border"],
-                                    fg=p_theme["fg"],
-                                )
-                            elif lbl_rel_ch_badge.winfo_exists():
-                                lbl_rel_ch_badge.config(
-                                    fg="#ffffff",
-                                    bg="#0284c7",
-                                )
-                        if "cb_win_boot" in p_keys and cb_win_boot.winfo_exists():
-                            cb_win_boot.config(fg="#67e8f9")
-                        if (
-                            "cb_confirm_quit_lockout" in p_keys
-                            and cb_confirm_quit_lockout.winfo_exists()
-                        ):
-                            cb_confirm_quit_lockout.config(
-                                fg="#67e8f9", disabledforeground="#67e8f9"
-                            )
+                            idx += 1
+                    _apply_prefs_level(p_sched[idx][0])
+                    if idx == 0:
+                        dlg.after(15, _prewarm_prefs)
+                    rem_ms = max(
+                        12,
+                        int(round((cum_deadlines[idx] - (time.monotonic() - t0_p)) * 1000.0)),
+                    )
                     _prefs_pulse_state["after_id"] = dlg.after(
-                        int(dur_ms), lambda: _step_p_pulse(idx + 1)
+                        rem_ms, lambda n_i=idx + 1: _step_p_pulse(n_i)
                     )
                 except Exception:
                     _stop_prefs_pulse(from_destroy=False)
@@ -62283,7 +62723,7 @@ def show_preflight_window(
         cv_ratchet_prev.bind("<Configure>", _on_rp_configure)
         cv_ratchet_prev.bind("<Motion>", _on_rp_motion)
         cv_ratchet_prev.bind("<Leave>", _on_rp_leave)
-        cv_ratchet_prev.bind("<ButtonRelease-1>", _on_rp_click)
+        bind_press_guarded_release(cv_ratchet_prev, _on_rp_click, require_inside=True)
         attach_tooltip(
             cv_ratchet_prev,
             lambda: _rp_state.get("tooltip", ""),
@@ -62327,7 +62767,7 @@ def show_preflight_window(
 
         for _c4w in (ent_pm_max, ent_pm_w1, ent_pm_w2, ent_pm_trig, ent_pm_trail):
             _c4w.bind("<FocusIn>", lambda _e: _set_rp_mode("ext"), add="+")
-        cb_pm_lock.bind("<ButtonRelease-1>", lambda _e: _set_rp_mode("ext"), add="+")
+        cb_pm_lock.config(command=lambda: _set_rp_mode("ext"))
         for _c5w in (
             ent_t1_max,
             ent_t1_w1,
@@ -64022,6 +64462,14 @@ def show_preflight_window(
             fp_bg, _fp_rim, fp_tag_fg, fp_body_fg, fp_hint_fg = _fp_style_map.get(
                 st_m_now, _fp_style_map["normal"]
             )
+            fp_spot_lv = _fp_refs.get("spot_level")
+            if fp_spot_lv is not None:
+                _fp_sp = SPOTLIGHT_BREATH_STYLES[
+                    max(0, min(SPOTLIGHT_MAX_LEVEL, int(fp_spot_lv)))
+                ]
+                fp_hint_fg = _fp_sp["label_fg"]
+                if fr_w is not None and fr_w.winfo_exists():
+                    fr_w.config(highlightbackground=_fp_sp["border"])
             hint_txt = "ⓘ Full plan"
             tag_w = font_obj.measure(tag_str + "  ") if tag_str else 0
             hint_w = (
@@ -64090,6 +64538,10 @@ def show_preflight_window(
             fp_bg, fp_rim, _fp_tag_fg, _fp_body_fg, _fp_hint_fg = _fp_style_map.get(
                 st_mode_fp, _fp_style_map["normal"]
             )
+            if _fp_refs.get("spot_level") is not None:
+                fp_rim = SPOTLIGHT_BREATH_STYLES[
+                    max(0, min(SPOTLIGHT_MAX_LEVEL, int(_fp_refs["spot_level"])))
+                ]["border"]
             fr_w.config(bg=fp_bg, highlightbackground=fp_rim)
             _redraw_flight_plan_canvas()
         except Exception:
@@ -64142,10 +64594,15 @@ def show_preflight_window(
         lambda: _fp_refs.get("tooltip", ""),
         max_wrap_px=520,
     )
-    cv_flight_plan.bind(
-        "<ButtonRelease-1>",
-        lambda _e: getattr(cv_flight_plan, "_show_tooltip_now_fn", lambda: None)(),
-        add="+",
+    bind_press_guarded_release(
+        cv_flight_plan,
+        lambda _e: (
+            getattr(cv_flight_plan, "_show_tooltip_now_fn", lambda: None)()
+            if not _is_tooltip_blocked_by_spotlight(pf)
+            else None
+        ),
+        require_inside=True,
+        allow_press_fn=lambda: not _is_tooltip_blocked_by_spotlight(pf),
     )
 
     def _on_fp_configure(ev=None):
@@ -64456,114 +64913,90 @@ def show_preflight_window(
     ).pack(side="left", padx=(0, 6))
 
     def pulse_relocated_controls(mode="all"):
-        """Pulses the border and surface glow of key or newly added Pre-Flight
-        controls using build_tour_pulse_schedule() (~6.1s calm sky-blue cadence,
-        starting immediately ON for 480ms). Stops automatically on any click."""
+        """Smoothly illuminates newly added or key Pre-Flight controls using
+        non-mutating overlays and a unified 4-breath cosine curve (~6.5s,
+        starting synchronously at peak). Stops cleanly on any click."""
+        hide_all_tooltips()
         _stop_control_pulse()
         pf_timer_state["pending_prefs_spotlight"] = ()
         if not pf.winfo_exists() or pf_timer_state.get("closing"):
             return
 
-        spotlight_theme = {
-            "border": "#67e8f9",
-            "fill": "#075985",
-            "fill_top": "#0284c7",
-            "fg": "#ffffff",
-        }
         pulse_sched = build_tour_pulse_schedule()
+        if not pulse_sched:
+            return
         is_new_only = str(mode or "all").lower() == "new"
 
-        def _pulse_stadium(btn_w, fallback_fn=None):
+        def _apply_stadium_spot(btn_w, st, fallback_fn=None):
             if btn_w is None or not btn_w.winfo_exists():
                 if callable(fallback_fn):
-                    fallback_fn()
+                    fallback_fn(st)
                 return
             if (
                 bool(btn_w.winfo_manager())
                 and getattr(btn_w, "_state", "normal") == "normal"
             ):
-                btn_w.config(
-                    fill_color=spotlight_theme["fill"],
-                    fill_top_color=spotlight_theme["fill_top"],
-                    border_color=spotlight_theme["border"],
-                    fg=spotlight_theme["fg"],
-                )
-            elif callable(fallback_fn):
-                fallback_fn()
+                btn_w.set_spotlight(st)
             else:
-                btn_w.config(border_color=spotlight_theme["border"])
+                if bool(btn_w.winfo_manager()):
+                    btn_w.set_spotlight(st)
+                if callable(fallback_fn):
+                    fallback_fn(st)
 
-        def _clear_hover(btn_w):
+        def _clear_stadium_spot(btn_w, clear_fallback_fn=None):
             if btn_w is not None and btn_w.winfo_exists():
-                btn_w._hovered = False
+                btn_w.set_spotlight(None)
+            if callable(clear_fallback_fn):
+                clear_fallback_fn()
 
-        def _restore_preset_btn():
-            _clear_hover(btn_preset_menu)
-            refresh_preset_buttons_highlight()
-            if btn_preset_menu is not None and btn_preset_menu.winfo_exists():
-                btn_preset_menu.config(
-                    state="disabled" if is_in_trade_tamper_locked() else "normal"
-                )
+        def _on_pacing_fallback(st):
+            if lbl_session_pacing is not None and lbl_session_pacing.winfo_exists():
+                lbl_session_pacing.config(fg=st["label_fg"])
 
-        def _restore_pacing_btn():
-            _clear_hover(btn_session_pacing)
+        def _off_pacing_fallback():
             _refresh_session_pacing_btn_style()
 
-        def _on_pacing_fallback():
-            if lbl_session_pacing is not None and lbl_session_pacing.winfo_exists():
-                lbl_session_pacing.config(fg="#67e8f9")
-            if btn_session_pacing is not None and btn_session_pacing.winfo_exists():
-                btn_session_pacing.config(border_color=spotlight_theme["border"])
+        def _on_weekly_fallback(st):
+            if lbl_weekly_limit is not None and lbl_weekly_limit.winfo_exists():
+                lbl_weekly_limit.config(fg=st["label_fg"])
 
-        def _on_preset_fallback():
-            if btn_preset_menu is not None and btn_preset_menu.winfo_exists():
-                btn_preset_menu.config(
-                    fill_color=spotlight_theme["fill"],
-                    fill_top_color=spotlight_theme["fill_top"],
-                    border_color=spotlight_theme["border"],
-                )
+        def _off_weekly_fallback():
+            _refresh_weekly_limit_btn_style()
 
-        def _on_undo_fallback():
+        def _on_undo_fallback(st):
             if btn_save_def is not None and btn_save_def.winfo_exists():
-                btn_save_def.config(border_color=spotlight_theme["border"])
+                btn_save_def.set_spotlight(st)
 
-        def _restore_undo_btn():
-            _clear_hover(btn_undo_edits)
-            _refresh_undo_edits_btn()
+        def _off_undo_fallback():
             if btn_save_def is not None and btn_save_def.winfo_exists():
-                btn_save_def._hovered = False
-                btn_save_def.config(
-                    border_color="#222d3d"
-                    if getattr(btn_save_def, "_state", "normal") != "normal"
-                    else "#2e3746"
-                )
+                btn_save_def.set_spotlight(None)
 
-        def _on_ratchet_box():
+        def _on_ratchet_box(st):
             rp_fr = _rp_refs.get("frame")
             if rp_fr is not None and rp_fr.winfo_exists():
-                rp_fr.config(highlightbackground=spotlight_theme["border"])
+                rp_fr.config(highlightbackground=st["border"])
 
         def _off_ratchet_box():
             rp_fr = _rp_refs.get("frame")
             if rp_fr is not None and rp_fr.winfo_exists():
                 rp_fr.config(highlightbackground="#243040")
 
-        def _on_flight_plan_box():
-            fr_fp = _fp_refs.get("frame")
-            cv_fp = _fp_refs.get("canvas")
-            if fr_fp is not None and fr_fp.winfo_exists():
-                fr_fp.config(
-                    bg=spotlight_theme["fill"],
-                    highlightbackground=spotlight_theme["border"],
-                )
-            if cv_fp is not None and cv_fp.winfo_exists():
-                cv_fp.config(bg=spotlight_theme["fill"])
+        def _on_flight_plan_box(st):
+            _fp_refs["spot_level"] = st["level"]
+            _redraw_flight_plan_canvas()
 
-        def _on_capsule():
-            _capsule_state["pulse_border"] = spotlight_theme["border"]
+        def _off_flight_plan_box():
+            _fp_refs["spot_level"] = None
+            _refresh_flight_plan_bar()
+
+        def _on_capsule(st):
+            _capsule_state["pulse_border"] = st["border"]
             if not is_in_trade_tamper_locked():
-                _capsule_state["pulse_fill"] = spotlight_theme["fill"]
-                _capsule_state["pulse_fill_top"] = spotlight_theme["fill_top"]
+                _capsule_state["pulse_fill"] = st["fill"]
+                _capsule_state["pulse_fill_top"] = st["fill_top"]
+            else:
+                _capsule_state["pulse_fill"] = None
+                _capsule_state["pulse_fill_top"] = None
             _redraw_broker_acct_capsule()
 
         def _off_capsule():
@@ -64572,82 +65005,87 @@ def show_preflight_window(
             _capsule_state["pulse_fill_top"] = None
             _redraw_broker_acct_capsule()
 
-        def _restore_report_bug():
-            _clear_hover(btn_report_bug)
-            if btn_report_bug is not None and btn_report_bug.winfo_exists():
-                btn_report_bug.config(
-                    fill_color="#141820",
-                    fill_top_color="#1c212b",
-                    border_color="#2e3746",
-                    fg="#cbd5e1",
-                )
-
-        def _restore_weekly_btn():
-            _clear_hover(btn_weekly_limit)
-            _refresh_weekly_limit_btn_style()
-
-        def _on_weekly_fallback():
-            if lbl_weekly_limit is not None and lbl_weekly_limit.winfo_exists():
-                lbl_weekly_limit.config(fg="#67e8f9")
-            if btn_weekly_limit is not None and btn_weekly_limit.winfo_exists():
-                btn_weekly_limit.config(border_color=spotlight_theme["border"])
-
         pf_target_registry = {
             "btn_session_pacing": (
-                lambda: _pulse_stadium(btn_session_pacing, _on_pacing_fallback),
-                _restore_pacing_btn,
+                lambda st: _apply_stadium_spot(
+                    btn_session_pacing, st, _on_pacing_fallback
+                ),
+                lambda: _clear_stadium_spot(
+                    btn_session_pacing, _off_pacing_fallback
+                ),
+                btn_session_pacing,
             ),
             "btn_weekly_limit": (
-                lambda: _pulse_stadium(btn_weekly_limit, _on_weekly_fallback),
-                _restore_weekly_btn,
+                lambda st: _apply_stadium_spot(
+                    btn_weekly_limit, st, _on_weekly_fallback
+                ),
+                lambda: _clear_stadium_spot(
+                    btn_weekly_limit, _off_weekly_fallback
+                ),
+                btn_weekly_limit,
             ),
             "btn_preset_menu": (
-                lambda: _pulse_stadium(btn_preset_menu, _on_preset_fallback),
-                _restore_preset_btn,
+                lambda st: _apply_stadium_spot(btn_preset_menu, st),
+                lambda: _clear_stadium_spot(btn_preset_menu),
+                btn_preset_menu,
             ),
             "btn_prefs_card3": (
-                lambda: _pulse_stadium(btn_prefs_card3),
-                lambda: (_clear_hover(btn_prefs_card3), _refresh_prefs_card3_btn_style()),
+                lambda st: _apply_stadium_spot(btn_prefs_card3, st),
+                lambda: _clear_stadium_spot(btn_prefs_card3),
+                btn_prefs_card3,
             ),
             "btn_review_ignored": (
-                lambda: _pulse_stadium(btn_review_ignored),
-                lambda: (_clear_hover(btn_review_ignored), _refresh_ignored_positions_pill()),
+                lambda st: _apply_stadium_spot(btn_review_ignored, st),
+                lambda: _clear_stadium_spot(btn_review_ignored),
+                btn_review_ignored,
             ),
-            "ratchet_pills": (_on_ratchet_box, _off_ratchet_box),
-            "fp_full_plan": (_on_flight_plan_box, _refresh_flight_plan_bar),
+            "ratchet_pills": (_on_ratchet_box, _off_ratchet_box, None),
+            "fp_full_plan": (_on_flight_plan_box, _off_flight_plan_box, None),
             "btn_undo_edits": (
-                lambda: _pulse_stadium(btn_undo_edits, _on_undo_fallback),
-                _restore_undo_btn,
+                lambda st: _apply_stadium_spot(
+                    btn_undo_edits, st, _on_undo_fallback
+                ),
+                lambda: _clear_stadium_spot(
+                    btn_undo_edits, _off_undo_fallback
+                ),
+                btn_undo_edits,
             ),
             "btn_done_today_pill": (
-                lambda: _pulse_stadium(btn_done_today_pill),
-                lambda: (_clear_hover(btn_done_today_pill), _refresh_done_today_pill()),
+                lambda st: _apply_stadium_spot(btn_done_today_pill, st),
+                lambda: _clear_stadium_spot(btn_done_today_pill),
+                btn_done_today_pill,
             ),
             "btn_commit_today_pill": (
-                lambda: _pulse_stadium(btn_commit_today_pill),
-                lambda: (_clear_hover(btn_commit_today_pill), _refresh_commit_today_pill()),
+                lambda st: _apply_stadium_spot(btn_commit_today_pill, st),
+                lambda: _clear_stadium_spot(btn_commit_today_pill),
+                btn_commit_today_pill,
             ),
             "btn_logs_menu": (
-                lambda: _pulse_stadium(btn_logs_menu),
-                lambda: (_clear_hover(btn_logs_menu), _refresh_logs_menu_btn_style()),
+                lambda st: _apply_stadium_spot(btn_logs_menu, st),
+                lambda: _clear_stadium_spot(btn_logs_menu),
+                btn_logs_menu,
             ),
             "btn_report_bug": (
-                lambda: _pulse_stadium(btn_report_bug),
-                _restore_report_bug,
+                lambda st: _apply_stadium_spot(btn_report_bug, st),
+                lambda: _clear_stadium_spot(btn_report_bug),
+                btn_report_bug,
             ),
             "btn_privacy_mode": (
-                lambda: _pulse_stadium(btn_privacy_mode),
-                lambda: (_clear_hover(btn_privacy_mode), _refresh_privacy_mode_ui()),
+                lambda st: _apply_stadium_spot(btn_privacy_mode, st),
+                lambda: _clear_stadium_spot(btn_privacy_mode),
+                btn_privacy_mode,
             ),
             "btn_tilt_filter": (
-                lambda: _pulse_stadium(btn_tilt_filter),
-                lambda: (_clear_hover(btn_tilt_filter), _refresh_tilt_filter_btn_style()),
+                lambda st: _apply_stadium_spot(btn_tilt_filter, st),
+                lambda: _clear_stadium_spot(btn_tilt_filter),
+                btn_tilt_filter,
             ),
             "btn_alarms_only": (
-                lambda: _pulse_stadium(btn_alarms_only),
-                lambda: (_clear_hover(btn_alarms_only), _refresh_alarms_only_btn_style()),
+                lambda st: _apply_stadium_spot(btn_alarms_only, st),
+                lambda: _clear_stadium_spot(btn_alarms_only),
+                btn_alarms_only,
             ),
-            "capsule_broker": (_on_capsule, _off_capsule),
+            "capsule_broker": (_on_capsule, _off_capsule, None),
         }
 
         if is_new_only:
@@ -64707,12 +65145,43 @@ def show_preflight_window(
         if default_status_lbl is not None and default_status_lbl.winfo_exists():
             default_status_lbl.config(text=hint_txt, fg="#7dd3fc")
 
-        def _apply_off_step():
-            for rk in reg_keys:
-                pf_target_registry[rk][1]()
-            if c3_keys or pf_timer_state.get("card3_pulse_keys"):
+        def _apply_c3_spans_level(st_or_none):
+            span_map = pf_timer_state.get("card3_span_widgets") or {}
+            if st_or_none is None:
                 pf_timer_state["card3_pulse_keys"] = ()
-                _render_card3_telemetry_live(force=True)
+                pf_timer_state["card3_pulse_level"] = None
+                for ck in c3_keys:
+                    w_sp = span_map.get(ck)
+                    if w_sp is not None:
+                        try:
+                            w_sp._spot_fg = None
+                            if w_sp.winfo_exists():
+                                w_sp.config(
+                                    fg=getattr(w_sp, "_base_rest_fg", "#cbd5e1")
+                                )
+                        except Exception:
+                            pass
+            else:
+                pf_timer_state["card3_pulse_keys"] = c3_keys
+                pf_timer_state["card3_pulse_level"] = st_or_none["level"]
+                for ck in c3_keys:
+                    w_sp = span_map.get(ck)
+                    if w_sp is not None:
+                        try:
+                            w_sp._spot_fg = st_or_none["label_fg"]
+                            if w_sp.winfo_exists():
+                                w_sp.config(fg=st_or_none["label_fg"])
+                        except Exception:
+                            pass
+
+        def _clear_all_pf_overlays():
+            for rk in reg_keys:
+                try:
+                    pf_target_registry[rk][1]()
+                except Exception:
+                    pass
+            if c3_keys or pf_timer_state.get("card3_pulse_keys"):
+                _apply_c3_spans_level(None)
 
         def _stop_pulse():
             aid = pf_timer_state.get("pulse_after_id")
@@ -64724,7 +65193,7 @@ def show_preflight_window(
                     pass
             pf_timer_state["pulse_stop_fn"] = None
             if pf.winfo_exists() and not pf_timer_state.get("closing"):
-                _apply_off_step()
+                _clear_all_pf_overlays()
                 if (
                     default_status_lbl is not None
                     and default_status_lbl.winfo_exists()
@@ -64734,10 +65203,33 @@ def show_preflight_window(
                     default_status_lbl.config(
                         text=prev_status_txt, fg=prev_status_fg
                     )
+                _stamp_tooltip_motion_gate(pf)
             else:
                 pf_timer_state["card3_pulse_keys"] = ()
+                pf_timer_state["card3_pulse_level"] = None
+                _fp_refs["spot_level"] = None
 
         pf_timer_state["pulse_stop_fn"] = _stop_pulse
+
+        def _prewarm_pf():
+            if (
+                pf_timer_state.get("pulse_stop_fn") is not _stop_pulse
+                or not pf.winfo_exists()
+                or pf_timer_state.get("closing")
+            ):
+                return
+            warm_styles = SPOTLIGHT_BREATH_STYLES[:-1]
+            for rk in reg_keys:
+                btn_ref = pf_target_registry[rk][2]
+                if btn_ref is not None:
+                    btn_ref.prewarm_spotlight_levels(warm_styles)
+
+        cum_deadlines = []
+        acc_ms = 0
+        for _lv_s, _ms_s in pulse_sched:
+            acc_ms += max(10, int(_ms_s))
+            cum_deadlines.append(acc_ms / 1000.0)
+        t0_pf = time.monotonic()
 
         def _step_pulse(idx=0):
             pf_timer_state["pulse_after_id"] = None
@@ -64745,21 +65237,42 @@ def show_preflight_window(
                 if not pf.winfo_exists() or pf_timer_state.get("closing"):
                     pf_timer_state["pulse_stop_fn"] = None
                     pf_timer_state["card3_pulse_keys"] = ()
+                    pf_timer_state["card3_pulse_level"] = None
+                    _fp_refs["spot_level"] = None
                     return
                 if idx >= len(pulse_sched):
                     _stop_pulse()
                     return
-                is_on, dur_ms = pulse_sched[idx]
-                if not is_on:
-                    _apply_off_step()
-                else:
-                    for rk in reg_keys:
-                        pf_target_registry[rk][0]()
-                    if c3_keys:
-                        pf_timer_state["card3_pulse_keys"] = c3_keys
-                        _render_card3_telemetry_live(force=True)
+                if idx > 0:
+                    now_el = time.monotonic() - t0_pf
+                    while (
+                        idx + 1 < len(pulse_sched)
+                        and now_el >= cum_deadlines[idx]
+                    ):
+                        idx += 1
+                st_cur = SPOTLIGHT_BREATH_STYLES[
+                    max(0, min(SPOTLIGHT_MAX_LEVEL, int(pulse_sched[idx][0])))
+                ]
+                for rk in reg_keys:
+                    try:
+                        pf_target_registry[rk][0](st_cur)
+                    except Exception:
+                        pass
+                if c3_keys:
+                    _apply_c3_spans_level(st_cur)
+                if idx == 0:
+                    pf.after(15, _prewarm_pf)
+                rem_ms = max(
+                    12,
+                    int(
+                        round(
+                            (cum_deadlines[idx] - (time.monotonic() - t0_pf))
+                            * 1000.0
+                        )
+                    ),
+                )
                 pf_timer_state["pulse_after_id"] = pf.after(
-                    int(dur_ms), lambda: _step_pulse(idx + 1)
+                    rem_ms, lambda n_i=idx + 1: _step_pulse(n_i)
                 )
             except Exception:
                 _stop_pulse()
@@ -64769,7 +65282,7 @@ def show_preflight_window(
     def show_layout_tour_dialog(initial_mode=None):
         """Displays a cohesive 4-tab Quick Start & What's New Guide covering recent
         upgrades (default for existing users), how PnL Enforcer's rules work, where
-        every control lives, and first-run/HUD tips, with a ~6.1s spotlight pulse."""
+        every control lives, and first-run/HUD tips, with a ~6.5s spotlight glow."""
         hide_all_tooltips()
         _stop_control_pulse()
         if not pf.winfo_exists():
@@ -68851,15 +69364,31 @@ def attach_hud_mute_tooltip(widget, hud_win):
     """Attaches a live dark-slate hover tooltip to the HUD's middle Armed/Alarm
     capsule pill so users in Small/Compact HUD mode (or Standard mode) can
     hover to inspect the full armed configuration and active alarm details."""
-    tip_state = {"win": None, "after_id": None, "feed_lbl": None}
+    tip_state = {"win": None, "after_id": None, "feed_lbl": None, "was_gated": False}
 
     def show_tip():
         tip_state["after_id"] = None
         if tip_state["win"] is not None or not widget.winfo_exists():
             return
         try:
-            if widget.grab_current() is not None:
+            if (
+                widget.grab_current() is not None
+                or _is_tooltip_blocked_by_spotlight(hud_win)
+            ):
                 return
+            gate_hud = _evaluate_tooltip_motion_gate(widget)
+            if gate_hud == "hold":
+                tip_state["was_gated"] = True
+                tip_state["after_id"] = widget.after(250, show_tip)
+                return
+            if gate_hud == "unlocked":
+                tip_state["was_gated"] = True
+                tip_state["after_id"] = widget.after(320, show_tip)
+                return
+            if tip_state.get("was_gated"):
+                tip_state["was_gated"] = False
+                if not _is_pointer_over_widget_or_child(widget):
+                    return
             tw = tk.Toplevel(hud_win)
             tw.withdraw()
             tw.wm_overrideredirect(True)
@@ -69128,6 +69657,7 @@ def attach_hud_mute_tooltip(widget, hud_win):
             pass
 
     def hide_tip(_event=None):
+        tip_state["was_gated"] = False
         if tip_state["after_id"] is not None:
             try:
                 widget.after_cancel(tip_state["after_id"])
@@ -69175,13 +69705,18 @@ def attach_hud_mute_tooltip(widget, hud_win):
         except Exception:
             pass
 
+    def _on_hud_mute_press(_event=None):
+        _clear_tooltip_motion_gate()
+        hide_tip()
+
     widget._hide_tooltip_fn = hide_tip
     widget._refresh_tooltip_feed_fn = _refresh_open_tip_feed
     if hide_tip not in _hud_tooltip_hide_fns:
         _hud_tooltip_hide_fns.append(hide_tip)
     widget.bind("<Enter>", schedule_tip, add="+")
     widget.bind("<Leave>", hide_tip, add="+")
-    widget.bind("<ButtonPress>", hide_tip, add="+")
+    widget.bind("<Button-1>", _on_hud_mute_press, add="+")
+    widget.bind("<ButtonPress>", _on_hud_mute_press, add="+")
     widget.bind(
         "<Destroy>",
         lambda _e, fn=hide_tip: (
@@ -69196,15 +69731,32 @@ def attach_hud_mute_tooltip(widget, hud_win):
 def attach_hud_widget_tooltip(widget, hud_win, text):
     """Attaches a clean dark tooltip to any HUD bottom-bar control, suppressing
     when Settings or any modal grab is active."""
-    tip_state = {"win": None, "after_id": None}
+    tip_state = {"win": None, "after_id": None, "was_gated": False}
 
     def show_tip():
         tip_state["after_id"] = None
         if tip_state["win"] is not None:
             return
         try:
-            if not widget.winfo_exists() or widget.grab_current() is not None:
+            if (
+                not widget.winfo_exists()
+                or widget.grab_current() is not None
+                or _is_tooltip_blocked_by_spotlight(hud_win)
+            ):
                 return
+            gate_hw = _evaluate_tooltip_motion_gate(widget)
+            if gate_hw == "hold":
+                tip_state["was_gated"] = True
+                tip_state["after_id"] = widget.after(250, show_tip)
+                return
+            if gate_hw == "unlocked":
+                tip_state["was_gated"] = True
+                tip_state["after_id"] = widget.after(550, show_tip)
+                return
+            if tip_state.get("was_gated"):
+                tip_state["was_gated"] = False
+                if not _is_pointer_over_widget_or_child(widget):
+                    return
             host_w = (
                 hud_win
                 if (hud_win is not None and hud_win.winfo_exists())
@@ -69240,6 +69792,7 @@ def attach_hud_widget_tooltip(widget, hud_win, text):
             pass
 
     def hide_tip(_event=None):
+        tip_state["was_gated"] = False
         if tip_state["after_id"] is not None:
             try:
                 widget.after_cancel(tip_state["after_id"])
@@ -69260,12 +69813,17 @@ def attach_hud_widget_tooltip(widget, hud_win, text):
         except Exception:
             pass
 
+    def _on_hud_w_press(_event=None):
+        _clear_tooltip_motion_gate()
+        hide_tip()
+
     widget._hide_tooltip_fn = hide_tip
     if hide_tip not in _hud_tooltip_hide_fns:
         _hud_tooltip_hide_fns.append(hide_tip)
     widget.bind("<Enter>", schedule_tip, add="+")
     widget.bind("<Leave>", hide_tip, add="+")
-    widget.bind("<ButtonPress>", hide_tip, add="+")
+    widget.bind("<Button-1>", _on_hud_w_press, add="+")
+    widget.bind("<ButtonPress>", _on_hud_w_press, add="+")
     widget.bind(
         "<Destroy>",
         lambda _e, fn=hide_tip: (
