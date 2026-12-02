@@ -4291,8 +4291,40 @@ _uncloseable_fractional_syms = set()
 _initial_positions_verified = False
 last_data_loop_heartbeat = 0.0
 _last_data_loop_hb_mono = 0.0
+_data_loop_thread_ident = None
 _last_fresh_poll_info = None
 _feed_degrade_streak = 0
+
+
+def _format_thread_stall_frames(thread_ident, max_frames=5, frames_map=None):
+    """Formats the innermost stack frames of `thread_ident` as privacy-safe
+    `basename:func:line` hops (zero user/drive path exposure) for heartbeat
+    stall diagnostics."""
+    if thread_ident is None:
+        return ""
+    try:
+        f_map = sys._current_frames() if frames_map is None else frames_map
+        cur = f_map.get(thread_ident) if isinstance(f_map, dict) else None
+        if cur is None:
+            return ""
+        hops = []
+        depth = 0
+        while cur is not None and depth < 32:
+            code = getattr(cur, "f_code", None)
+            if code is not None:
+                fname = os.path.basename(str(getattr(code, "co_filename", "") or "?"))
+                func = str(getattr(code, "co_name", "") or "?")
+                lineno = int(getattr(cur, "f_lineno", 0) or 0)
+                hops.append(f"{fname}:{func}:{lineno}")
+            cur = getattr(cur, "f_back", None)
+            depth += 1
+        if not hops:
+            return ""
+        hops.reverse()
+        lim = max(1, int(max_frames or 5))
+        return " -> ".join(hops[-lim:])
+    except Exception:
+        return ""
 _feed_wake_resync_until_fresh = False
 _feed_clock_probe = {"mono": 0.0, "wall": 0.0}
 _hud_compact_had_age_suffix = False
@@ -13099,13 +13131,32 @@ def load_config(log_restore=False):
     )
 
 
-def save_config(new_cfg=None, _allow_clear_weekly_keys=None):
+def save_config(
+    new_cfg=None,
+    _allow_clear_weekly_keys=None,
+    _allow_clear_reauth_brokers=None,
+):
     global config, _config_load_corrupt, _config_loaded_once, _last_real_broker
     vol_to_bake = DEFAULT_ALARM_VOLUME_PCT
     with _config_io_lock:
         if new_cfg is None:
             new_cfg = config
         cfg_copy = json.loads(json.dumps(new_cfg))
+        eff_clr_reauth = {
+            str(b or "").strip().upper()
+            for b in (_allow_clear_reauth_brokers or ())
+            if str(b or "").strip()
+        }
+        if isinstance(config, dict) and isinstance(config.get("brokers"), dict):
+            for b_key in ("SCHWAB", "WEBULL"):
+                if (
+                    b_key not in eff_clr_reauth
+                    and isinstance(config["brokers"].get(b_key), dict)
+                    and bool(config["brokers"][b_key].get("reauth_required", False))
+                ):
+                    cfg_copy.setdefault("brokers", {}).setdefault(b_key, {})[
+                        "reauth_required"
+                    ] = True
         try:
             cfg_copy["poll_interval"] = min(
                 10, max(1, int(float(cfg_copy.get("poll_interval", 2))))
@@ -13214,6 +13265,27 @@ def save_config(new_cfg=None, _allow_clear_weekly_keys=None):
         except Exception as e:
             print(f"Error saving config file: {e}")
     prebake_alarm_tones_for_volume(vol_to_bake)
+
+
+def _set_broker_reauth_required(broker_name, required_bool):
+    """Persists or clears `config['brokers'][broker_name]['reauth_required']`
+    atomically without touching broker token files from background threads."""
+    b_up = str(broker_name or "").strip().upper()
+    if b_up not in ("SCHWAB", "WEBULL"):
+        return False
+    want = bool(required_bool)
+    with _config_io_lock:
+        b_map = config.setdefault("brokers", {}).setdefault(b_up, {})
+        cur = bool(b_map.get("reauth_required", False))
+        if cur == want:
+            return False
+        b_map["reauth_required"] = want
+        if _config_loaded_once:
+            save_config(
+                config,
+                _allow_clear_reauth_brokers=(() if want else (b_up,)),
+            )
+    return True
 
 
 def save_session_state(
@@ -14143,6 +14215,42 @@ def should_revert_pf_status_notice(
     return (False, False)
 
 
+def _resolve_failed_bg_sync_ui_state(
+    broker_name, token_hard_expired, had_saved_baseline
+):
+    """Pure decision helper for `_finish_bg_sync_on_ui` when initial startup
+    broker sync fails (`snap is None` or `_token_hard_expired`). Always keeps
+    `needs_bg_sync=True` so Launch retries live sync."""
+    b_up = str(broker_name or "BROKER").strip().upper() or "BROKER"
+    if bool(token_hard_expired):
+        return {
+            "keep_needs_bg_sync": True,
+            "connected_dot": False,
+            "eq_str": (
+                "Schwab sign-in expired — click Launch or Renew"
+                if b_up == "SCHWAB"
+                else f"{b_up.title()} sign-in expired — click Configure Keys"
+            ),
+            "notice": (
+                "🔑 Schwab 7-day login expired or was revoked — click 'LAUNCH ENFORCER >>' (or 'BROKER ▾ → API Keys & Renew') to sign in."
+                if b_up == "SCHWAB"
+                else f"🔑 {b_up} login expired — open 'BROKER ▾ → Configure {b_up.title()} API Keys...' to sign in.",
+                "#fbbf24",
+                "conn_pending",
+            ),
+        }
+    return {
+        "keep_needs_bg_sync": True,
+        "connected_dot": None,
+        "eq_str": (
+            None
+            if bool(had_saved_baseline)
+            else f"Couldn't reach {b_up} — will retry on Launch"
+        ),
+        "notice": None,
+    }
+
+
 def build_preflight_card4_subtitle(now_et=None):
     dt_et = now_et if now_et is not None else get_eastern_now()
     if (
@@ -14714,6 +14822,8 @@ def prompt_schwab_oauth_url_dialog(auth_url=""):
         dlg.mainloop()
     else:
         parent.wait_window(dlg)
+        hide_all_tooltips()
+        _stamp_tooltip_motion_gate(parent)
 
     if not result["url"]:
         raise RuntimeError(
@@ -14908,8 +15018,22 @@ class SchwabAdapter:
         self._rate_limit_until = 0.0
         self._last_429_log_ts = 0.0
         self._fast_auth_deferred = False
+        self._token_hard_expired = False
         self._trade_perm_cache = {}
         self.last_error = ""
+
+    def _mark_hard_auth_error_if_needed(self, err_text):
+        err_l = str(err_text or "").lower()
+        if _classify_poll_auth_error("SCHWAB", err_l) == "hard":
+            self._token_hard_expired = True
+            self._fast_auth_deferred = False
+            _set_broker_reauth_required("SCHWAB", True)
+            return True
+        return False
+
+    def _clear_hard_auth_error(self):
+        self._token_hard_expired = False
+        _set_broker_reauth_required("SCHWAB", False)
 
     def _ensure_orders_cache_infra(self):
         if not hasattr(self, "_cache_lock") or self._cache_lock is None:
@@ -15064,10 +15188,15 @@ class SchwabAdapter:
                 txt = str(getattr(resp, "text", "") or "")
             except Exception:
                 txt = ""
+            if code == 200:
+                self._clear_hard_auth_error()
+            elif code in (400, 401, 403) and txt:
+                self._mark_hard_auth_error_if_needed(txt)
             state, detail = _classify_preview_order_result(
                 http_status=code, body_text=txt
             )
         except Exception as e:
+            self._mark_hard_auth_error_if_needed(e)
             state, detail = _classify_preview_order_result(
                 http_status=None, body_text=str(e)
             )
@@ -15096,9 +15225,19 @@ class SchwabAdapter:
             if resp.status_code == 200:
                 self._parse_accounts(resp.json())
                 self._fast_auth_deferred = False
+                self._clear_hard_auth_error()
                 return True
+            resp_txt = str(getattr(resp, "text", "") or "")[:160]
+            self.last_error = (
+                f"HTTP {resp.status_code}: {resp_txt}"
+                if resp_txt
+                else f"HTTP {resp.status_code}"
+            )
+            if resp.status_code in (400, 401, 403):
+                self._mark_hard_auth_error_if_needed(self.last_error)
         except Exception as e:
             self.last_error = str(e)
+            self._mark_hard_auth_error_if_needed(e)
         return False
 
     def authenticate(self, fast_cached_accounts=None, allow_interactive_oauth=True):
@@ -15153,9 +15292,16 @@ class SchwabAdapter:
                     self.client.set_timeout(4.5)
                 except Exception:
                     pass
+                reauth_req = bool(
+                    config.get("brokers", {})
+                    .get("SCHWAB", {})
+                    .get("reauth_required", False)
+                )
                 if (
                     fast_cached_accounts
                     and isinstance(fast_cached_accounts, list)
+                    and rem_hrs is not None
+                    and not reauth_req
                 ):
                     self.accounts = [
                         dict(a)
@@ -15169,6 +15315,7 @@ class SchwabAdapter:
                 if resp.status_code == 200:
                     self._parse_accounts(resp.json())
                     self._fast_auth_deferred = False
+                    self._clear_hard_auth_error()
                     return True
                 if resp.status_code in (400, 401, 403):
                     raise RuntimeError(
@@ -15289,6 +15436,8 @@ class SchwabAdapter:
         resp = self.client.get_account_numbers()
         if resp.status_code == 200:
             self._parse_accounts(resp.json())
+            self._fast_auth_deferred = False
+            self._clear_hard_auth_error()
             return True
         raise RuntimeError(
             f"Schwab get_account_numbers failed: HTTP {resp.status_code}"
@@ -17966,6 +18115,7 @@ class SchwabAdapter:
                 return None, True, 0.0, {}, False
             if resp.status_code == 200:
                 self.last_error = ""
+                self._clear_hard_auth_error()
                 data = resp.json().get("securitiesAccount", {})
                 init_balances = data.get("initialBalances", {}) or {}
                 balances = data.get("currentBalances", {}) or {}
@@ -18324,7 +18474,14 @@ class SchwabAdapter:
                     return cached_snap[1]
                 self.last_error = "HTTP 429"
             else:
-                self.last_error = f"HTTP {resp.status_code}"
+                resp_txt = str(getattr(resp, "text", "") or "")[:160]
+                self.last_error = (
+                    f"HTTP {resp.status_code}: {resp_txt}"
+                    if resp_txt
+                    else f"HTTP {resp.status_code}"
+                )
+                if resp.status_code in (400, 401, 403):
+                    self._mark_hard_auth_error_if_needed(self.last_error)
                 log_event(
                     "ERROR", f"Schwab get_account returned HTTP {resp.status_code}"
                 )
@@ -18350,6 +18507,7 @@ class SchwabAdapter:
                     self.last_snapshot_was_cached = True
                     return cached_snap[1]
             self.last_error = err_s
+            self._mark_hard_auth_error_if_needed(err_s)
             log_event("ERROR", f"Schwab account fetch exception: {e}")
         return None, True, 0.0, {}, False
 
@@ -18448,6 +18606,7 @@ class WebullAdapter:
         self._rate_limit_until = 0.0
         self._last_429_log_ts = 0.0
         self._fast_auth_deferred = False
+        self._token_hard_expired = False
         self._trade_perm_cache = {}
         self.last_error = ""
 
@@ -24423,9 +24582,10 @@ def connect_broker_adapter(
             else:
                 adapter = WebullAdapter(b_cfg["app_key"], b_cfg["app_secret"])
 
+            reauth_req = bool(b_cfg.get("reauth_required", False))
             cached_accts = (
                 b_cfg.get("cached_accounts")
-                if (fast_startup and not force_wizard)
+                if (fast_startup and not force_wizard and not reauth_req)
                 else None
             )
             try:
@@ -24453,10 +24613,15 @@ def connect_broker_adapter(
                 config["brokers"][broker_name]["selected_account_id"] = valid_ids[0]
                 cfg_dirty = True
 
+            cleared_reauth = False
             if (
                 not getattr(adapter, "_fast_auth_deferred", False)
                 and adapter.accounts
             ):
+                if b_cfg.get("reauth_required"):
+                    config["brokers"][broker_name]["reauth_required"] = False
+                    cfg_dirty = True
+                    cleared_reauth = True
                 if b_cfg.get("cached_accounts") != adapter.accounts:
                     config["brokers"][broker_name]["cached_accounts"] = [
                         dict(a) for a in adapter.accounts
@@ -24467,7 +24632,12 @@ def connect_broker_adapter(
                     f"{broker_name} API authenticated ({len(adapter.accounts)} account(s) found)."
                 )
             if cfg_dirty:
-                save_config(config)
+                save_config(
+                    config,
+                    _allow_clear_reauth_brokers=(
+                        (broker_name,) if cleared_reauth else None
+                    ),
+                )
             return adapter
         except Exception as e:
             last_exc = e
@@ -38178,7 +38348,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
     global _disc_audio_suppressed_for_outage, _disc_active_reason_prefix
     global alarm_active, last_alarm_reason, daily_breach_settings_prompted
     global pending_halt_breach, active_session_date
-    global _initial_positions_verified, last_data_loop_heartbeat
+    global _initial_positions_verified, last_data_loop_heartbeat, _data_loop_thread_ident
     global _launch_fee_drift_checked, _launch_live_sync_deferred, _off_session_reconciled
     global _off_session_pending_boundary
     global _reconciled_through_epoch, _reconciled_order_qty, _off_session_peak_reconstructed
@@ -38193,6 +38363,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
     _reset_disconnect_flap_state()
     rate_limit_hold_since = 0.0
     rate_limit_anchor_hold_logged = False
+    _data_loop_thread_ident = threading.get_ident()
     _data_loop_wake_event.clear()
     _touch_data_loop_heartbeat()
     _prev_poll_diag = {"open": None, "net": None, "ts": 0.0, "epoch": None}
@@ -40615,6 +40786,10 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         and auth_kind == "auth_transient"
                         and _consecutive_auth_failures >= 3
                     )
+                    if is_tok_exp and not is_webull_poll and poll_ad is not None:
+                        poll_ad._token_hard_expired = True
+                        poll_ad._fast_auth_deferred = False
+                        _set_broker_reauth_required(poll_b_name, True)
                     is_wb_auth_err = is_webull_poll and (
                         auth_kind == "auth_transient"
                     )
@@ -43792,7 +43967,9 @@ def show_preflight_window(
         )
         in_tr_lk = is_in_trade_tamper_locked()
         allow_key_edit = (not in_tr_lk) or (
-            consecutive_api_failures >= 2 or api_disconnect_alerted
+            consecutive_api_failures >= 2
+            or api_disconnect_alerted
+            or getattr(active_adapter, "_token_hard_expired", False)
         )
         ref_lbl_probe = tk.Label(
             base_sub_lbl,
@@ -44098,16 +44275,24 @@ def show_preflight_window(
         ]
         if b_name == "SCHWAB":
             rem_h = get_schwab_token_remaining_hours()
+            tok_hard_dead = bool(
+                getattr(active_adapter, "_token_hard_expired", False)
+            )
+            allow_tok_edit = (not in_tr_lk) or (
+                consecutive_api_failures >= 2
+                or api_disconnect_alerted
+                or tok_hard_dead
+            )
             tok_tip = (
                 "🔒 Token renewal is locked while a daytrade is open or rulebook is committed."
-                if in_tr_lk
+                if not allow_tok_edit
                 else "Click to open the Schwab API Wizard & renew your 7-day security token."
             )
             row1_spans.append((" | ", "#475569"))
-            if rem_h is not None and rem_h > 0:
+            if (not tok_hard_dead) and rem_h is not None and rem_h > 0:
                 rem_d = rem_h / 24.0
                 tok_col = "#fbbf24" if rem_d < 1.5 else "#4ade80"
-                tok_sfx = "" if in_tr_lk else " ↻"
+                tok_sfx = "" if not allow_tok_edit else " ↻"
                 row1_spans.append(
                     (
                         f"Token: {rem_d:.1f}d{tok_sfx}",
@@ -44119,7 +44304,9 @@ def show_preflight_window(
             else:
                 row1_spans.append(
                     (
-                        "Token: EXPIRED (Renew ↻)",
+                        "Token: EXPIRED"
+                        if not allow_tok_edit
+                        else "Token: EXPIRED (Renew ↻)",
                         "#f87171",
                         "edit_api_keys",
                         tok_tip,
@@ -46001,7 +46188,9 @@ def show_preflight_window(
         hide_all_tooltips()
         _stop_control_pulse()
         offline_allow_keys = (
-            consecutive_api_failures >= 2 or api_disconnect_alerted
+            consecutive_api_failures >= 2
+            or api_disconnect_alerted
+            or getattr(active_adapter, "_token_hard_expired", False)
         )
         demo_allow_broker_exit = (
             is_demo_mode_active(active_adapter)
@@ -46068,7 +46257,9 @@ def show_preflight_window(
 
     def _sync_broker_acct_pills(*_):
         _capsule_state["connected"] = bool(
-            active_adapter and active_adapter.accounts
+            active_adapter
+            and active_adapter.accounts
+            and not getattr(active_adapter, "_token_hard_expired", False)
         )
         rebuild_broker_dropdown()
         _redraw_broker_acct_capsule()
@@ -46244,23 +46435,56 @@ def show_preflight_window(
         else:
             _sync_broker_acct_pills()
 
-    def edit_api_keys():
+    def edit_api_keys(force_wizard=True, status_override=None):
         global active_adapter, broker_reconfig_in_progress, _initial_positions_verified
         if is_in_trade_tamper_locked() and not (
-            consecutive_api_failures >= 2 or api_disconnect_alerted
+            consecutive_api_failures >= 2
+            or api_disconnect_alerted
+            or getattr(active_adapter, "_token_hard_expired", False)
         ):
-            return
+            return False
         hide_all_tooltips()
         _stop_control_pulse()
         chosen = str(var_broker.get() or "SCHWAB").upper()
         broker_reconfig_in_progress = True
+        reauthed_ok = False
         try:
             new_ad = connect_broker_adapter(
-                chosen, parent=pf, force_wizard=True
+                chosen,
+                parent=pf,
+                force_wizard=bool(force_wizard),
+                fast_startup=False,
             )
             if new_ad is not None:
+                reauthed_ok = True
                 outgoing_edit_ad = active_adapter
                 with _in_flight_poll_lock:
+                    if (
+                        outgoing_edit_ad is not None
+                        and outgoing_edit_ad.name in ("SCHWAB", "WEBULL")
+                        and start_equity is not None
+                        and start_equity > 0
+                        and (
+                            parent is not None
+                            or _preexisting_state.get("had_saved", False)
+                        )
+                        and (
+                            outgoing_edit_ad.name,
+                            getattr(outgoing_edit_ad, "account_id", ""),
+                        )
+                        != (chosen, getattr(new_ad, "account_id", ""))
+                    ):
+                        save_session_state(adapter_override=outgoing_edit_ad)
+                    if (
+                        outgoing_edit_ad is not None
+                        and (
+                            outgoing_edit_ad.name,
+                            getattr(outgoing_edit_ad, "account_id", ""),
+                        )
+                        != (chosen, getattr(new_ad, "account_id", ""))
+                    ):
+                        var_revert_baseline.set(False)
+                        var_revert_done_today.set(False)
                     if (
                         outgoing_edit_ad is not None
                         and outgoing_edit_ad.name == "DEMO"
@@ -46298,15 +46522,24 @@ def show_preflight_window(
                         ),
                         tamper_locked=is_in_trade_tamper_locked(),
                     )
+                    if (
+                        isinstance(status_override, tuple)
+                        and len(status_override) == 2
+                    ):
+                        _st_txt, _st_fg = status_override
                     _set_pf_status_notice(_st_txt, _st_fg, kind="conn_ok")
             else:
                 _refresh_stale_schwab_cancel_notice(chosen)
         finally:
             broker_reconfig_in_progress = False
+            hide_all_tooltips()
+            _stamp_tooltip_motion_gate(pf)
+            _sync_broker_acct_pills()
             try:
                 _render_card3_telemetry_live(force=True)
             except Exception:
                 pass
+        return reauthed_ok
 
     def open_hud_columns_dialog():
         hide_all_tooltips()
@@ -50698,19 +50931,49 @@ def show_preflight_window(
             )
             return
 
-        if _pf_initial_shown.get("needs_bg_sync"):
-            _pf_initial_shown["needs_bg_sync"] = False
-            chosen_b_pre = str(var_broker.get() or "")
-            chosen_id_pre = account_label_to_id.get(
-                var_account_label.get(), getattr(active_adapter, "account_id", "")
-            )
-            if (chosen_b_pre, chosen_id_pre) != (
-                _preexisting_state.get("broker"),
-                _preexisting_state.get("acct_id"),
+        def _reauth_schwab_before_launch_if_expired():
+            if (
+                str(var_broker.get() or "SCHWAB").upper() == "SCHWAB"
+                and active_adapter is not None
+                and getattr(active_adapter, "name", "") == "SCHWAB"
+                and getattr(active_adapter, "_token_hard_expired", False)
             ):
-                refresh_baseline_preview()
+                launch_verb = (
+                    "SAVE & APPLY CHANGES >>"
+                    if parent is not None
+                    else "LAUNCH ENFORCER >>"
+                )
+                edit_api_keys(
+                    force_wizard=False,
+                    status_override=(
+                        f"✓ Schwab 7-day login renewed — review your account & baseline and click '{launch_verb}'.",
+                        "#34d399",
+                    ),
+                )
+                return True
+            return False
+
+        if _reauth_schwab_before_launch_if_expired():
+            return
 
         if is_in_trade_tamper_locked():
+            if _pf_initial_shown.get("needs_bg_sync"):
+                chosen_b_pre = str(var_broker.get() or "")
+                chosen_id_pre = account_label_to_id.get(
+                    var_account_label.get(), getattr(active_adapter, "account_id", "")
+                )
+                if (chosen_b_pre, chosen_id_pre) != (
+                    _preexisting_state.get("broker"),
+                    _preexisting_state.get("acct_id"),
+                ):
+                    refresh_baseline_preview()
+                    if (
+                        _preexisting_state.get("raw_eq") is not None
+                        or is_demo_mode_active(active_adapter)
+                    ):
+                        _pf_initial_shown["needs_bg_sync"] = False
+                    if _reauth_schwab_before_launch_if_expired():
+                        return
             try:
                 new_poll = min(10, max(1, int(float(var_poll.get()))))
             except (ValueError, tk.TclError):
@@ -50852,8 +51115,14 @@ def show_preflight_window(
                     _preexisting_state.get("acct_id"),
                 )
             ):
-                _pf_initial_shown["needs_bg_sync"] = False
                 refresh_baseline_preview()
+                if (
+                    _preexisting_state.get("raw_eq") is not None
+                    or is_demo_mode_active(active_adapter)
+                ):
+                    _pf_initial_shown["needs_bg_sync"] = False
+                if _reauth_schwab_before_launch_if_expired():
+                    return
             had_saved = bool(_preexisting_state.get("had_saved", False))
             if not had_saved:
                 force_reanchor = True
@@ -56967,7 +57236,9 @@ def show_preflight_window(
 
         in_tr_lk = is_in_trade_tamper_locked()
         allow_key_edit = (not in_tr_lk) or (
-            consecutive_api_failures >= 2 or api_disconnect_alerted
+            consecutive_api_failures >= 2
+            or api_disconnect_alerted
+            or getattr(active_adapter, "_token_hard_expired", False)
         )
         b_cur = str(
             (active_adapter.name if active_adapter is not None else var_broker.get())
@@ -57573,12 +57844,44 @@ def show_preflight_window(
         if is_committed_for_today():
             _prompt_commit_today_confirm_dialog(already_committed=True)
             return
+        if (
+            str(var_broker.get() or "SCHWAB").upper() == "SCHWAB"
+            and active_adapter is not None
+            and getattr(active_adapter, "name", "") == "SCHWAB"
+            and getattr(active_adapter, "_token_hard_expired", False)
+        ):
+            edit_api_keys(
+                force_wizard=False,
+                status_override=(
+                    "✓ Schwab 7-day login renewed — review your account & baseline, then click '🔒 Commit Today'.",
+                    "#34d399",
+                ),
+            )
+            return
         if not is_only_in_trade_locked():
             if not _validate_preflight_numeric_inputs("committing today's rulebook"):
                 return
         if _pf_initial_shown.get("needs_bg_sync"):
-            _pf_initial_shown["needs_bg_sync"] = False
             refresh_baseline_preview()
+            if (
+                _preexisting_state.get("raw_eq") is not None
+                or is_demo_mode_active(active_adapter)
+            ):
+                _pf_initial_shown["needs_bg_sync"] = False
+            if (
+                str(var_broker.get() or "SCHWAB").upper() == "SCHWAB"
+                and active_adapter is not None
+                and getattr(active_adapter, "name", "") == "SCHWAB"
+                and getattr(active_adapter, "_token_hard_expired", False)
+            ):
+                edit_api_keys(
+                    force_wizard=False,
+                    status_override=(
+                        "✓ Schwab 7-day login renewed — review your account & baseline, then click '🔒 Commit Today'.",
+                        "#34d399",
+                    ),
+                )
+                return
         if (
             not is_demo_mode_active(active_adapter)
             and bool(var_flatten_options.get())
@@ -61963,7 +62266,10 @@ def show_preflight_window(
                 _do_rev, _do_clr = should_revert_pf_status_notice(
                     _pf_sched_state.get("notice"),
                     _cur_lbl_txt,
-                    adapter_connected=(active_adapter is not None),
+                    adapter_connected=(
+                        active_adapter is not None
+                        and not getattr(active_adapter, "_token_hard_expired", False)
+                    ),
                     now_mono=time.monotonic(),
                     ok_ttl_sec=12.0,
                     spotlight_active=(
@@ -66739,7 +67045,7 @@ def show_preflight_window(
                         verified_accts = bool(ad.verify_accounts_live())
                         if _bg_sync_abort():
                             return
-                        if verified_accts:
+                        if verified_accts or getattr(ad, "_token_hard_expired", False):
                             break
                         if _v_try + 1 < _max_v_tries:
                             boot_retried_net = True
@@ -66783,6 +67089,7 @@ def show_preflight_window(
                     _pf_initial_shown.get("needs_bg_sync")
                     and resolved_acct_id
                     and not acct_changed_from_init
+                    and not getattr(ad, "_token_hard_expired", False)
                     and get_adapter_epoch() == _bg_sync_epoch
                 ):
                     _max_s_tries = 6 if eff_startup_boot else 1
@@ -66885,6 +67192,8 @@ def show_preflight_window(
                             bg_prefetched_fills = None
                             bg_prefetched_closing = None
                             bg_prefetched_win = None
+                        if getattr(ad, "_token_hard_expired", False):
+                            break
                         if _s_try + 1 < _max_s_tries:
                             boot_retried_net = True
                             if sleep_with_startup_abort(3.0, _bg_sync_abort):
@@ -66914,6 +67223,7 @@ def show_preflight_window(
                     if verified_accts and ad.accounts:
                         pf_timer_state.pop("bg_auth_pending", None)
                         b_n = ad.name
+                        _set_broker_reauth_required(b_n, False)
                         if (
                             config.get("brokers", {})
                             .get(b_n, {})
@@ -66933,15 +67243,45 @@ def show_preflight_window(
                             start_background_update_check(
                                 pf, cancel_pf_fn=_cancel_pf_timers
                             )
+                    if getattr(ad, "_token_hard_expired", False):
+                        _fail_ui = _resolve_failed_bg_sync_ui_state(
+                            ad.name,
+                            True,
+                            bool(
+                                _preexisting_state.get("had_saved", False)
+                                and start_equity is not None
+                                and start_equity > 0
+                            ),
+                        )
+                        _sync_broker_acct_pills()
+                        if _fail_ui["eq_str"]:
+                            _card3_base_cache["eq_str"] = _fail_ui["eq_str"]
+                            _render_card3_telemetry_live(force=True)
+                        if _fail_ui["notice"]:
+                            _n_t, _n_fg, _n_k = _fail_ui["notice"]
+                            _set_pf_status_notice(_n_t, _n_fg, kind=_n_k)
+                        return
                     if acct_changed_from_init:
                         _pf_initial_shown["needs_bg_sync"] = False
                         refresh_baseline_preview(force_restore=True)
                         return
                     if not _pf_initial_shown.get("needs_bg_sync"):
                         return
-                    _pf_initial_shown["needs_bg_sync"] = False
-                    if snap is None:
+                    if snap is None or snap[0] is None or snap[0] <= 0:
+                        _fail_ui = _resolve_failed_bg_sync_ui_state(
+                            ad.name,
+                            False,
+                            bool(
+                                _preexisting_state.get("had_saved", False)
+                                and start_equity is not None
+                                and start_equity > 0
+                            ),
+                        )
+                        if _fail_ui["eq_str"]:
+                            _card3_base_cache["eq_str"] = _fail_ui["eq_str"]
+                            _render_card3_telemetry_live(force=True)
                         return
+                    _pf_initial_shown["needs_bg_sync"] = False
                     eq_now, is_fl_now, live_opnl, live_pos_now, _ = snap
                     if eq_now is not None and eq_now > 0:
                         if getattr(active_adapter, "last_positions_fetch_ok", True):
@@ -71851,9 +72191,13 @@ def start_gui():
             if fh_hb["is_stalled"]:
                 if not hb_state["warned"]:
                     hb_state["warned"] = True
+                    stall_where = _format_thread_stall_frames(
+                        _data_loop_thread_ident
+                    )
+                    stall_sfx = f" [at {stall_where}]" if stall_where else ""
                     log_event(
                         "WARN",
-                        f"Data loop heartbeat stalled ({fh_hb['hb_age']:.1f}s since last poll iteration).",
+                        f"Data loop heartbeat stalled ({fh_hb['hb_age']:.1f}s since last poll iteration){stall_sfx}.",
                     )
                 if not cooldown_active and not alarm_active:
                     _apply_hud_status_pill_state(mute_btn, advance_streak=False)
