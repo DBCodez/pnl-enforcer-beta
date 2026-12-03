@@ -5,7 +5,7 @@ Not financial advice; no guarantee of loss prevention; not affiliated with Schwa
 See LICENSE.txt for full terms, limitation of liability, and indemnification.
 """
 
-APP_VERSION = "0.9.96"
+APP_VERSION = "0.9.97"
 
 import os
 import io
@@ -36696,6 +36696,8 @@ def evaluate_stop_decisions(
                 )
                 play_startup_grace_chime(cfg_override=cfg)
     else:
+        if first_poll_of_launch and is_locked_down:
+            _seed_already_crossed_warn_alarms()
         first_poll_of_launch = False
         _launch_grace_pending = False
 
@@ -38681,6 +38683,135 @@ def _call_adapter_fetch_account_data(adapter_obj, pace_as_verify=False):
         return adapter_obj.fetch_account_data()
 
 
+def _apply_rulebook_boundary_lock_state(
+    *,
+    rth_target,
+    current_eq,
+    wk_snap,
+    cfg=None,
+    boundary_label="",
+):
+    """Updates `is_locked_down` and breach metadata across a `9:30 AM`
+    (`rth_target=True`) or `4:00 PM / 1:00 PM` (`rth_target=False`)
+    `reset_at_925` rulebook switch:
+      - Weekly breach stays locked (`WEEKLY_CARRYOVER` / `DONE_RESTORE` / existing).
+      - Already-locked daily session still `<= incoming_rulebook_floor` stays
+        continuously locked (preserving `active_breach_source`, breach pins,
+        presync flags, and on-disk `"is_locked_down": True` without a Poll #1
+        preview flash or duplicate non-flat `LOCKDOWN`).
+      - Already-locked session now `> incoming_rulebook_floor` (wider incoming
+        stop) clears `is_locked_down = False` cleanly.
+      - Fails closed (preserves `is_locked_down`) if floor evaluation raises."""
+    global is_locked_down, active_breach_source, last_breach_trigger_net_pnl
+    global _breach_pin_rt_pending, _breach_pin_retired, _lock_from_presync_save
+    global daily_breach_settings_prompted
+    c = cfg if isinstance(cfg, dict) else config
+    was_locked = bool(is_locked_down)
+    if bool((wk_snap or {}).get("is_weekly_breached", False)):
+        is_locked_down = True
+        if not active_breach_source:
+            active_breach_source = (
+                "DONE_RESTORE" if done_for_today else "WEEKLY_CARRYOVER"
+            )
+        return True
+    try:
+        daily_fl = describe_active_floor(
+            c,
+            rth_mode=bool(rth_target),
+            start_eq=start_equity,
+            hwm_eq=max_equity,
+            include_weekly=False,
+        )[0]
+        wk_fl = (
+            (wk_snap or {}).get("weekly_floor_eq")
+            if bool((wk_snap or {}).get("enabled", False))
+            else None
+        )
+        if daily_fl is not None and wk_fl is not None:
+            new_rb_floor = max(float(daily_fl), float(wk_fl))
+        elif daily_fl is not None:
+            new_rb_floor = float(daily_fl)
+        elif wk_fl is not None:
+            new_rb_floor = float(wk_fl)
+        else:
+            new_rb_floor = None
+    except Exception as exc_fl:
+        log_event(
+            "GUARDRAIL",
+            f"Rulebook transition floor check failed closed ({boundary_label or 'boundary'}: "
+            f"{type(exc_fl).__name__}); preserving lockout state ({was_locked}).",
+        )
+        return was_locked
+
+    if (
+        was_locked
+        and new_rb_floor is not None
+        and current_eq is not None
+        and float(current_eq) <= float(new_rb_floor)
+    ):
+        is_locked_down = True
+        return True
+
+    is_locked_down = False
+    active_breach_source = ""
+    last_breach_trigger_net_pnl = None
+    _breach_pin_rt_pending = False
+    _breach_pin_retired = False
+    _lock_from_presync_save = False
+    daily_breach_settings_prompted = False
+    return False
+
+
+def _is_unlatched_off_session_daily_breach(
+    cfg=None,
+    *,
+    start_eq=None,
+    last_flat_eq=None,
+    hwm_eq=None,
+    s_key=None,
+    rth_mode=None,
+    reanchor_pending=False,
+    breach_source=None,
+    done_today=None,
+    include_weekly=True,
+):
+    """Returns True when an active non-DEMO session's settled flat equity has
+    crossed at or below the active Stop floor while closed/unlatched (shared by
+    Card 3's '⚠️ Crossed Stop While Closed' banner and Pre-Flight's Post-Lockout
+    Quit Check without mutating `is_locked_down`)."""
+    if reanchor_pending:
+        return False
+    c = cfg if isinstance(cfg, dict) else config
+    d_now = done_for_today if done_today is None else bool(done_today)
+    if d_now:
+        return False
+    bsrc = (
+        str(active_breach_source or "")
+        if breach_source is None
+        else str(breach_source or "")
+    ).strip().upper()
+    if bsrc == "LIVE":
+        return False
+    s_eq = start_equity if start_eq is None else start_eq
+    if s_eq is None or float(s_eq) <= 0.0:
+        return False
+    lf_eq = last_flat_equity if last_flat_eq is None else last_flat_eq
+    ref_eq = lf_eq if lf_eq is not None else s_eq
+    fl_eq = describe_active_floor(
+        c,
+        rth_mode=rth_mode,
+        start_eq=float(s_eq),
+        hwm_eq=hwm_eq,
+        s_key=s_key,
+        include_weekly=include_weekly,
+    )[0]
+    return bool(
+        ref_eq is not None
+        and fl_eq is not None
+        and float(ref_eq) <= float(fl_eq)
+    )
+
+
 def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
     global start_equity, max_equity, daily_max_equity, daily_min_equity, last_flat_equity
     global anchor_cash_flow, _last_logged_unanchored_cash_flow
@@ -39572,22 +39703,13 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             live_seg_net_pnl=_round_cents(current_eq - start_equity),
                             live_seg_flat_high=seg_flat_realized_high_pnl,
                         )
-                        if wk_930["is_weekly_breached"]:
-                            is_locked_down = True
-                            if not active_breach_source:
-                                active_breach_source = (
-                                    "DONE_RESTORE"
-                                    if done_for_today
-                                    else "WEEKLY_CARRYOVER"
-                                )
-                        else:
-                            is_locked_down = False
-                            active_breach_source = ""
-                            last_breach_trigger_net_pnl = None
-                            _breach_pin_rt_pending = False
-                            _breach_pin_retired = False
-                            _lock_from_presync_save = False
-                            daily_breach_settings_prompted = False
+                        _apply_rulebook_boundary_lock_state(
+                            rth_target=True,
+                            current_eq=current_eq,
+                            wk_snap=wk_930,
+                            cfg=config,
+                            boundary_label="9:30 AM RTH Transition",
+                        )
                         if is_flat:
                             pending_halt_breach = None
                         recent_loss_timestamps.clear()
@@ -39682,22 +39804,13 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             live_seg_net_pnl=_round_cents(current_eq - start_equity),
                             live_seg_flat_high=seg_flat_realized_high_pnl,
                         )
-                        if wk_400["is_weekly_breached"]:
-                            is_locked_down = True
-                            if not active_breach_source:
-                                active_breach_source = (
-                                    "DONE_RESTORE"
-                                    if done_for_today
-                                    else "WEEKLY_CARRYOVER"
-                                )
-                        else:
-                            is_locked_down = False
-                            active_breach_source = ""
-                            last_breach_trigger_net_pnl = None
-                            _breach_pin_rt_pending = False
-                            _breach_pin_retired = False
-                            _lock_from_presync_save = False
-                            daily_breach_settings_prompted = False
+                        _apply_rulebook_boundary_lock_state(
+                            rth_target=False,
+                            current_eq=current_eq,
+                            wk_snap=wk_400,
+                            cfg=config,
+                            boundary_label=_eh_trans_lbl,
+                        )
                         if is_flat:
                             pending_halt_breach = None
                         recent_loss_timestamps.clear()
@@ -40573,6 +40686,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         adapter=poll_ad,
                     )
 
+                was_ld_before_dec = bool(is_locked_down)
                 dec = evaluate_stop_decisions(
                     current_eq=current_eq,
                     pos_details=pos_details,
@@ -40594,6 +40708,15 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                 )
                 if not _poll_still_valid():
                     continue
+                if (
+                    not was_ld_before_dec
+                    and is_locked_down
+                    and not snap_was_cached
+                    and _initial_positions_verified
+                ):
+                    save_session_state(
+                        expected_epoch=poll_epoch, adapter_override=poll_ad
+                    )
                 floor_equity = dec["floor_equity"]
                 terminate_pnl_level = dec["terminate_pnl_level"]
                 distance_to_terminate = dec["distance_to_terminate"]
@@ -42167,6 +42290,8 @@ def evaluate_lockout_quit_check(
             act_done = bool(done_for_today)
             act_start_eq = start_equity
             act_last_flat_eq = last_flat_equity
+            act_max_eq = max_equity
+            act_reanchor = bool(force_reanchor or _manual_reanchor_pending)
             if not in_demo_now:
                 _act_brk_q = str(
                     (
@@ -42274,6 +42399,29 @@ def evaluate_lockout_quit_check(
                     ):
                         breach_hit = True
                         break
+        if (
+            not breach_hit
+            and not in_demo_now
+            and act_sess_date == today_str
+            and not act_locked
+            and not act_done
+        ):
+            rth_q = bool(
+                dt_time(9, 30) <= dt_et.time() < get_rth_close_time(dt_et)
+            )
+            if _is_unlatched_off_session_daily_breach(
+                c,
+                start_eq=act_start_eq,
+                last_flat_eq=act_last_flat_eq,
+                hwm_eq=act_max_eq,
+                s_key=act_s_key or None,
+                rth_mode=rth_q,
+                reanchor_pending=act_reanchor,
+                breach_source=act_bsrc,
+                done_today=act_done,
+                include_weekly=False,
+            ):
+                breach_hit = True
         if breach_hit and (confirm_pref_on or real_committed or real_committed_week):
             reasons.append("daily_breach")
 
@@ -43698,6 +43846,35 @@ def show_preflight_window(
         widget.bind("<ButtonPress>", _on_press_tip, add="+")
         widget.bind("<Destroy>", _on_destroy_tip, add="+")
 
+    _pf_deferred_click_busy = {"active": False}
+
+    def _defer_pf_click_action(action_fn):
+        """Schedules a modal or window-rebuilding `<Button-1>` action via
+        `pf.after(0)` behind a one-shot re-entrancy latch so concatenated
+        `<Button-1>` listeners (such as `attach_tooltip`'s `_on_press_tip`)
+        complete cleanly before any widget or Toplevel is destroyed, and rapid
+        double-clicks cannot stack modals."""
+        if _pf_deferred_click_busy["active"] or pf_timer_state.get("closing"):
+            return
+        _clear_tooltip_motion_gate()
+        hide_all_tooltips()
+        _pf_deferred_click_busy["active"] = True
+
+        def _run_deferred():
+            try:
+                if pf_timer_state.get("closing") or not pf.winfo_exists():
+                    return
+                action_fn()
+            finally:
+                _pf_deferred_click_busy["active"] = False
+
+        try:
+            pf.after(0, _run_deferred)
+        except Exception:
+            _pf_deferred_click_busy["active"] = False
+
+    pf._defer_pf_click_action = _defer_pf_click_action
+
     # --- STATE VARIABLES ---
     var_broker = tk.StringVar(value=config.get("active_broker", "SCHWAB"))
     var_account_label = tk.StringVar(value="")
@@ -44467,7 +44644,7 @@ def show_preflight_window(
                                 w.config(fg=c, font=("Arial", 9, "bold"))
                                 if w.winfo_exists()
                                 else None,
-                                edit_api_keys(),
+                                _defer_pf_click_action(edit_api_keys),
                             ),
                         )
                     elif act_key == "recheck_trade_perm":
@@ -44477,8 +44654,10 @@ def show_preflight_window(
                                 w.config(fg=c, font=("Arial", 9, "bold"))
                                 if w.winfo_exists()
                                 else None,
-                                open_trade_api_permission_dialog(
-                                    auto_opened_on_block=False
+                                _defer_pf_click_action(
+                                    lambda: open_trade_api_permission_dialog(
+                                        auto_opened_on_block=False
+                                    )
                                 ),
                             ),
                         )
@@ -44489,7 +44668,7 @@ def show_preflight_window(
                                 w.config(fg=c, font=("Arial", 9, "bold"))
                                 if w.winfo_exists()
                                 else None,
-                                _open_or_launch_demo_pad(),
+                                _defer_pf_click_action(_open_or_launch_demo_pad),
                             ),
                         )
                 attach_tooltip(lbl, seg_tip)
@@ -44797,29 +44976,23 @@ def show_preflight_window(
         elif (
             b_name != "DEMO"
             and not is_demo_mode_active()
-            and not bool(var_reanchor.get())
-            and start_equity is not None
-            and float(start_equity) > 0.0
-        ):
-            pf_ref_eq = (
-                last_flat_equity
-                if last_flat_equity is not None
-                else start_equity
+            and _is_unlatched_off_session_daily_breach(
+                config,
+                s_key=(
+                    get_session_key(b_name, getattr(active_adapter, "account_id", ""))
+                    if active_adapter is not None
+                    else None
+                ),
+                reanchor_pending=bool(var_reanchor.get()),
             )
-            pf_fl_eq = describe_active_floor(config)[0]
-            if (
-                pf_ref_eq is not None
-                and pf_fl_eq is not None
-                and float(pf_ref_eq) <= float(pf_fl_eq)
-                and active_breach_source != "LIVE"
-            ):
-                row2_spans.append((" | ", "#475569"))
-                row2_spans.append(
-                    (
-                        "⚠️ Crossed Stop While Closed (Adjust Stop or Re-Zero)",
-                        "#fbbf24",
-                    )
+        ):
+            row2_spans.append((" | ", "#475569"))
+            row2_spans.append(
+                (
+                    "⚠️ Crossed Stop While Closed (Adjust Stop or Re-Zero)",
+                    "#fbbf24",
                 )
+            )
         if is_committed_for_today():
             row2_spans.append((" | ", "#475569"))
             row2_spans.append(("🔒 COMMITTED", "#38bdf8"))
@@ -61547,7 +61720,7 @@ def show_preflight_window(
         ),
     )
     lbl_prefs_summary.bind(
-        "<Button-1>", lambda _e: open_preferences_audio_dialog()
+        "<Button-1>", lambda _e: _defer_pf_click_action(open_preferences_audio_dialog)
     )
 
     _ps_cfg_state = {"last_w": 0}
@@ -65564,7 +65737,9 @@ def show_preflight_window(
         cursor="hand2",
     )
     demo_pf_banner_lbl.pack(side="left", pady=5)
-    demo_pf_banner_lbl.bind("<Button-1>", lambda _e: _open_or_launch_demo_pad())
+    demo_pf_banner_lbl.bind(
+        "<Button-1>", lambda _e: _defer_pf_click_action(_open_or_launch_demo_pad)
+    )
     attach_tooltip(
         demo_pf_banner_lbl,
         "Click to open the Demo Simulator Controls pad ($25,000 paper sandbox · zero real orders).",
@@ -66604,13 +66779,12 @@ def show_preflight_window(
         )
         rollback_ver_lbl.bind(
             "<Button-1>",
-            lambda _e: (
-                hide_all_tooltips(),
-                prompt_version_rollback_dialog(
+            lambda _e: _defer_pf_click_action(
+                lambda: prompt_version_rollback_dialog(
                     parent_win=pf,
                     from_live_hud=(parent is not None),
                     cancel_pf_fn=_cancel_pf_timers,
-                ),
+                )
             ),
         )
         attach_tooltip(
@@ -66641,7 +66815,8 @@ def show_preflight_window(
         "<Leave>", lambda e: quick_tour_lbl.config(fg="#38bdf8")
     )
     quick_tour_lbl.bind(
-        "<Button-1>", lambda e: (hide_all_tooltips(), show_layout_tour_dialog(None))
+        "<Button-1>",
+        lambda e: _defer_pf_click_action(lambda: show_layout_tour_dialog(None)),
     )
     attach_tooltip(
         quick_tour_lbl,
@@ -66673,13 +66848,12 @@ def show_preflight_window(
     )
     rel_notes_lbl.bind(
         "<Button-1>",
-        lambda e: (
-            hide_all_tooltips(),
-            show_release_notes_dialog(
+        lambda e: _defer_pf_click_action(
+            lambda: show_release_notes_dialog(
                 parent=pf,
                 from_live_hud=(parent is not None),
                 cancel_pf_fn=_cancel_pf_timers,
-            ),
+            )
         ),
     )
     attach_tooltip(
