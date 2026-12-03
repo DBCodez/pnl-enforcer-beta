@@ -5,7 +5,7 @@ Not financial advice; no guarantee of loss prevention; not affiliated with Schwa
 See LICENSE.txt for full terms, limitation of liability, and indemnification.
 """
 
-APP_VERSION = "0.9.97"
+APP_VERSION = "0.9.98"
 
 import os
 import io
@@ -4298,6 +4298,124 @@ broker_reconfig_in_progress = False
 _in_flight_poll_lock = threading.Lock()
 _config_io_lock = threading.RLock()
 _flatten_exec_lock = threading.RLock()
+_flatten_in_flight_count = 0
+SCHWAB_CANCEL_MEMO_TTL_SEC = 2700.0
+SCHWAB_CANCEL_MEMO_REFRESH_SEC = 1800.0
+SCHWAB_CANCEL_MEMO_RETRY_COOLDOWN_SEC = 300.0
+_SCHWAB_STRICT_TERMINAL_STATUSES = frozenset(
+    {"FILLED", "CANCELED", "CANCELLED", "EXPIRED", "REJECTED"}
+)
+_SCHWAB_REPLACE_HAZARD_STATUSES = frozenset({"REPLACED", "PENDING_REPLACE"})
+
+
+def _is_schwab_cancel_memo_warm_blocked(ad):
+    """Returns True when background Schwab 120h cold-order memo warming must yield
+    to active manual/auto flattens, cooldown/halt watches, verify bursts, rate
+    limits, API disconnects, or hard-expired OAuth tokens."""
+    if ad is None or str(getattr(ad, "name", "") or "").upper() != "SCHWAB":
+        return True
+    return bool(
+        not getattr(ad, "client", None)
+        or not getattr(ad, "account_id", None)
+        or getattr(ad, "_token_hard_expired", False)
+        or getattr(ad, "_fast_auth_deferred", False)
+        or _manual_flatten_in_flight
+        or _flatten_in_flight_count > 0
+        or cooldown_active
+        or pending_halt_breach is not None
+        or broker_reconfig_in_progress
+        or consecutive_api_failures > 0
+        or api_disconnect_alerted
+        or time.time() < float(getattr(ad, "_rate_limit_until", 0.0) or 0.0)
+        or time.monotonic() < float(getattr(ad, "_verify_active_until", 0.0) or 0.0)
+    )
+
+
+def maybe_warm_schwab_cancel_memo_async(ad, expected_epoch=None):
+    """Opportunistically warms `ad._cancel_cold_memo[acct_id]` off the critical
+    path once ~5s after HUD launch (and at most every 30m during healthy idle
+    polling) so emergency `cancel_all_working_orders()` can skip re-downloading
+    hundreds of already-terminal filled scalp orders from earlier in the week."""
+    if _is_schwab_cancel_memo_warm_blocked(ad):
+        return False
+    if hasattr(ad, "_ensure_orders_cache_infra"):
+        ad._ensure_orders_cache_infra()
+    acct_id = str(getattr(ad, "account_id", "") or "").strip()
+    cl = getattr(ad, "client", None)
+    if not acct_id or cl is None or not callable(getattr(cl, "get_orders_for_account", None)):
+        return False
+    now_m = time.monotonic()
+    with ad._cache_lock:
+        if ad._cancel_memo_warm_inflight:
+            return False
+        cur_memo = ad._cancel_cold_memo.get(acct_id)
+        if (
+            isinstance(cur_memo, dict)
+            and (now_m - float(cur_memo.get("mono_ts", 0.0) or 0.0))
+            < SCHWAB_CANCEL_MEMO_REFRESH_SEC
+        ):
+            return False
+        last_att = float(ad._cancel_memo_last_attempt_ts.get(acct_id, 0.0) or 0.0)
+        if last_att > 0.0 and (now_m - last_att) < SCHWAB_CANCEL_MEMO_RETRY_COOLDOWN_SEC:
+            return False
+        ad._cancel_memo_warm_inflight = True
+        ad._cancel_memo_last_attempt_ts[acct_id] = now_m
+
+    def _bg_warm():
+        try:
+            if (
+                _is_schwab_cancel_memo_warm_blocked(ad)
+                or (expected_epoch is not None and get_adapter_epoch() != expected_epoch)
+                or active_adapter is not ad
+                or str(getattr(ad, "account_id", "") or "").strip() != acct_id
+                or getattr(ad, "client", None) is not cl
+            ):
+                return
+            obs_utc = datetime.now(timezone.utc)
+            resp_w = cl.get_orders_for_account(
+                acct_id,
+                from_entered_datetime=obs_utc - timedelta(hours=120),
+                to_entered_datetime=obs_utc + timedelta(hours=1),
+            )
+            sc_w = getattr(resp_w, "status_code", None)
+            if sc_w == 429:
+                ad._rate_limit_until = max(
+                    float(getattr(ad, "_rate_limit_until", 0.0) or 0.0),
+                    time.time() + 2.5,
+                )
+                return
+            if sc_w in (400, 401, 403):
+                ad._mark_hard_auth_error_if_needed(
+                    str(getattr(resp_w, "text", "") or f"HTTP {sc_w}")[:160]
+                )
+                return
+            if sc_w != 200:
+                return
+            j_w = resp_w.json()
+            if (
+                not isinstance(j_w, list)
+                or len(j_w) >= SCHWAB_ORDERS_DEFAULT_MAX_RESULTS
+                or _is_schwab_cancel_memo_warm_blocked(ad)
+                or (expected_epoch is not None and get_adapter_epoch() != expected_epoch)
+                or str(getattr(ad, "account_id", "") or "").strip() != acct_id
+            ):
+                return
+            ad._record_cancel_cold_memo_from_120h(acct_id, j_w, obs_utc)
+        except Exception as bg_e:
+            err_s = str(bg_e)
+            if "429" in err_s or "too many requests" in err_s.lower():
+                ad._rate_limit_until = max(
+                    float(getattr(ad, "_rate_limit_until", 0.0) or 0.0),
+                    time.time() + 2.5,
+                )
+            else:
+                ad._mark_hard_auth_error_if_needed(err_s)
+        finally:
+            with ad._cache_lock:
+                ad._cancel_memo_warm_inflight = False
+
+    threading.Thread(target=_bg_warm, daemon=True).start()
+    return True
 _config_load_corrupt = False
 _config_loaded_once = False
 active_session_date = None
@@ -8960,6 +9078,49 @@ def _export_pnl_curve_for_session(s_key, today_str):
         return [[round(t, 1), round(p, 2)] for t, p, _ in ent.get("pts", ())]
 
 
+def _merge_off_session_curve_checkpoints(s_key, today_str, checkpoints):
+    """Merges chronological off-session flat round-trip `(close_epoch, rel_pnl)`
+    checkpoints into `_pnl_curves` under `_pnl_curve_lock` so off-session peaks
+    and troughs remain ordered even if Poll #1 recorded a live point first."""
+    if not s_key or not today_str or _is_demo_session_key(s_key) or not checkpoints:
+        return False
+    valid_incoming = []
+    for item in checkpoints:
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        try:
+            ts_v = round(float(item[0]), 1)
+            pnl_v = round(float(item[1]), 2)
+            if math.isfinite(ts_v) and math.isfinite(pnl_v) and ts_v > 0.0:
+                valid_incoming.append((ts_v, pnl_v, True))
+        except Exception:
+            continue
+    if not valid_incoming:
+        return False
+    k = str(s_key)
+    d_str = str(today_str)[:10]
+    with _pnl_curve_lock:
+        ent = _pnl_curves.get(k)
+        if ent is None or ent.get("date") != d_str:
+            ent = {"date": d_str, "pts": [], "last_flat": True}
+            _pnl_curves[k] = ent
+        combined = list(ent.get("pts") or ()) + valid_incoming
+        combined.sort(key=lambda it: it[0])
+        deduped = []
+        for t_c, p_c, b_c in combined:
+            if deduped and abs(t_c - deduped[-1][0]) < 0.05:
+                deduped[-1] = (t_c, p_c, bool(deduped[-1][2] or b_c))
+            else:
+                deduped.append((t_c, p_c, bool(b_c)))
+        deduped = _compact_flat_pnl_curve_pts(deduped)
+        if len(deduped) > MAX_PNL_CURVE_POINTS:
+            deduped = _decimate_pnl_curve_pts(deduped, MAX_PNL_CURVE_POINTS)
+        ent["pts"] = deduped
+        if ent.get("last_flat") is None:
+            ent["last_flat"] = True
+    return True
+
+
 def _record_pnl_curve_point(
     s_key,
     poll_epoch,
@@ -9762,7 +9923,13 @@ def sync_live_day_to_ledger(
             _walk_unmerged_segments_list(segs)
         )
         live_real = _round_cents(float(seg_realized_pnl or 0.0))
-        live_open = 0.0 if is_flat_now else _round_cents(float(seg_open_pnl or 0.0))
+        open_was_unknown = bool((not is_flat_now) and (seg_open_pnl is None))
+        if is_flat_now:
+            live_open = 0.0
+        elif seg_open_pnl is None:
+            live_open = _round_cents(float(rec.get("last_open_pnl", 0.0) or 0.0))
+        else:
+            live_open = _round_cents(float(seg_open_pnl or 0.0))
         live_net = _round_cents(live_real + live_open)
 
         true_real = _round_cents(off_v + live_real)
@@ -9774,10 +9941,14 @@ def sync_live_day_to_ledger(
             live_real if is_flat_now else 0.0,
         )
         live_hi = max(live_fhi, _round_cents(float(seg_high_pnl or 0.0)))
-        live_lo = min(
-            0.0,
-            live_net,
-            _round_cents(float(seg_low_pnl or 0.0)),
+        live_lo = (
+            min(0.0, _round_cents(float(seg_low_pnl or 0.0)))
+            if open_was_unknown
+            else min(
+                0.0,
+                live_net,
+                _round_cents(float(seg_low_pnl or 0.0)),
+            )
         )
 
         day_banked_hi = max(pre_bhi, _round_cents(off_v + live_fhi))
@@ -9789,12 +9960,23 @@ def sync_live_day_to_ledger(
             day_banked_hi,
             _round_cents(off_v + live_hi),
         )
-        day_true_lo = min(
-            float(rec.get("true_low_pnl", 0.0) or 0.0),
-            pre_dlo,
-            true_net,
-            _round_cents(off_v + live_lo),
+        day_true_lo = (
+            min(
+                float(rec.get("true_low_pnl", 0.0) or 0.0),
+                pre_dlo,
+                _round_cents(off_v + live_lo),
+            )
+            if open_was_unknown
+            else min(
+                float(rec.get("true_low_pnl", 0.0) or 0.0),
+                pre_dlo,
+                true_net,
+                _round_cents(off_v + live_lo),
+            )
         )
+
+        if open_was_unknown:
+            true_net = _round_cents(min(day_true_hi, max(day_true_lo, true_net)))
 
         rec["true_realized_pnl"] = true_real
         rec["last_open_pnl"] = live_open
@@ -9901,7 +10083,12 @@ def sync_active_session_to_ledger(
     st_f = float(start_equity)
     lflat_f = float(last_flat_equity) if last_flat_equity is not None else st_f
     seg_real = _round_cents(lflat_f - st_f)
-    seg_open = 0.0 if eff_flat else _round_cents(float(open_pnl_val or 0.0))
+    if eff_flat:
+        seg_open = 0.0
+    elif open_pnl_val is None:
+        seg_open = None
+    else:
+        seg_open = _round_cents(float(open_pnl_val))
     dmax_f = (
         float(daily_max_equity)
         if daily_max_equity is not None
@@ -9912,11 +10099,11 @@ def sync_active_session_to_ledger(
         if daily_min_equity is not None
         else min(st_f, lflat_f)
     )
-    c_pts = (
-        _export_pnl_curve_for_session(eff_s_key, eff_today)
-        if include_curve
-        else None
-    )
+    if include_curve:
+        raw_exp_c = _export_pnl_curve_for_session(eff_s_key, eff_today)
+        c_pts = raw_exp_c if raw_exp_c else None
+    else:
+        c_pts = None
     disc_d = dict(discipline_updates) if isinstance(discipline_updates, dict) else {}
     if done_for_today:
         disc_d.setdefault("done_for_today", True)
@@ -9946,6 +10133,35 @@ def sync_active_session_to_ledger(
         discipline_updates=disc_d if disc_d else None,
         flush_disk=flush_disk,
     )
+
+
+def _flush_session_and_ledger_on_exit():
+    """Persists both `enforcer_config.json` session state and `enforcer_daily_ledger.json`
+    (including `pnl_curve_compact` when non-empty) on graceful HUD or Pre-Flight exit."""
+    try:
+        save_session_state(force_epoch_stamp=True)
+    except Exception:
+        pass
+    try:
+        if start_equity is not None and float(start_equity or 0.0) > 0.0:
+            exit_open_val = None
+            if not current_is_flat and isinstance(_last_live_hud_snapshot, dict):
+                ad_ex = active_adapter
+                if (
+                    ad_ex is not None
+                    and _last_live_hud_snapshot.get("epoch") == get_adapter_epoch()
+                    and _last_live_hud_snapshot.get("broker") == getattr(ad_ex, "name", "")
+                    and _last_live_hud_snapshot.get("acct_id") == getattr(ad_ex, "account_id", "")
+                    and _last_live_hud_snapshot.get("open_pnl") is not None
+                ):
+                    exit_open_val = float(_last_live_hud_snapshot["open_pnl"])
+            sync_active_session_to_ledger(
+                open_pnl_val=exit_open_val,
+                include_curve=True,
+                flush_disk=True,
+            )
+    except Exception:
+        pass
 
 
 def finalize_prior_session_to_ledger(s_key, s_data, flush_disk=True):
@@ -10061,7 +10277,7 @@ def finalize_prior_session_to_ledger(s_key, s_data, flush_disk=True):
         )
 
         raw_c = s_data.get("pnl_curve")
-        if isinstance(raw_c, list) and raw_c and not rec.get("pnl_curve_compact"):
+        if isinstance(raw_c, list) and raw_c:
             stitched = []
             run_c = 0.0
             for seg in act_segs:
@@ -10072,7 +10288,21 @@ def finalize_prior_session_to_ledger(s_key, s_data, flush_disk=True):
             for pt in raw_c:
                 if isinstance(pt, (list, tuple)) and len(pt) >= 2:
                     stitched.append([pt[0], round(float(pt[1]) + off_v, 2)])
-            rec["pnl_curve_compact"] = _decimate_compact_ledger_curve(stitched)
+            cand_compact = _decimate_compact_ledger_curve(stitched)
+            existing_c = rec.get("pnl_curve_compact")
+            if cand_compact and (
+                not isinstance(existing_c, list)
+                or not existing_c
+                or cand_compact[-1][0] > existing_c[-1][0]
+                or (
+                    cand_compact[-1][0] == existing_c[-1][0]
+                    and (
+                        cand_compact[-1][1] != existing_c[-1][1]
+                        or len(cand_compact) > len(existing_c)
+                    )
+                )
+            ):
+                rec["pnl_curve_compact"] = cand_compact
 
         rec["finalized_session_epoch"] = svd_ep if svd_ep > 0.0 else round(time.time(), 2)
         rec["finalized_seg_id"] = svd_sid
@@ -15109,6 +15339,11 @@ class SchwabAdapter:
         self._last_429_log_ts = 0.0
         self._fast_auth_deferred = False
         self._token_hard_expired = False
+        self._verify_active_until = 0.0
+        self.last_cancel_sweep_incomplete = False
+        self._cancel_cold_memo = {}
+        self._cancel_memo_warm_inflight = False
+        self._cancel_memo_last_attempt_ts = {}
         self._trade_perm_cache = {}
         self.last_error = ""
 
@@ -15152,6 +15387,16 @@ class SchwabAdapter:
             self._market_data_unsubscribed_until = 0.0
         if not hasattr(self, "_preferred_wb_history_ep"):
             self._preferred_wb_history_ep = None
+        if not hasattr(self, "_verify_active_until"):
+            self._verify_active_until = 0.0
+        if not hasattr(self, "last_cancel_sweep_incomplete"):
+            self.last_cancel_sweep_incomplete = False
+        if not isinstance(getattr(self, "_cancel_cold_memo", None), dict):
+            self._cancel_cold_memo = {}
+        if not hasattr(self, "_cancel_memo_warm_inflight"):
+            self._cancel_memo_warm_inflight = False
+        if not isinstance(getattr(self, "_cancel_memo_last_attempt_ts", None), dict):
+            self._cancel_memo_last_attempt_ts = {}
 
     def invalidate_cached_snapshots(self):
         self._ensure_orders_cache_infra()
@@ -15901,95 +16146,271 @@ class SchwabAdapter:
             filled_qty += grp_filled_rec
         return working_qty, filled_qty
 
+    @classmethod
+    def _is_order_tree_strictly_terminal(cls, order_dict):
+        """Returns True ONLY when `order_dict` and every recursive descendant in
+        `childOrderStrategies` has an explicit terminal status in
+        `_SCHWAB_STRICT_TERMINAL_STATUSES` (excluding `REPLACED`/`PENDING_REPLACE`)."""
+        if not isinstance(order_dict, dict):
+            return False
+        st = str(order_dict.get("status") or "").strip().upper()
+        if st not in _SCHWAB_STRICT_TERMINAL_STATUSES:
+            return False
+        children = order_dict.get("childOrderStrategies")
+        if isinstance(children, list):
+            for ch in children:
+                if not cls._is_order_tree_strictly_terminal(ch):
+                    return False
+        return True
+
+    @classmethod
+    def _order_tree_has_replace_status(cls, order_dict):
+        """Returns True if `order_dict` or any child carries `REPLACED` /
+        `PENDING_REPLACE`, where a replacement order may carry a newer ID."""
+        if not isinstance(order_dict, dict):
+            return True
+        st = str(order_dict.get("status") or "").strip().upper()
+        if st in _SCHWAB_REPLACE_HAZARD_STATUSES:
+            return True
+        children = order_dict.get("childOrderStrategies")
+        if isinstance(children, list):
+            for ch in children:
+                if cls._order_tree_has_replace_status(ch):
+                    return True
+        return False
+
+    def _record_cancel_cold_memo_from_120h(self, acct_id, orders_list, obs_utc):
+        """Builds/updates `_cancel_cold_memo[acct_id]` from an untruncated 120h
+        unfiltered order list. Orders entered before `split_utc = obs_utc - 5m`
+        whose entire tree is strictly terminal can never become active again;
+        if <= 3 pre-split non-terminal orders exist (with valid orderIds and no
+        replace-hazard status), stores them for fast `get_order` re-verification."""
+        self._ensure_orders_cache_infra()
+        acct_s = str(acct_id or "").strip()
+        if (
+            not acct_s
+            or not isinstance(orders_list, list)
+            or len(orders_list) >= SCHWAB_ORDERS_DEFAULT_MAX_RESULTS
+        ):
+            with self._cache_lock:
+                self._cancel_cold_memo.pop(acct_s, None)
+            return False
+        split_utc = obs_utc - timedelta(minutes=5)
+        split_ceil_ep = split_utc.timestamp() + 60.0
+        pre_split_live_oids = []
+        for item_o in orders_list:
+            if not isinstance(item_o, dict):
+                continue
+            if self._is_order_tree_strictly_terminal(item_o):
+                continue
+            ent_ep = self._order_ts_to_epoch(item_o.get("enteredTime"))
+            if ent_ep > split_ceil_ep:
+                continue
+            oid_s = str(item_o.get("orderId") or "").strip()
+            if not oid_s or self._order_tree_has_replace_status(item_o):
+                with self._cache_lock:
+                    self._cancel_cold_memo.pop(acct_s, None)
+                return False
+            if oid_s not in pre_split_live_oids:
+                pre_split_live_oids.append(oid_s)
+        if len(pre_split_live_oids) > 3:
+            with self._cache_lock:
+                self._cancel_cold_memo.pop(acct_s, None)
+            return False
+        with self._cache_lock:
+            self._cancel_cold_memo[acct_s] = {
+                "split_utc": split_utc,
+                "live_oids": tuple(pre_split_live_oids),
+                "mono_ts": time.monotonic(),
+            }
+        return True
+
     def cancel_all_working_orders(
         self, preserve_market_close_map=None, cancel_options=True
     ):
+        self._ensure_orders_cache_infra()
         self.last_preserved_close_qty = {}
         self.last_cancel_failed_syms = set()
         self.last_pending_cancel_syms = set()
         self.last_pending_cancel_qty = {}
+        self.last_cancel_sweep_incomplete = False
         cl = self.client
         acct_id = self.account_id
         if not cl or not acct_id:
+            self.last_cancel_sweep_incomplete = True
             return False
         preserve_map = (
             dict(preserve_market_close_map)
             if isinstance(preserve_market_close_map, dict)
             else {}
         )
+        t_wall0 = time.monotonic()
         now_utc = datetime.now(timezone.utc)
+        to_utc = now_utc + timedelta(hours=1)
+        gtc_start = now_utc - timedelta(days=58)
         raw_batches = []
         step1_ok = False
         step2_ok = False
+        step3_ok = False
         s1_cnt = 0
         s1_ms = 0.0
         s2_cnt = 0
         s2_ms = 0.0
+        s3_cnt = 0
+        s3_ms = 0.0
+        used_memo_hot = False
+        memo_rechecked_cnt = 0
         last_http_err = None
 
-        # Step 2 (concurrent) + Step 1: Run 58d server-filtered WORKING GTC sweep in parallel
-        # with the fast 120-hour (5-day, weekend-safe) query so both ~650ms lookups overlap.
+        # Concurrent 58d status-filtered sweeps (WORKING + AWAITING_STOP_CONDITION when supported)
+        # overlapped with the Step 1 unfiltered query (hot memo window or full 120h).
         ord_status_enum = getattr(getattr(cl, "Order", None), "Status", None)
         working_enum_val = getattr(ord_status_enum, "WORKING", None)
-        s2_box = {"list": None, "code": None, "err": None, "type_err": False, "ms": 0.0}
-        t_s2 = None
-        if working_enum_val is not None:
-            gtc_start = now_utc - timedelta(days=58)
+        await_stop_val = getattr(ord_status_enum, "AWAITING_STOP_CONDITION", None)
 
-            def _run_s2():
-                t2_0 = time.monotonic()
+        def _spawn_status_sweep(st_val):
+            box = {"list": None, "code": None, "err": None, "type_err": False, "ms": 0.0}
+
+            def _worker():
+                t_0 = time.monotonic()
                 try:
-                    r2 = cl.get_orders_for_account(
+                    r_s = cl.get_orders_for_account(
                         acct_id,
                         from_entered_datetime=gtc_start,
-                        to_entered_datetime=now_utc,
-                        status=working_enum_val,
+                        to_entered_datetime=to_utc,
+                        status=st_val,
                     )
-                    s2_box["code"] = getattr(r2, "status_code", None)
-                    if s2_box["code"] == 200:
-                        j2 = r2.json()
-                        if isinstance(j2, list):
-                            s2_box["list"] = j2
+                    box["code"] = getattr(r_s, "status_code", None)
+                    if box["code"] == 200:
+                        j_s = r_s.json()
+                        if isinstance(j_s, list):
+                            box["list"] = j_s
                 except TypeError:
-                    s2_box["type_err"] = True
-                except Exception as ex2:
-                    s2_box["err"] = ex2
+                    box["type_err"] = True
+                except Exception as ex_s:
+                    box["err"] = ex_s
                 finally:
-                    s2_box["ms"] = (time.monotonic() - t2_0) * 1000.0
+                    box["ms"] = (time.monotonic() - t_0) * 1000.0
 
-            t_s2 = threading.Thread(target=_run_s2, daemon=True)
-            t_s2.start()
+            th = threading.Thread(target=_worker, daemon=True)
+            th.start()
+            return th, box
 
-        # Step 1: Fast 120-hour (5-day, weekend-safe) query covering all active statuses & OCO children
+        t_s2, s2_box = (
+            _spawn_status_sweep(working_enum_val)
+            if working_enum_val is not None
+            else (None, {"list": None, "code": None, "err": None, "type_err": False, "ms": 0.0})
+        )
+        t_s3, s3_box = (
+            _spawn_status_sweep(await_stop_val)
+            if await_stop_val is not None
+            else (None, {"list": None, "code": None, "err": None, "type_err": False, "ms": 0.0})
+        )
+
+        # Step 1: Fast cold-memo hot window `[split_utc - 10m .. now + 1h]` (+ `get_order`
+        # verification on <= 3 pre-split live IDs), falling back automatically to full 120h.
         t1_0 = time.monotonic()
-        try:
-            fast_start = now_utc - timedelta(hours=120)
-            try:
-                resp1 = cl.get_orders_for_account(
-                    acct_id,
-                    from_entered_datetime=fast_start,
-                    to_entered_datetime=now_utc,
-                )
-            except (TypeError, ValueError):
-                resp1 = cl.get_orders_for_account(acct_id)
-            if getattr(resp1, "status_code", None) == 200:
-                j1 = resp1.json()
-                if isinstance(j1, list):
-                    s1_cnt = len(j1)
-                    raw_batches.append(j1)
-                    step1_ok = True
-            else:
-                last_http_err = getattr(resp1, "status_code", None)
-        except Exception as e1:
-            log_event(
-                "ERROR",
-                f"Schwab get_orders_for_account (120h) exception during cancel: {e1}",
-            )
-        finally:
-            s1_ms = (time.monotonic() - t1_0) * 1000.0
+        acct_s = str(acct_id)
+        cand_memo = None
+        with self._cache_lock:
+            m_raw = self._cancel_cold_memo.get(acct_s)
+            if (
+                isinstance(m_raw, dict)
+                and isinstance(m_raw.get("split_utc"), datetime)
+                and (t1_0 - float(m_raw.get("mono_ts", 0.0) or 0.0))
+                <= SCHWAB_CANCEL_MEMO_TTL_SEC
+            ):
+                cand_memo = dict(m_raw)
 
+        if cand_memo is not None:
+            m_live_oids = tuple(cand_memo.get("live_oids") or ())
+            get_ord_fn = getattr(cl, "get_order", None)
+            if not m_live_oids or callable(get_ord_fn):
+                try:
+                    hot_start = cand_memo["split_utc"] - timedelta(minutes=10)
+                    r_hot = cl.get_orders_for_account(
+                        acct_id,
+                        from_entered_datetime=hot_start,
+                        to_entered_datetime=to_utc,
+                    )
+                    if getattr(r_hot, "status_code", None) == 200:
+                        j_hot = r_hot.json()
+                        if (
+                            isinstance(j_hot, list)
+                            and len(j_hot) < SCHWAB_ORDERS_DEFAULT_MAX_RESULTS
+                        ):
+                            hot_seen_oids = {
+                                str(o_h.get("orderId") or "").strip()
+                                for o_h in j_hot
+                                if isinstance(o_h, dict) and o_h.get("orderId")
+                            }
+                            memo_verified = []
+                            memo_ok = True
+                            for m_oid in m_live_oids:
+                                if m_oid in hot_seen_oids:
+                                    continue
+                                r_mo = get_ord_fn(m_oid, acct_id)
+                                if getattr(r_mo, "status_code", None) != 200:
+                                    memo_ok = False
+                                    break
+                                d_mo = r_mo.json()
+                                if (
+                                    not isinstance(d_mo, dict)
+                                    or self._order_tree_has_replace_status(d_mo)
+                                ):
+                                    memo_ok = False
+                                    break
+                                memo_verified.append(d_mo)
+                            if memo_ok:
+                                s1_cnt = len(j_hot)
+                                raw_batches.append(j_hot)
+                                if memo_verified:
+                                    memo_rechecked_cnt = len(memo_verified)
+                                    raw_batches.append(memo_verified)
+                                step1_ok = True
+                                used_memo_hot = True
+                except Exception:
+                    step1_ok = False
+                if not step1_ok:
+                    with self._cache_lock:
+                        self._cancel_cold_memo.pop(acct_s, None)
+
+        if not step1_ok:
+            try:
+                fast_start = now_utc - timedelta(hours=120)
+                try:
+                    resp1 = cl.get_orders_for_account(
+                        acct_id,
+                        from_entered_datetime=fast_start,
+                        to_entered_datetime=to_utc,
+                    )
+                except (TypeError, ValueError):
+                    resp1 = cl.get_orders_for_account(acct_id)
+                if getattr(resp1, "status_code", None) == 200:
+                    j1 = resp1.json()
+                    if isinstance(j1, list):
+                        s1_cnt = len(j1)
+                        raw_batches.append(j1)
+                        step1_ok = True
+                        if s1_cnt < SCHWAB_ORDERS_DEFAULT_MAX_RESULTS:
+                            self._record_cancel_cold_memo_from_120h(
+                                acct_s, j1, now_utc
+                            )
+                else:
+                    last_http_err = getattr(resp1, "status_code", None)
+            except Exception as e1:
+                log_event(
+                    "ERROR",
+                    f"Schwab get_orders_for_account (120h) exception during cancel: {e1}",
+                )
+        s1_ms = (time.monotonic() - t1_0) * 1000.0
+        if not step1_ok:
+            self.last_cancel_sweep_incomplete = True
+
+        # Shared 2.2s monotonic join deadline across all status sweep threads (never stacking)
+        join_deadline = time.monotonic() + 2.2
         if t_s2 is not None:
-            t_s2.join(2.2)
+            t_s2.join(max(0.0, join_deadline - time.monotonic()))
             s2_ms = float(s2_box.get("ms", 0.0) or 0.0)
             if isinstance(s2_box["list"], list):
                 s2_cnt = len(s2_box["list"])
@@ -15997,6 +16418,7 @@ class SchwabAdapter:
                 step2_ok = True
             elif not s2_box["type_err"]:
                 self.last_coverage_lookup_failed = True
+                self.last_cancel_sweep_incomplete = True
                 s2_reason = (
                     "2.2s timeout"
                     if t_s2.is_alive()
@@ -16016,27 +16438,74 @@ class SchwabAdapter:
                 else:
                     log_event(
                         "WARN",
-                        f"Schwab 58d WORKING GTC order sweep incomplete ({s2_reason}); proceeding with 120h order set.",
+                        f"Schwab 58d WORKING GTC order sweep incomplete ({s2_reason}); proceeding with available order set.",
                     )
 
-        if s1_ms >= 250.0 or s2_ms >= 250.0 or (s1_cnt + s2_cnt) >= 200:
+        if t_s3 is not None:
+            t_s3.join(max(0.0, join_deadline - time.monotonic()))
+            s3_ms = float(s3_box.get("ms", 0.0) or 0.0)
+            if isinstance(s3_box["list"], list):
+                s3_cnt = len(s3_box["list"])
+                raw_batches.append(s3_box["list"])
+                step3_ok = True
+            elif not s3_box["type_err"]:
+                self.last_coverage_lookup_failed = True
+                self.last_cancel_sweep_incomplete = True
+                s3_reason = (
+                    "2.2s timeout"
+                    if t_s3.is_alive()
+                    else (
+                        str(s3_box["err"])
+                        if s3_box["err"] is not None
+                        else f"HTTP {s3_box['code']}"
+                    )
+                )
+                if not step1_ok and not step2_ok:
+                    if s3_box["code"] is not None and last_http_err is None:
+                        last_http_err = s3_box["code"]
+                    log_event(
+                        "ERROR",
+                        f"Schwab get_orders_for_account (58d AWAITING_STOP_CONDITION) failed during cancel: {s3_reason}",
+                    )
+                else:
+                    log_event(
+                        "WARN",
+                        f"Schwab 58d AWAITING_STOP_CONDITION GTC stop sweep incomplete ({s3_reason}); proceeding with available order set.",
+                    )
+
+        wall_ms = (time.monotonic() - t_wall0) * 1000.0
+        if (
+            s1_ms >= 250.0
+            or s2_ms >= 250.0
+            or s3_ms >= 250.0
+            or (s1_cnt + s2_cnt + s3_cnt) >= 200
+        ):
+            memo_sfx = (
+                f"[memo_hot,rechecked={memo_rechecked_cnt}]"
+                if used_memo_hot
+                else ""
+            )
+            s3_perf = (
+                f" | 58d_STOP={s3_cnt} row(s) in {s3_ms:.0f}ms"
+                if t_s3 is not None and not s3_box["type_err"]
+                else ""
+            )
             log_event(
                 "PERF",
-                f"Schwab cancel order-query breakdown: 120h={s1_cnt} row(s) in {s1_ms:.0f}ms | "
-                f"58d_WORKING={s2_cnt} row(s) in {s2_ms:.0f}ms.",
+                f"Schwab cancel order-query breakdown: 120h={s1_cnt} row(s) in {s1_ms:.0f}ms{memo_sfx} | "
+                f"58d_WORKING={s2_cnt} row(s) in {s2_ms:.0f}ms{s3_perf} | wall={wall_ms:.0f}ms.",
             )
-        if (
-            s1_cnt >= SCHWAB_ORDERS_DEFAULT_MAX_RESULTS
-            or s2_cnt >= SCHWAB_ORDERS_DEFAULT_MAX_RESULTS
-        ):
+        max_cap_seen = max(s1_cnt, s2_cnt, s3_cnt)
+        if max_cap_seen >= SCHWAB_ORDERS_DEFAULT_MAX_RESULTS:
             self.last_coverage_lookup_failed = True
+            self.last_cancel_sweep_incomplete = True
             log_event(
                 "WARN",
-                f"Schwab order query hit {max(s1_cnt, s2_cnt)}-row cap during cancel "
-                f"(120h={s1_cnt}, 58d_WORKING={s2_cnt}) — failing closed against silent truncation!",
+                f"Schwab order query hit {max_cap_seen}-row cap during cancel "
+                f"(120h={s1_cnt}, 58d_WORKING={s2_cnt}, 58d_STOP={s3_cnt}) — failing closed against silent truncation!",
             )
 
-        if not step1_ok and not step2_ok:
+        if not step1_ok and not step2_ok and not step3_ok:
             if last_http_err is not None:
                 log_event(
                     "ERROR",
@@ -16068,7 +16537,7 @@ class SchwabAdapter:
         }
 
         candidates = []
-        seen_oids = set()
+        seen_active_oids = set()
         seen_ptrs = set()
 
         def _collect_cancel_candidates(ord_list, oco_gid=None):
@@ -16076,24 +16545,27 @@ class SchwabAdapter:
                 if not isinstance(item_o, dict):
                     continue
                 oid_s = str(item_o.get("orderId") or "").strip()
-                if oid_s:
-                    if oid_s in seen_oids:
-                        continue
-                    seen_oids.add(oid_s)
-                else:
-                    ptr_i = id(item_o)
-                    if ptr_i in seen_ptrs:
-                        continue
-                    seen_ptrs.add(ptr_i)
                 st_s = str(item_o.get("status") or "").upper()
+                strat_s = str(item_o.get("orderStrategyType") or "").upper()
                 children = item_o.get("childOrderStrategies")
                 if st_s in active_statuses and oid_s:
+                    if oid_s in seen_active_oids:
+                        continue
+                    seen_active_oids.add(oid_s)
                     # Active parent/container has its own orderId; canceling it cascades to its children
                     candidates.append((item_o, oco_gid))
                 elif isinstance(children, list) and children:
+                    if not oid_s:
+                        ptr_i = id(item_o)
+                        if ptr_i in seen_ptrs:
+                            continue
+                        seen_ptrs.add(ptr_i)
+                    # Non-active parent container (e.g. FILLED OTOCA returned across separate
+                    # 58d_WORKING and 58d_STOP batches): always recurse into children so cross-batch
+                    # child legs are never skipped, while tagging shared `SC_OCO_<parent_oid>`.
                     next_gid = (
                         f"SC_OCO_{oid_s or id(item_o)}"
-                        if len(children) > 1
+                        if (strat_s == "OCO" or len(children) > 1 or bool(oid_s))
                         else oco_gid
                     )
                     _collect_cancel_candidates(children, next_gid)
@@ -16251,24 +16723,32 @@ class SchwabAdapter:
                     cancel_ok = True
                     if oco_gid:
                         cancelled_oco_groups.add(oco_gid)
-                elif (
-                    c_code in (400, 404, 409, 422)
-                    and oco_gid
-                    and oco_gid in cancelled_oco_groups
-                ):
+                elif c_code in (400, 404, 409, 422):
                     get_ord_fn = getattr(cl, "get_order", None)
+                    in_cancelled_grp = bool(
+                        oco_gid and oco_gid in cancelled_oco_groups
+                    )
                     cascade_confirmed = False
-                    if callable(get_ord_fn):
+                    if callable(get_ord_fn) and (in_cancelled_grp or cancelled_any):
                         try:
                             g_resp = get_ord_fn(order_id, acct_id)
                             if getattr(g_resp, "status_code", None) == 200:
                                 g_st = str(
                                     (g_resp.json() or {}).get("status") or ""
                                 ).upper()
-                                cascade_confirmed = g_st in terminal_cascade_statuses
+                                cascade_confirmed = g_st in (
+                                    terminal_cascade_statuses
+                                    if in_cancelled_grp
+                                    else {
+                                        "CANCELED",
+                                        "CANCELLED",
+                                        "EXPIRED",
+                                        "REJECTED",
+                                    }
+                                )
                         except Exception:
                             cascade_confirmed = False
-                    else:
+                    elif in_cancelled_grp:
                         cascade_confirmed = True
                     if cascade_confirmed:
                         cancel_ok = True
@@ -17396,6 +17876,10 @@ class SchwabAdapter:
                 )
             ]
         if pace_for_verify:
+            self._verify_active_until = max(
+                float(getattr(self, "_verify_active_until", 0.0) or 0.0),
+                time.monotonic() + 4.0,
+            )
             rl_rem = float(getattr(self, "_rate_limit_until", 0.0) or 0.0) - time.time()
             if rl_rem > 0.0:
                 _touch_data_loop_heartbeat()
@@ -17533,6 +18017,10 @@ class SchwabAdapter:
                 if not is_position_ignored(item[0], is_opt=True)
             ]
         if pace_for_verify:
+            self._verify_active_until = max(
+                float(getattr(self, "_verify_active_until", 0.0) or 0.0),
+                time.monotonic() + 4.0,
+            )
             rl_rem = float(getattr(self, "_rate_limit_until", 0.0) or 0.0) - time.time()
             if rl_rem > 0.0:
                 _touch_data_loop_heartbeat()
@@ -18165,6 +18653,11 @@ class SchwabAdapter:
         """Returns (adj_eq, is_flat, open_pnl, pos_details, has_options)
         tracking BOTH Equities (1x) and Options (100x)."""
         self.last_snapshot_was_cached = False
+        if pace_as_verify:
+            self._verify_active_until = max(
+                float(getattr(self, "_verify_active_until", 0.0) or 0.0),
+                time.monotonic() + 4.0,
+            )
         snap_gen_at_start = self._snapshot_gen
         start_acct_id = self.account_id
         now_ts = time.time()
@@ -18697,6 +19190,7 @@ class WebullAdapter:
         self._last_429_log_ts = 0.0
         self._fast_auth_deferred = False
         self._token_hard_expired = False
+        self.last_cancel_sweep_incomplete = False
         self._trade_perm_cache = {}
         self._wb_session_lock = threading.Lock()
         self._wb_http_session = None
@@ -18948,6 +19442,16 @@ class WebullAdapter:
             self._market_data_unsubscribed_until = 0.0
         if not hasattr(self, "_preferred_wb_history_ep"):
             self._preferred_wb_history_ep = None
+        if not hasattr(self, "_verify_active_until"):
+            self._verify_active_until = 0.0
+        if not hasattr(self, "last_cancel_sweep_incomplete"):
+            self.last_cancel_sweep_incomplete = False
+        if not isinstance(getattr(self, "_cancel_cold_memo", None), dict):
+            self._cancel_cold_memo = {}
+        if not hasattr(self, "_cancel_memo_warm_inflight"):
+            self._cancel_memo_warm_inflight = False
+        if not isinstance(getattr(self, "_cancel_memo_last_attempt_ts", None), dict):
+            self._cancel_memo_last_attempt_ts = {}
 
     def invalidate_cached_snapshots(self):
         self._ensure_orders_cache_infra()
@@ -19616,7 +20120,9 @@ class WebullAdapter:
     def _fetch_all_open_orders_webull(self):
         """Fetches all open orders on Webull (using list_order_open pagination
         up to 10 pages before canceling, with fallback to get_order_open)."""
+        self._last_wb_open_orders_incomplete = False
         if not self.trade_client or not self.account_id:
+            self._last_wb_open_orders_incomplete = True
             return None
         collected = []
         seen_ids = set()
@@ -19705,7 +20211,8 @@ class WebullAdapter:
             try:
                 page_key = None
                 seen_page_keys = set()
-                for _ in range(10):
+                exhausted_with_more = False
+                for p_idx in range(10):
                     if page_key:
                         if page_key in seen_page_keys:
                             break
@@ -19718,6 +20225,8 @@ class WebullAdapter:
                             self.account_id
                         )
                     if r_p is None or getattr(r_p, "status_code", None) != 200:
+                        if used_list_v3:
+                            self._last_wb_open_orders_incomplete = True
                         break
                     used_list_v3 = True
                     added_page, next_k = _append_from_payload(r_p.json())
@@ -19729,8 +20238,17 @@ class WebullAdapter:
                     if not next_k:
                         break
                     page_key = str(next_k)
+                    if p_idx == 9 and page_key not in seen_page_keys:
+                        exhausted_with_more = True
+                if exhausted_with_more:
+                    self._last_wb_open_orders_incomplete = True
+                    log_event(
+                        "WARN",
+                        "Webull list_order_open hit 10-page pagination cap — marking open-order sweep incomplete!",
+                    )
             except Exception:
-                pass
+                if used_list_v3:
+                    self._last_wb_open_orders_incomplete = True
 
         if used_list_v3:
             return collected
@@ -19762,8 +20280,23 @@ class WebullAdapter:
             res = self.trade_client.get_open_orders(self.account_id)
 
         if res is not None and getattr(res, "status_code", None) == 200:
-            _append_from_payload(res.json())
+            raw_fb_payload = res.json()
+            raw_fb_items = (
+                raw_fb_payload
+                if isinstance(raw_fb_payload, list)
+                else raw_fb_payload.get("data", raw_fb_payload.get("orders", []))
+                if isinstance(raw_fb_payload, dict)
+                else []
+            )
+            if isinstance(raw_fb_items, list) and len(raw_fb_items) >= 100:
+                self._last_wb_open_orders_incomplete = True
+                log_event(
+                    "WARN",
+                    f"Webull get_order_open hit {len(raw_fb_items)}-row cap — marking open-order sweep incomplete!",
+                )
+            _append_from_payload(raw_fb_payload)
             return collected
+        self._last_wb_open_orders_incomplete = True
         return None
 
     def get_recent_exit_order_coverage(
@@ -19792,7 +20325,9 @@ class WebullAdapter:
 
         try:
             open_orders_raw = self._fetch_all_open_orders_webull()
-            if open_orders_raw is not None:
+            if open_orders_raw is not None and not getattr(
+                self, "_last_wb_open_orders_incomplete", False
+            ):
                 open_lookup_ok = True
             open_orders = open_orders_raw or []
             for o in open_orders:
@@ -20037,6 +20572,7 @@ class WebullAdapter:
         self.last_pending_cancel_syms = set()
         self.last_pending_cancel_qty = {}
         self._last_pending_cancel_cids = set()
+        self.last_cancel_sweep_incomplete = False
         preserve_map = (
             dict(preserve_market_close_map)
             if isinstance(preserve_market_close_map, dict)
@@ -20044,6 +20580,10 @@ class WebullAdapter:
         )
         try:
             orders = self._fetch_all_open_orders_webull()
+            if orders is None or getattr(
+                self, "_last_wb_open_orders_incomplete", False
+            ):
+                self.last_cancel_sweep_incomplete = True
             if orders is not None:
                 cancelled_any = False
                 preserved_any = False
@@ -20399,6 +20939,7 @@ class WebullAdapter:
                 }
                 return cancelled_any
         except Exception as e:
+            self.last_cancel_sweep_incomplete = True
             log_event("ERROR", f"Webull cancel working orders exception: {e}")
         return False
 
@@ -23471,6 +24012,7 @@ class DemoBrokerAdapter:
             self.last_cancel_failed_syms = set()
             self.last_pending_cancel_syms = set()
             self.last_pending_cancel_qty = {}
+            self.last_cancel_sweep_incomplete = False
             preserve_map = preserve_market_close_map or {}
             kept = []
             for wo in self._working_orders:
@@ -27467,58 +28009,97 @@ def _run_post_lock_watchdog(
         )
         return p_eq, p_opt
 
-    def _check_or_sweep_stage(stage_num, elapsed_tag):
-        global cooldown_active
+    def _query_watchdog_positions_with_retries(opt_armed, stage_num, elapsed_tag):
+        p_pos, p_opt = _query_live_watchdog_positions(opt_armed)
         if _should_abort_wd():
-            return False
-        opt_armed = is_options_flatten_armed(config) and is_market_hours()
-        post_pos, post_opt = _query_live_watchdog_positions(opt_armed)
-        if _should_abort_wd():
-            return False
-
+            return None, None, True
         retry_idx = 0
         while (
             retry_idx < 3
-            and (post_pos is None or (opt_armed and post_opt is None))
+            and (p_pos is None or (opt_armed and p_opt is None))
         ):
             retry_idx += 1
             if _should_abort_wd() or (
                 not is_one_shot and not cooldown_active and not _is_seq_superseded()
             ):
-                return False
+                return None, None, True
             log_event(
                 "WARNING",
                 f"POST-LOCK WATCHDOG STAGE {stage_num} ({elapsed_tag} | {lock_context}): "
-                f"Position check returned None (retry {retry_idx}/3 in 2.6s)..."
+                f"Position check returned None (retry {retry_idx}/3 in 2.6s)...",
             )
             time.sleep(2.6)
             if _should_abort_wd() or (
                 not is_one_shot and not cooldown_active and not _is_seq_superseded()
             ):
-                return False
+                return None, None, True
             eq_refreshed_wd = False
-            if post_pos is None:
-                post_pos = _call_adapter_open_eq(
+            if p_pos is None:
+                p_pos = _call_adapter_open_eq(
                     adapter, allow_stale_cache=False, pace_for_verify=True
                 )
-                eq_refreshed_wd = post_pos is not None
+                eq_refreshed_wd = p_pos is not None
             if (
                 opt_armed
-                and post_opt is None
+                and p_opt is None
                 and hasattr(adapter, "get_open_option_positions")
             ):
-                post_opt = _call_adapter_open_opt(
+                p_opt = _call_adapter_open_opt(
                     adapter,
                     allow_stale_cache=False,
                     pace_for_verify=True,
                     reuse_paired_eq_read=eq_refreshed_wd,
                 )
             if _should_abort_wd():
-                return False
+                return None, None, True
+        return p_pos, p_opt, False
+
+    def _check_or_sweep_stage(stage_num, elapsed_tag):
+        global cooldown_active
+        if _should_abort_wd():
+            return False
+        opt_armed = is_options_flatten_armed(config) and is_market_hours()
+        post_pos, post_opt, wd_aborted = _query_watchdog_positions_with_retries(
+            opt_armed, stage_num, elapsed_tag
+        )
+        if wd_aborted:
+            return False
 
         eq_ok = (post_pos is not None and len(post_pos) == 0)
         opt_ok = (not opt_armed) or (post_opt is not None and len(post_opt) == 0)
         seq_note = " [superseded-seq check]" if _is_seq_superseded() else ""
+        wd_s_key = get_session_key(getattr(adapter, "name", ""), wd_acct_id)
+        wd_alarms_only = apply_commit_week_action_clamps(config, s_key=wd_s_key)[0]
+
+        if (
+            eq_ok
+            and opt_ok
+            and not wd_alarms_only
+            and getattr(adapter, "last_cancel_sweep_incomplete", False)
+            and hasattr(adapter, "cancel_all_working_orders")
+        ):
+            log_event(
+                "GUARDRAIL",
+                f"POST-LOCK WATCHDOG STAGE {stage_num} ({elapsed_tag} | {lock_context}){seq_note}: "
+                f"Prior working-order cancel sweep was incomplete — running follow-up cancel sweep...",
+            )
+            re_cancelled = bool(
+                adapter.cancel_all_working_orders(cancel_options=opt_armed)
+            )
+            if _should_abort_wd():
+                return False
+            if re_cancelled or getattr(adapter, "last_cancel_sweep_incomplete", False):
+                post_pos, post_opt, wd_aborted2 = (
+                    _query_watchdog_positions_with_retries(
+                        opt_armed, stage_num, elapsed_tag
+                    )
+                )
+                if wd_aborted2:
+                    return False
+                eq_ok = (post_pos is not None and len(post_pos) == 0)
+                opt_ok = (not opt_armed) or (
+                    post_opt is not None and len(post_opt) == 0
+                )
 
         if eq_ok and opt_ok:
             _mark_wd_flat_confirmed()
@@ -27527,7 +28108,7 @@ def _run_post_lock_watchdog(
                     "GUARDRAIL",
                     f"POST-LOCK WATCHDOG STAGE 1 (2.0s | {lock_context}){seq_note}: "
                     f"Confirmed 0 open equity shares"
-                    + (" and 0 open option contracts." if opt_armed else ".")
+                    + (" and 0 open option contracts." if opt_armed else "."),
                 )
                 if (
                     not is_one_shot
@@ -27544,12 +28125,21 @@ def _run_post_lock_watchdog(
                 ):
                     speak_async("Initial flat check passed.")
             else:
-                log_event(
-                    "GUARDRAIL",
-                    f"POST-LOCK WATCHDOG STAGE 2 (15.0s | {lock_context}){seq_note}: "
-                    f"15-second sweep clear — confirmed 0 open equity shares"
-                    + (" and 0 open option contracts." if opt_armed else ".")
-                )
+                if getattr(adapter, "last_cancel_sweep_incomplete", False):
+                    log_event(
+                        "WARN",
+                        f"POST-LOCK WATCHDOG STAGE 2 (15.0s | {lock_context}){seq_note}: "
+                        f"Confirmed 0 open equity shares"
+                        + (" and 0 open option contracts" if opt_armed else "")
+                        + ", though working-order cancel verification remained incomplete.",
+                    )
+                else:
+                    log_event(
+                        "GUARDRAIL",
+                        f"POST-LOCK WATCHDOG STAGE 2 (15.0s | {lock_context}){seq_note}: "
+                        f"15-second sweep clear — confirmed 0 open equity shares"
+                        + (" and 0 open option contracts." if opt_armed else "."),
+                    )
                 if (
                     (is_one_shot or cooldown_active)
                     and not _is_session_invalidated()
@@ -29272,7 +29862,7 @@ def flatten_equities(
     for EQUITIES (and RTH Market liquidations for OPTIONS when the BETA Options
     Auto-Flatten toggle + waiver are active), and double-confirms (with 0.8s
     settlement delay) that 0 open positions remain."""
-    global last_data_loop_heartbeat
+    global last_data_loop_heartbeat, _flatten_in_flight_count
     last_data_loop_heartbeat = time.time()
     alarms_only = config.get("alarms_only_mode", False)
     should_exec = bool(manual_panic or done_for_today) or (
@@ -29348,6 +29938,7 @@ def flatten_equities(
         return True
 
     with _flatten_exec_lock:
+        _flatten_in_flight_count += 1
         try:
             if manual_panic or done_for_today:
                 _clear_launch_grace_state()
@@ -29687,6 +30278,7 @@ def flatten_equities(
                     or (include_options and (peek_opt is None or len(peek_opt) > 0))
                     or cancelled_any
                     or pend_after_cancel
+                    or getattr(adapter, "last_cancel_sweep_incomplete", False)
                 )
                 if need_live_post_cancel_refetch:
                     open_pos = _clean_pos(
@@ -30533,6 +31125,8 @@ def flatten_equities(
                 pass
             log_event("ERROR", f"Flatten execution exception: {e}")
             return False
+        finally:
+            _flatten_in_flight_count = max(0, _flatten_in_flight_count - 1)
 
 
 def _verify_post_flatten_unarmed_options(adapter):
@@ -34240,6 +34834,9 @@ def _reconcile_off_session_activity(
     global last_breach_trigger_net_pnl, _breach_pin_rt_pending
     global seg_flat_realized_high_pnl, _pending_seg_flat_high_cand
 
+    caller_is_flat = bool(is_fl_now)
+    caller_live_open_pnl = float(live_open_pnl or 0.0)
+    had_reconstructed_rts = False
     pend_bnd = (
         _off_session_pending_boundary
         if (
@@ -35048,6 +35645,8 @@ def _reconcile_off_session_activity(
             running_flat_eq = ref_flat
             w_added = 0
             l_added = 0
+            rec_today_et = str(active_session_date or get_today_str())[:10]
+            off_curve_checkpoints = []
             for rt_idx, rt in enumerate(completed_rts):
                 d_pnl = _round_cents(float(rt["pnl"]))
                 running_flat_eq = _round_cents(running_flat_eq + d_pnl)
@@ -35091,6 +35690,13 @@ def _reconcile_off_session_activity(
                     f", Ord: {'/'.join(masked_oids[:3])}" if masked_oids else ""
                 )
                 approx_real = _round_cents(running_flat_eq - float(start_equity))
+                if (
+                    rt.get("all_flat_after")
+                    and et_dt.strftime("%Y-%m-%d") == rec_today_et
+                ):
+                    off_curve_checkpoints.append(
+                        (float(rt["close_epoch"]), approx_real)
+                    )
                 rt_end_lbl = "FLAT" if rt.get("all_flat_after") else "FLIP"
                 log_event(
                     "OFF_SESSION",
@@ -35117,6 +35723,17 @@ def _reconcile_off_session_activity(
                 and daily_max_equity > max(pre_high_eq, settled_flat_eq_now) + 0.01
             ):
                 _off_session_peak_reconstructed = True
+            if (
+                off_curve_checkpoints
+                and active_adapter is not None
+                and getattr(active_adapter, "account_id", None)
+                and not is_demo_mode_active(active_adapter)
+            ):
+                _merge_off_session_curve_checkpoints(
+                    get_session_key(active_adapter.name, active_adapter.account_id),
+                    rec_today_et,
+                    off_curve_checkpoints,
+                )
             _reconciled_order_qty.update(new_roq_updates)
             _reconciled_through_epoch = max(eff_since, max_fill_ep, snap_ep_now)
             if not preserve_live_equity:
@@ -35138,6 +35755,7 @@ def _reconcile_off_session_activity(
             _off_session_reconciled = True
             _off_session_pending_boundary = None
             if completed_rts:
+                had_reconstructed_rts = True
                 log_event(
                     "SESSION",
                     f"Reconciled {len(completed_rts)} off-session round-trip trade(s) "
@@ -35309,6 +35927,18 @@ def _reconcile_off_session_activity(
             if daily_min_equity is None or settled_flat_eq_now < daily_min_equity:
                 daily_min_equity = settled_flat_eq_now
         save_session_state()
+        if abs(actual_off_delta) >= 0.01 or had_reconstructed_rts:
+            sync_active_session_to_ledger(
+                open_pnl_val=0.0 if caller_is_flat else caller_live_open_pnl,
+                is_flat_override=caller_is_flat,
+                include_curve=True,
+                flush_disk=True,
+            )
+            if active_adapter is not None and getattr(active_adapter, "account_id", None):
+                sync_weekly_guard_checkpoint(
+                    get_session_key(active_adapter.name, active_adapter.account_id),
+                    persist=True,
+                )
         return True
 
     last_flat_equity = settled_flat_eq_now
@@ -35330,10 +35960,11 @@ def _reconcile_off_session_activity(
         )
         _pending_seg_flat_high_cand = None
     save_session_state()
-    if abs(actual_off_delta) >= 0.01:
+    if abs(actual_off_delta) >= 0.01 or had_reconstructed_rts:
         sync_active_session_to_ledger(
             open_pnl_val=0.0 if is_fl_now else live_open_pnl,
             is_flat_override=is_fl_now,
+            include_curve=True,
             flush_disk=True,
         )
         if active_adapter is not None and getattr(active_adapter, "account_id", None):
@@ -38605,6 +39236,7 @@ def _apply_pending_baseline_revert(
         adapter=poll_ad,
         s_key=live_s_key,
         today_str=today_now,
+        open_pnl_val=(0.0 if is_flat else _round_cents(new_eq - last_flat_equity)),
         is_flat_override=is_flat,
         include_curve=True,
         flush_disk=True,
@@ -38851,6 +39483,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
     rate_limit_hold_since = 0.0
     rate_limit_anchor_hold_logged = False
     _data_loop_thread_ident = threading.get_ident()
+    _loop_started_mono = time.monotonic()
     _data_loop_wake_event.clear()
     _touch_data_loop_heartbeat()
     _prev_poll_diag = {"open": None, "net": None, "ts": 0.0, "epoch": None}
@@ -39726,6 +40359,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             today_str=today_now,
                             open_pnl_val=(0.0 if is_flat else live_open_pnl),
                             is_flat_override=is_flat,
+                            include_curve=True,
                             flush_disk=True,
                         )
                         log_event(
@@ -39745,6 +40379,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             today_str=today_now,
                             open_pnl_val=(0.0 if is_flat else live_open_pnl),
                             is_flat_override=is_flat,
+                            include_curve=True,
                             flush_disk=True,
                         )
                         log_event(
@@ -41136,6 +41771,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         "cols": dict(all_col_values),
                         "leash_pct": leash_pct,
                         "is_flat": bool(is_flat),
+                        "open_pnl": round(float(open_pnl), 2),
                     }
                     _record_fresh_hud_poll(poll_ad, poll_sec, poll_epoch)
                     if was_poll_1_launch and not first_poll_of_launch:
@@ -41197,6 +41833,13 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                 _last_live_hud_snapshot["spark_snap"] = spark_snap_arg
                     except Exception:
                         spark_snap_arg = None
+                if (
+                    is_fresh_hud_snap
+                    and poll_broker == "SCHWAB"
+                    and (time.monotonic() - _loop_started_mono) >= 5.0
+                    and not is_demo_mode_active(poll_ad)
+                ):
+                    maybe_warm_schwab_cancel_memo_async(poll_ad, poll_epoch)
                 root.after(
                     0,
                     lambda d=col_data, f=is_flat, lp=leash_pct, ep=poll_epoch, fr=is_fresh_hud_snap, sp=spark_snap_arg: (
@@ -42336,6 +42979,10 @@ def evaluate_lockout_quit_check(
                 max(0.5, float(c.get("consec_loss_window_mins", 15.0) or 15.0))
                 * 60.0
             )
+            tilt_req_l = max(
+                2,
+                int(round(abs(_fp_safe_num(c.get("consec_loss_count", 3), 3.0)))),
+            )
             pst = get_session_pacing_status(c, now_et=dt_et)
 
         reasons = []
@@ -42445,31 +43092,39 @@ def evaluate_lockout_quit_check(
             reasons.append("cooldown")
 
         # 3. Qualifying Tilt Streak (cur_streak >= 1 inside rolling window)
+        max_tilt_streak = 0
         if not alarms_only and tilt_en:
-            streak_hit = False
+            live_s_cnt = 0
             if not in_demo_now:
                 for ts in loss_ts_snap:
-                    if isinstance(ts, (int, float)) and (
-                        0.0 <= (ep_now - float(ts)) < tilt_win_sec
+                    if (
+                        isinstance(ts, (int, float))
+                        and not isinstance(ts, bool)
+                        and (0.0 <= (ep_now - float(ts)) < tilt_win_sec)
                     ):
-                        streak_hit = True
-                        break
-            if not streak_hit:
-                for _sk, sv in sess_items:
-                    if sv.get("session_date") and sv.get("session_date") != today_str:
+                        live_s_cnt += 1
+            saved_s_max = 0
+            for _sk, sv in sess_items:
+                if sv.get("session_date") and sv.get("session_date") != today_str:
+                    continue
+                saved_lts = (
+                    sv.get("loss_timestamps")
+                    if "loss_timestamps" in sv
+                    else sv.get("recent_loss_timestamps")
+                ) or ()
+                sv_cnt = 0
+                for loss_ts in saved_lts:
+                    if isinstance(loss_ts, bool):
                         continue
-                    saved_lts = (
-                        sv.get("loss_timestamps")
-                        if "loss_timestamps" in sv
-                        else sv.get("recent_loss_timestamps")
-                    ) or ()
-                    for loss_ts in saved_lts:
+                    try:
                         if 0.0 <= (ep_now - float(loss_ts)) < tilt_win_sec:
-                            streak_hit = True
-                            break
-                    if streak_hit:
-                        break
-            if streak_hit:
+                            sv_cnt += 1
+                    except (TypeError, ValueError):
+                        continue
+                if sv_cnt > saved_s_max:
+                    saved_s_max = sv_cnt
+            max_tilt_streak = max(live_s_cnt, saved_s_max)
+            if max_tilt_streak >= 1:
                 reasons.append("tilt_streak")
 
         # 4. Commit Rulebook for Today / Lock Weekly Limit Until Monday
@@ -42532,7 +43187,12 @@ def evaluate_lockout_quit_check(
                 ("daily_breach", "DAILY STOP ACTIVE"),
                 ("done_red", "DONE FOR TODAY · RED"),
                 ("cooldown", "COOLDOWN ACTIVE"),
-                ("tilt_streak", "TILT STREAK ACTIVE"),
+                (
+                    "tilt_streak",
+                    f"LOSS STREAK ({max_tilt_streak}/{tilt_req_l})"
+                    if max_tilt_streak >= 1
+                    else "LOSS STREAK ACTIVE",
+                ),
                 ("session_pacing", "PACING GATE ACTIVE"),
             )
             badge_str = "SESSION LOCK ACTIVE"
@@ -42550,6 +43210,8 @@ def evaluate_lockout_quit_check(
                 if has_commit_r
                 else LOCKOUT_QUIT_COUNTDOWN_SEC
             ),
+            "tilt_streak_count": int(max_tilt_streak),
+            "tilt_streak_limit": int(tilt_req_l),
         }
     except Exception as exc:
         try:
@@ -42598,6 +43260,7 @@ def prompt_lockout_quit_check_dialog(
     from_hud=False,
     quit_eval=None,
     countdown_sec=None,
+    is_preview=False,
 ):
     """Displays a calm, topmost 3-second cooling-off confirmation modal before
     closing PnL Enforcer while a stop or session lock is active today.
@@ -42646,7 +43309,11 @@ def prompt_lockout_quit_check_dialog(
             else (
                 "WEEKLY LIMIT LOCKED UNTIL MON"
                 if is_commit_week_q
-                else "SESSION LOCK ACTIVE"
+                else (
+                    "LOSS STREAK ACTIVE"
+                    if "tilt_streak" in q_reasons
+                    else "SESSION LOCK ACTIVE"
+                )
             )
         )
     )
@@ -42699,11 +43366,12 @@ def prompt_lockout_quit_check_dialog(
         except Exception:
             pass
     apply_dark_title_bar(dlg)
-    dlg.title(
+    base_dlg_title = (
         "PnL Enforcer — Committed Rulebook Active!"
         if is_commit_quit
-        else "PnL Enforcer — Closing Guardrails?"
+        else "PnL Enforcer — Close PnL Enforcer?"
     )
+    dlg.title(f"{base_dlg_title} (Preview)" if is_preview else base_dlg_title)
     dlg.config(bg="#0d1117", padx=24, pady=18)
     dlg.resizable(False, False)
     dlg.attributes("-topmost", True)
@@ -42722,6 +43390,13 @@ def prompt_lockout_quit_check_dialog(
         "after_id": None,
         "top_after_id": None,
         "closed": False,
+    }
+    quit_once_state = {
+        "base_lbl": (
+            "Exit Enforcer Anyway"
+            if is_commit_quit
+            else ("Exit Once" if allow_never else "Exit Enforcer")
+        )
     }
 
     def _cancel_cd_timers():
@@ -42753,17 +43428,25 @@ def prompt_lockout_quit_check_dialog(
                 dlg.destroy()
         except Exception:
             pass
-        if act_val == "keep":
+        if act_val == "keep" or is_preview:
+            if is_preview:
+                try:
+                    _stamp_tooltip_motion_gate(host_win)
+                except Exception:
+                    pass
+            restored_target = None
             if prev_grab_win is not None and prev_grab_win is not dlg:
                 try:
                     if prev_grab_win.winfo_exists():
                         prev_grab_win.grab_set()
+                        restored_target = prev_grab_win
                 except Exception:
                     pass
+            lift_target = restored_target if restored_target is not None else host_win
             try:
-                if host_win.winfo_exists():
-                    host_win.lift()
-                    host_win.focus_force()
+                if lift_target is not None and lift_target.winfo_exists():
+                    lift_target.lift()
+                    lift_target.focus_force()
             except Exception:
                 pass
 
@@ -42774,18 +43457,22 @@ def prompt_lockout_quit_check_dialog(
     def _on_quit_once():
         if not cd_state["unlocked"]:
             return
-        hb_now = _get_close_hard_block_reason(from_hud=from_hud)
-        if hb_now:
-            log_event(
-                "GUARDRAIL",
-                f"Post-lockout quit check auto-dismissed ({hb_now} engaged).",
-            )
-            _close_modal("keep")
-            return
+        if not is_preview:
+            hb_now = _get_close_hard_block_reason(from_hud=from_hud)
+            if hb_now:
+                log_event(
+                    "GUARDRAIL",
+                    f"Post-lockout quit check auto-dismissed ({hb_now} engaged).",
+                )
+                _close_modal("keep")
+                return
         _close_modal("quit_once")
 
     def _on_quit_never():
         if not cd_state["unlocked"] or not allow_never:
+            return
+        if is_preview:
+            _close_modal("never_ask")
             return
         hb_now = _get_close_hard_block_reason(from_hud=from_hud)
         if hb_now:
@@ -42806,6 +43493,13 @@ def prompt_lockout_quit_check_dialog(
                     btn_quit_never.pack_forget()
                 except Exception:
                     pass
+            if not is_commit_quit:
+                quit_once_state["base_lbl"] = "Exit Enforcer"
+                if btn_quit_once.winfo_exists():
+                    try:
+                        btn_quit_once.config(text="Exit Enforcer")
+                    except Exception:
+                        pass
             return
         _close_modal("never_ask")
 
@@ -42827,19 +43521,20 @@ def prompt_lockout_quit_check_dialog(
 
     hdr_row = tk.Frame(dlg, bg="#0d1117")
     hdr_row.pack(fill="x", pady=(0, 8))
+    hdr_txt = (
+        "🔒  YOU COMMITTED TODAY — CLOSE PNL ENFORCER?"
+        if is_commit_today_q
+        else (
+            "🔒  WEEKLY LIMIT LOCKED — CLOSE PNL ENFORCER?"
+            if is_commit_week_q
+            else "⚠️  CLOSE PNL ENFORCER?"
+        )
+    )
     _make_emoji_header_label(
         hdr_row,
-        text=(
-            "🔒  YOU COMMITTED TODAY — CLOSE GUARDRAILS?"
-            if is_commit_today_q
-            else (
-                "🔒  WEEKLY LIMIT LOCKED — CLOSE GUARDRAILS?"
-                if is_commit_week_q
-                else "⏸  CLOSING GUARDRAILS FOR TODAY?"
-            )
-        ),
+        text=hdr_txt,
         font=("Arial", 12, "bold"),
-        fg="#fbbf24" if is_commit_quit else "#7dd3fc",
+        fg="#fbbf24",
         bg="#0d1117",
         anchor="w",
     ).pack(side="left")
@@ -42847,83 +43542,130 @@ def prompt_lockout_quit_check_dialog(
         hdr_row,
         text=badge_txt,
         font=("Arial", 8, "bold"),
-        fg="#fef3c7" if is_commit_quit else "#bae6fd",
-        bg="#78350f" if is_commit_quit else "#1a2636",
+        fg="#fef3c7" if is_commit_quit else "#fde68a",
+        bg="#78350f" if is_commit_quit else "#3b2106",
+        highlightthickness=1,
+        highlightbackground="#d97706" if is_commit_quit else "#92400e",
         padx=8,
         pady=3,
     ).pack(side="right", padx=(12, 0))
 
+    card_bg_hex = "#26180d" if is_commit_quit else "#1f1710"
+    card_border_hex = "#d97706" if is_commit_quit else "#92400e"
+    neon_core_hex = "#f97316" if is_commit_quit else "#f59e0b"
+
     card_outer = tk.Frame(
         dlg,
-        bg="#131922",
+        bg=card_bg_hex,
         bd=0,
         highlightthickness=1,
-        highlightbackground="#4a3518" if is_commit_quit else "#243040",
+        highlightbackground=card_border_hex,
     )
     card_outer.pack(fill="x", pady=(0, 14))
     NeonBarCanvas(
         card_outer,
-        core_color="#f59e0b" if is_commit_quit else "#38bdf8",
-        card_bg="#131922",
+        core_color=neon_core_hex,
+        card_bg=card_bg_hex,
         glow_on=True,
     ).pack(side="left", fill="y")
-    card_body = tk.Frame(card_outer, bg="#131922", padx=18, pady=14)
+    card_body = tk.Frame(card_outer, bg=card_bg_hex, padx=18, pady=14)
     card_body.pack(side="left", fill="both", expand=True)
+    tilt_cnt = 0
+    try:
+        tilt_cnt = int(q_info.get("tilt_streak_count", 0) or 0)
+    except (TypeError, ValueError):
+        tilt_cnt = 0
+    if tilt_cnt <= 0:
+        _tm = re.search(r"\((\d+)/\d+\)", badge_txt)
+        if _tm:
+            try:
+                tilt_cnt = int(_tm.group(1))
+            except (TypeError, ValueError):
+                tilt_cnt = 0
+    if tilt_cnt <= 0:
+        tilt_cnt = 1
     if is_commit_today_q:
         wait_hint_s = max(1, int(round(COMMIT_QUIT_COUNTDOWN_SEC)))
         body_msg_txt = (
             "You hit 'Commit Today' AND a session stop/lock is active right now — "
-            "are you REALLY sure you want to close your guardrails before Midnight ET?\n\n"
-            "This is the exact moment you armed Commit Today for. Only close Enforcer if "
-            "your trading platform is closed and you're completely done for the day."
+            "are you REALLY sure you want to close PnL Enforcer before Midnight ET?\n\n"
+            "This is the exact moment you armed Commit Today for. Exiting turns off your stops — "
+            "only exit if your broker is closed for the day."
             if has_other_stop
             else (
                 "You hit 'Commit Today' to lock your rules until Midnight ET — "
-                "are you REALLY sure you want to close your guardrails right now?\n\n"
-                f"If you're genuinely done trading and shutting down for the day, wait {wait_hint_s}s "
-                "below to exit. If your broker is still open, keep your guardrails on!"
+                "are you REALLY sure you want to close PnL Enforcer right now?\n\n"
+                f"Exiting closes the app and turns off your stops. Only wait {wait_hint_s}s to exit "
+                "if your broker is closed for the day!"
             )
         )
     elif is_commit_week_q:
         wait_hint_s = max(1, int(round(COMMIT_QUIT_COUNTDOWN_SEC)))
         body_msg_txt = (
             "Your Weekly Loss Limit is locked until Monday 12:00 AM ET AND a stop/lock is active — "
-            "are you REALLY sure you want to close your guardrails right now?\n\n"
-            "This is the exact moment you locked your weekly cap for. Only close Enforcer if "
-            "your trading platform is closed and you're completely done for the session."
+            "are you REALLY sure you want to close PnL Enforcer right now?\n\n"
+            "This is the exact moment you locked your weekly cap for. Exiting turns off your stops — "
+            "only exit if your broker is closed for the session."
             if has_other_stop
             else (
                 "Your Weekly Loss Limit is locked until Monday 12:00 AM ET — "
-                "are you REALLY sure you want to close your guardrails right now?\n\n"
-                f"If you're genuinely wrapping up and shutting down your platform, wait {wait_hint_s}s "
-                "below to exit. If your broker is still open, keep your guardrails on!"
+                "are you REALLY sure you want to close PnL Enforcer right now?\n\n"
+                f"Exiting closes the app and turns off your stops. Only wait {wait_hint_s}s to exit "
+                "if your broker is closed for the session!"
             )
         )
     elif "weekly_breach" in q_reasons:
         body_msg_txt = (
-            "Your Weekly Loss Limit is active right now (protecting your week until Monday 12:00 AM ET). "
-            "If you're shutting down your trading platform, you're all set — if you're still at the desk, "
-            "keep Enforcer running so you don't trade unprotected."
+            "Your Weekly Loss Limit was hit (active until Monday 12:00 AM ET). "
+            "Exiting closes PnL Enforcer and turns off your stops — "
+            "only exit if your broker is closed for the day."
+        )
+    elif "daily_breach" in q_reasons:
+        body_msg_txt = (
+            "Your Daily Stop was hit today. "
+            "Exiting closes PnL Enforcer and turns off your stops — "
+            "only exit if your broker is closed for the day."
         )
     elif "done_red" in q_reasons:
         body_msg_txt = (
-            "You locked in 'Done for Today' on a red session to protect your capital. "
-            "If your trading platform is closed and you're stepping away, you're all set — "
-            "if your broker is still open, keep Enforcer running so one impulse click "
-            "doesn't turn a controlled red day into a bigger drawdown."
+            "You locked in 'Done for Today' on a red session. "
+            "Exiting closes PnL Enforcer and turns off your stops — "
+            "only exit if your broker is closed for the day."
+        )
+    elif "cooldown" in q_reasons:
+        body_msg_txt = (
+            "A Penalty Box cooldown timer is active. "
+            "Exiting closes PnL Enforcer and turns off your stops — "
+            "only exit if your broker is closed for the day."
+        )
+    elif "tilt_streak" in q_reasons:
+        tilt_lead = (
+            f"You have {tilt_cnt} recent losses in your Tilt Streak window."
+            if tilt_cnt >= 2
+            else "You have a recent loss in your Tilt Streak window."
+        )
+        body_msg_txt = (
+            f"{tilt_lead} Exiting closes PnL Enforcer and turns off your stops — "
+            "only exit if your broker is closed for the day."
+        )
+    elif "session_pacing" in q_reasons:
+        body_msg_txt = (
+            "Your Session Pacing limit is active. "
+            "Exiting closes PnL Enforcer and turns off your stops — "
+            "only exit if your broker is closed for the day."
         )
     else:
         body_msg_txt = (
-            "A stop or session lock is active today. If you're wrapping up for the day, "
-            "you're all set — if you're still at the desk, make sure you're in the right "
-            "mindset before trading without stops."
+            "A session lock is active today. "
+            "Exiting closes PnL Enforcer and turns off your stops — "
+            "only exit if your broker is closed for the day."
         )
     tk.Label(
         card_body,
         text=body_msg_txt,
         font=("Arial", 10, "bold"),
-        fg="#e2e8f0" if is_commit_quit else "#cbd5e1",
-        bg="#131922",
+        fg="#fef3c7",
+        bg=card_bg_hex,
         justify="left",
         wraplength=560,
         anchor="w",
@@ -42932,9 +43674,7 @@ def prompt_lockout_quit_check_dialog(
     btn_row = tk.Frame(dlg, bg="#0d1117")
     btn_row.pack(fill="x")
 
-    quit_once_base_lbl = (
-        "Close Guardrails Anyway" if is_commit_quit else "Quit This Time"
-    )
+    quit_once_base_lbl = quit_once_state["base_lbl"]
     once_init_txt = (
         f"{quit_once_base_lbl} ({init_s}s)"
         if init_s > 0
@@ -42948,9 +43688,9 @@ def prompt_lockout_quit_check_dialog(
         fill_color="#181e26",
         fill_top_color="#202833",
         border_color="#3b4758",
-        hover_fill="#232c38",
-        hover_fill_top="#2c3746",
-        hover_border="#94a3b8",
+        hover_fill="#261b12",
+        hover_fill_top="#312217",
+        hover_border="#f59e0b",
         fg="#cbd5e1",
         disabledforeground="#64748b",
         hover_fg="#ffffff",
@@ -42961,6 +43701,8 @@ def prompt_lockout_quit_check_dialog(
         reserve_texts=(
             f"{quit_once_base_lbl} ({once_res_sec}s)",
             quit_once_base_lbl,
+            f"Exit Enforcer ({once_res_sec}s)",
+            "Exit Enforcer",
         ),
         command=_on_quit_once,
     )
@@ -42968,10 +43710,11 @@ def prompt_lockout_quit_check_dialog(
 
     btn_quit_never = None
     if allow_never:
+        never_res_sec = max(3, init_s)
         never_init_txt = (
-            f"Quit & Never Ask Again ({init_s}s)"
+            f"Exit & Never Ask Again ({init_s}s)"
             if init_s > 0
-            else "Quit & Never Ask Again"
+            else "Exit & Never Ask Again"
         )
         btn_quit_never = make_stadium_button(
             btn_row,
@@ -42980,19 +43723,19 @@ def prompt_lockout_quit_check_dialog(
             fill_color="#141820",
             fill_top_color="#1a202a",
             border_color="#2e3746",
-            hover_fill="#1d2430",
-            hover_fill_top="#252e3d",
-            hover_border="#64748b",
+            hover_fill="#221912",
+            hover_fill_top="#2b1f16",
+            hover_border="#d97706",
             fg="#94a3b8",
             disabledforeground="#526070",
-            hover_fg="#e2e8f0",
+            hover_fg="#fef3c7",
             canvas_bg="#0d1117",
             height=34,
             pad_x=16,
             state="normal" if cd_state["unlocked"] else "disabled",
             reserve_texts=(
-                "Quit & Never Ask Again (3s)",
-                "Quit & Never Ask Again",
+                f"Exit & Never Ask Again ({never_res_sec}s)",
+                "Exit & Never Ask Again",
             ),
             command=_on_quit_never,
         )
@@ -43000,7 +43743,7 @@ def prompt_lockout_quit_check_dialog(
 
     btn_keep = make_stadium_button(
         btn_row,
-        text="🔒 Keep Guardrails On",
+        text="🔒 Keep Enforcer Running",
         font=("Arial", 10, "bold"),
         fill_color="#0d3b20",
         fill_top_color="#14532d",
@@ -43033,27 +43776,29 @@ def prompt_lockout_quit_check_dialog(
         cd_state["after_id"] = None
         if cd_state["closed"] or not dlg.winfo_exists():
             return
-        hb_tick = _get_close_hard_block_reason(from_hud=from_hud)
-        if hb_tick:
-            log_event(
-                "GUARDRAIL",
-                f"Post-lockout quit check auto-dismissed ({hb_tick} engaged).",
-            )
-            _close_modal("keep")
-            return
+        if not is_preview:
+            hb_tick = _get_close_hard_block_reason(from_hud=from_hud)
+            if hb_tick:
+                log_event(
+                    "GUARDRAIL",
+                    f"Post-lockout quit check auto-dismissed ({hb_tick} engaged).",
+                )
+                _close_modal("keep")
+                return
         if not cd_state["unlocked"]:
+            cur_once_lbl = quit_once_state["base_lbl"]
             rem = cd_state["end_mono"] - time.monotonic()
             if rem <= 0.0:
                 cd_state["unlocked"] = True
                 cd_state["last_sec"] = 0
                 if btn_quit_once.winfo_exists():
                     btn_quit_once.config(
-                        text=quit_once_base_lbl, state="normal"
+                        text=cur_once_lbl, state="normal"
                     )
                     _sync_hover_after_unlock(btn_quit_once)
                 if btn_quit_never is not None and btn_quit_never.winfo_exists():
                     btn_quit_never.config(
-                        text="Quit & Never Ask Again", state="normal"
+                        text="Exit & Never Ask Again", state="normal"
                     )
                     _sync_hover_after_unlock(btn_quit_never)
             else:
@@ -43062,14 +43807,14 @@ def prompt_lockout_quit_check_dialog(
                     cd_state["last_sec"] = sec_now
                     if btn_quit_once.winfo_exists():
                         btn_quit_once.config(
-                            text=f"{quit_once_base_lbl} ({sec_now}s)"
+                            text=f"{cur_once_lbl} ({sec_now}s)"
                         )
                     if (
                         btn_quit_never is not None
                         and btn_quit_never.winfo_exists()
                     ):
                         btn_quit_never.config(
-                            text=f"Quit & Never Ask Again ({sec_now}s)"
+                            text=f"Exit & Never Ask Again ({sec_now}s)"
                         )
         try:
             cd_state["after_id"] = dlg.after(
@@ -43093,9 +43838,13 @@ def prompt_lockout_quit_check_dialog(
         "state": cd_state,
         "allow_never_ask": allow_never,
         "is_commit_quit": is_commit_quit,
+        "is_preview": bool(is_preview),
         "countdown_sec": eff_cd_sec,
+        "header_text": hdr_txt,
         "body_text": body_msg_txt,
         "badge": badge_txt,
+        "card_bg": card_bg_hex,
+        "accent_color": neon_core_hex,
         "on_keep": _on_keep,
         "on_quit_once": _on_quit_once,
         "on_quit_never": _on_quit_never,
@@ -59274,6 +60023,44 @@ def show_preflight_window(
         )
         pf.after(40, lambda: show_daily_breach_return_notice(is_preview=True))
 
+    def _open_quit_check_popup_preview():
+        prefs_dlg = _prefs_modal_refs.get("dlg")
+        host_for_prev = (
+            prefs_dlg
+            if (prefs_dlg is not None and prefs_dlg.winfo_exists())
+            else pf
+        )
+        req_l_prev = max(
+            2,
+            int(round(abs(_fp_safe_num(config.get("consec_loss_count", 3), 3.0)))),
+        )
+        live_ev = evaluate_lockout_quit_check(
+            config, from_preflight=True, hud_running=False
+        )
+        prev_ev = (
+            live_ev
+            if live_ev.get("should_prompt")
+            else {
+                "should_prompt": True,
+                "reasons": ("tilt_streak",),
+                "allow_never_ask": False,
+                "badge": f"LOSS STREAK (1/{req_l_prev})",
+                "countdown_sec": LOCKOUT_QUIT_COUNTDOWN_SEC,
+                "tilt_streak_count": 1,
+                "tilt_streak_limit": req_l_prev,
+            }
+        )
+        log_event(
+            "SESSION",
+            "User opened Post-Lockout Exit Check preview from Preferences & Audio.",
+        )
+        prompt_lockout_quit_check_dialog(
+            host_for_prev,
+            from_hud=False,
+            quit_eval=prev_ev,
+            is_preview=True,
+        )
+
     def open_preferences_audio_dialog():
         hide_all_tooltips()
         _stop_control_pulse()
@@ -60366,10 +61153,34 @@ def show_preflight_window(
             auto_width=False,
             command=_open_post_breach_popup_preview,
         )
-        btn_preview_breach_popup.pack(side="left")
+        btn_preview_breach_popup.pack(side="left", padx=(0, 6))
         attach_tooltip(
             btn_preview_breach_popup,
             "Preview the Post-Breach Return-to-Settings popup window without triggering a real breach.",
+        )
+
+        btn_preview_quit_popup = make_stadium_button(
+            r_ui_preview,
+            text="🔍 Exit-Check Popup",
+            font=("Arial", 9, "bold"),
+            fill_color="#141820",
+            fill_top_color="#1c212b",
+            border_color="#2e3746",
+            hover_fill="#181e28",
+            hover_fill_top="#232a36",
+            hover_border="#38bdf8",
+            fg="#cbd5e1",
+            canvas_bg="#131922",
+            height=26,
+            pad_x=12,
+            auto_width=True,
+            command=_open_quit_check_popup_preview,
+        )
+        btn_preview_quit_popup.pack(side="left")
+        _prefs_modal_refs["btn_preview_quit_popup"] = btn_preview_quit_popup
+        attach_tooltip(
+            btn_preview_quit_popup,
+            "Safely preview the 3-second 'Close PnL Enforcer?' confirmation popup without closing the app or changing any settings.",
         )
 
         # Compact mobile push row tucked quietly inside Audio & Alerts
@@ -72471,10 +73282,7 @@ def start_gui():
                 _flush_hud_pos_to_disk()
         except Exception:
             pass
-        try:
-            save_session_state(force_epoch_stamp=True)
-        except Exception:
-            pass
+        _flush_session_and_ledger_on_exit()
         alarm_active = False
         log_event("SESSION", "User closed Enforcer via HUD X button.")
         flush_mobile_push_queue(timeout_s=1.5)
@@ -76222,14 +77030,7 @@ def show_release_notes_dialog(
     hdr_row = tk.Frame(win, bg="#0d1117")
     hdr_row.pack(fill="x", pady=(0, 10))
 
-    _has_unrel_wip = bool(
-        re.search(r"(?im)^##\s*\[?unreleased\b", str(cl_text or ""))
-    )
-    _rn_ver_badge = (
-        f"Current: v{APP_VERSION} + Local WIP"
-        if _has_unrel_wip
-        else f"Current: v{APP_VERSION}"
-    )
+    _rn_ver_badge = _format_release_notes_version_badge(cl_text)
     _make_emoji_header_label(
         hdr_row,
         text=f"📋  RELEASE NOTES & CHANGELOG  ({_rn_ver_badge})",
@@ -77351,6 +78152,90 @@ def _is_git_repo_checkout(script_dir=None):
     return bool(chk and os.path.exists(os.path.join(chk, ".git")))
 
 
+def _has_git_local_wip(script_dir=None):
+    """Returns True when running inside a Git checkout that either has uncommitted
+    tracked-file edits OR has unpushed local commits ahead of upstream (falling
+    back to `git rev-list --count origin/beta..HEAD` when no upstream tracking
+    branch is configured). Silently returns False when `.git` or `git` is absent."""
+    chk = script_dir if script_dir else SCRIPT_DIR
+    if not _is_git_repo_checkout(chk):
+        return False
+    creation_flags = (
+        getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        if os.name == "nt"
+        else 0
+    )
+    git_env = {
+        **os.environ,
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    try:
+        st_proc = subprocess.run(
+            ["git", "status", "--porcelain=v2", "--branch", "-uno"],
+            cwd=chk,
+            env=git_env,
+            creationflags=creation_flags,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=1.5,
+            check=False,
+        )
+        if st_proc.returncode != 0:
+            return False
+        has_ab_header = False
+        for raw_ln in (st_proc.stdout or "").splitlines():
+            if not raw_ln:
+                continue
+            if raw_ln.startswith(("1 ", "2 ", "u ")):
+                return True
+            if raw_ln.startswith("# branch.ab "):
+                has_ab_header = True
+                m_ab = re.match(r"^#\s*branch\.ab\s+\+(\d+)\s+-(\d+)", raw_ln)
+                if m_ab and int(m_ab.group(1)) > 0:
+                    return True
+        if not has_ab_header:
+            rev_proc = subprocess.run(
+                ["git", "rev-list", "--count", "origin/beta..HEAD"],
+                cwd=chk,
+                env=git_env,
+                creationflags=creation_flags,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=1.5,
+                check=False,
+            )
+            if rev_proc.returncode == 0:
+                cnt_s = (rev_proc.stdout or "").strip()
+                if cnt_s.isdigit() and int(cnt_s) > 0:
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def _format_release_notes_version_badge(cl_text="", script_dir=None):
+    """Formats the `Current: vX.Y.Z[ + Local WIP]` badge for `View Release Notes`,
+    showing `+ Local WIP` whenever `CHANGELOG.md` has an `[Unreleased]` section
+    OR the local Git checkout has dirty tracked files or unpushed local commits."""
+    has_wip = bool(
+        re.search(r"(?im)^##\s*\[?unreleased\b", str(cl_text or ""))
+    ) or _has_git_local_wip(script_dir=script_dir)
+    return (
+        f"Current: v{APP_VERSION} + Local WIP"
+        if has_wip
+        else f"Current: v{APP_VERSION}"
+    )
+
+
 def _is_valid_launcher_bat_bytes(raw_bytes):
     """Verifies candidate Launch_Enforcer.bat bytes before writing to disk."""
     if (
@@ -77743,6 +78628,30 @@ if __name__ == "__main__":
                 cl_local = f.read()
         show_update_available_dialog("0.9.10", APP_VERSION, cl_local)
         sys.exit(0)
+    if "--preview-quit-dialog" in sys.argv:
+        _pv_root = tk.Tk()
+        _pv_root.withdraw()
+        try:
+            prompt_lockout_quit_check_dialog(
+                _pv_root,
+                from_hud=True,
+                is_preview=True,
+                quit_eval={
+                    "should_prompt": True,
+                    "reasons": ("tilt_streak",),
+                    "allow_never_ask": False,
+                    "badge": "LOSS STREAK (1/3)",
+                    "countdown_sec": LOCKOUT_QUIT_COUNTDOWN_SEC,
+                    "tilt_streak_count": 1,
+                    "tilt_streak_limit": 3,
+                },
+            )
+        finally:
+            try:
+                _pv_root.destroy()
+            except Exception:
+                pass
+        sys.exit(0)
     if "--check-update" in sys.argv:
         _configure_console_window(hide_unless_debug=False)
         check_for_updates_cli(restart_on_update=False, skip_if_recent=False)
@@ -77780,6 +78689,8 @@ if __name__ == "__main__":
             )
             start_gui()
         else:
+            if start_equity is not None and float(start_equity or 0.0) > 0.0:
+                _flush_session_and_ledger_on_exit()
             log_event("SESSION", "Pre-Flight closed without launching. Exiting.")
             sys.exit(0)
     except Exception as e:
