@@ -4189,6 +4189,10 @@ _off_session_pending_boundary = None
 SCHWAB_ORDERS_58D_READ_TIMEOUT_SEC = 12.0
 SCHWAB_ORDERS_DEFAULT_MAX_RESULTS = 3000
 WEBULL_ORDER_HISTORY_CASCADE_BUDGET_SEC = 2.0
+WEBULL_CONNECT_TIMEOUT_SEC = 4.0
+WEBULL_READ_TIMEOUT_SEC = 4.5
+_logged_webull_sdk_info = False
+_logged_webull_pool_fallback = False
 ORDERS_FETCH_LOCK_WAIT_SEC = SCHWAB_ORDERS_58D_READ_TIMEOUT_SEC + 1.0
 ORDERS_WINDOW_FAIL_COOLDOWN_SEC = 2.0
 SCHWAB_58D_TIMEOUT_COOLDOWN_SEC = 25.0
@@ -4253,6 +4257,16 @@ def _is_disconnect_audio_suppressed():
     """Returns True when the current outage is held inside the flap-storm
     audio quiet window and has not yet escalated past the prolongation gate."""
     return bool(_disc_audio_suppressed_for_outage and not _disc_audio_announced)
+
+
+def _is_transient_auth_grace_active():
+    """Returns True strictly on Attempt #2 of a pure transient-auth (401/gateway)
+    retry streak before full disconnect escalation at Attempt #3."""
+    return bool(
+        not api_disconnect_alerted
+        and consecutive_api_failures == 2
+        and _consecutive_auth_failures == 2
+    )
 
 
 cooldown_end_time = 0.0
@@ -14974,6 +14988,82 @@ def _compute_orders_cache_inv_sig(ad_obj, acct_k):
     return (pos_sig, settled_eq_sig)
 
 
+def _extract_sdk_http_status(code_v=None, exc_v=None):
+    """Extracts an integer HTTP status (100..599) from an explicit status code
+    or broker SDK exception without touching raw account/order payloads."""
+    try:
+        if isinstance(code_v, int) and 100 <= code_v <= 599:
+            return code_v
+        if exc_v is None:
+            return None
+        g_st = getattr(exc_v, "get_http_status", None)
+        st_v = g_st() if callable(g_st) else getattr(exc_v, "http_status", None)
+        if st_v is None:
+            resp_o = getattr(exc_v, "response", None)
+            st_v = getattr(resp_o, "status_code", None) if resp_o is not None else None
+        if st_v is not None:
+            try:
+                st_int = int(st_v)
+                if 100 <= st_int <= 599:
+                    return st_int
+            except Exception:
+                pass
+        m_st = re.search(
+            r"(?:HTTP\s+Status:\s*|status_code\s*[:=]\s*|HTTP(?:/\d(?:\.\d)?)?[\s:=-]+)([1-5]\d{2})\b",
+            str(exc_v),
+            flags=re.IGNORECASE,
+        )
+        if m_st:
+            st_int = int(m_st.group(1))
+            if 100 <= st_int <= 599:
+                return st_int
+    except Exception:
+        pass
+    return None
+
+
+def _format_safe_sdk_order_err(exc_v=None, code_v=None, ep_name=None):
+    """Formats a privacy-safe, allowlisted broker order-history error token
+    (`<ep>:<ExcType> HTTP <status> <ERROR_CODE>`) without ever emitting raw
+    exception messages, URLs, account IDs, or tokens (Rule #8)."""
+    try:
+        ep_pfx = ""
+        if ep_name:
+            ep_clean = re.sub(r"[^A-Za-z0-9_.-]", "", str(ep_name))[:24]
+            if ep_clean:
+                ep_pfx = f"{ep_clean}:"
+        st_i = _extract_sdk_http_status(code_v=code_v, exc_v=exc_v)
+        exc_cls = type(exc_v).__name__ if exc_v is not None else ""
+        err_code = ""
+        if exc_v is not None:
+            g_ec = getattr(exc_v, "get_error_code", None)
+            raw_ec = (
+                g_ec()
+                if callable(g_ec)
+                else getattr(exc_v, "error_code", None)
+            )
+            if raw_ec:
+                cand_ec = str(raw_ec).strip()
+                if (
+                    re.match(r"^[A-Za-z0-9_.-]{1,48}$", cand_ec)
+                    and re.search(r"[A-Za-z]", cand_ec)
+                    and not re.match(r"^[0-9A-Fa-f-]{16,}$", cand_ec)
+                ):
+                    err_code = cand_ec.upper()
+        parts = []
+        if exc_cls:
+            parts.append(exc_cls)
+        if st_i is not None:
+            parts.append(f"HTTP {st_i}")
+        if err_code and err_code != exc_cls.upper():
+            parts.append(err_code)
+        if not parts:
+            parts.append("non-200/incomplete response")
+        return f"{ep_pfx}{' '.join(parts)}"
+    except Exception:
+        return "SDKError"
+
+
 class SchwabAdapter:
     name = "SCHWAB"
 
@@ -16744,7 +16834,7 @@ class SchwabAdapter:
                 log_event(
                     "WARN",
                     f"Schwab get_orders_for_account({win_tag}{caller_sfx}) failed in "
-                    f"{dt_exc_ms:.0f}ms ({type(e).__name__}).",
+                    f"{dt_exc_ms:.0f}ms ({_format_safe_sdk_order_err(exc_v=e)}).",
                 )
             return None
         finally:
@@ -18608,7 +18698,228 @@ class WebullAdapter:
         self._fast_auth_deferred = False
         self._token_hard_expired = False
         self._trade_perm_cache = {}
+        self._wb_session_lock = threading.Lock()
+        self._wb_http_session = None
+        self._wb_pooling_active = False
         self.last_error = ""
+
+    def _ensure_wb_http_session_infra(self):
+        if not hasattr(self, "_wb_session_lock") or self._wb_session_lock is None:
+            self._wb_session_lock = threading.Lock()
+        if not hasattr(self, "_wb_http_session"):
+            self._wb_http_session = None
+        if not hasattr(self, "_wb_pooling_active"):
+            self._wb_pooling_active = False
+
+    @staticmethod
+    def _build_wb_pooled_session():
+        import requests
+        from http.cookiejar import DefaultCookiePolicy
+        from requests.adapters import HTTPAdapter
+
+        sess = requests.Session()
+        sess.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
+        adapter_pool = HTTPAdapter(
+            pool_connections=4, pool_maxsize=8, max_retries=0
+        )
+        sess.mount("https://", adapter_pool)
+        sess.mount("http://", adapter_pool)
+        return sess
+
+    def _get_or_create_wb_http_session(self):
+        self._ensure_wb_http_session_infra()
+        with self._wb_session_lock:
+            if self._wb_http_session is None:
+                self._wb_http_session = self._build_wb_pooled_session()
+            return self._wb_http_session
+
+    def _flush_wb_http_session(self):
+        """Atomically swaps out and closes any pooled Webull GET keep-alive
+        session so subsequent requests establish fresh TCP/TLS connections
+        while allowing any in-flight request on the old session to finish."""
+        self._ensure_wb_http_session_infra()
+        with self._wb_session_lock:
+            old_sess = self._wb_http_session
+            self._wb_http_session = None
+        if old_sess is not None:
+            try:
+                old_sess.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _is_supported_wb_response_cls(resp_cls):
+        if resp_cls is None or not callable(
+            getattr(resp_cls, "get_response_object", None)
+        ):
+            return False
+        try:
+            import inspect
+
+            src = inspect.getsource(resp_cls.get_response_object)
+            norm = re.sub(r"\s+", " ", src or "")
+            return (
+                "with Session() as s:" in norm
+                and "s.send(prepped," in norm
+                and "return response.status_code, response.headers, response.content, response"
+                in norm
+            )
+        except Exception:
+            return False
+
+    def _attach_wb_get_keepalive_pool(self, api_client):
+        """Wraps a real Webull `ApiClient._make_http_response` instance so `GET`
+        requests reuse a cookie-free pooled `requests.Session` (eliminating 2
+        fresh TLS handshakes per 2s poll), while leaving `POST`/cancel/order
+        mutation calls and unknown SDK shapes on the stock SDK path."""
+        global _logged_webull_pool_fallback
+        self._ensure_wb_http_session_infra()
+        if (
+            api_client is None
+            or "webull" not in type(api_client).__module__.lower()
+            or not callable(getattr(api_client, "_make_http_response", None))
+        ):
+            self._wb_pooling_active = False
+            return False
+        if getattr(api_client, "_enforcer_get_pool_wrapped", False):
+            self._wb_pooling_active = True
+            return True
+        try:
+            import requests
+            import webull.core.http.response as wb_resp_mod
+
+            resp_cls = getattr(wb_resp_mod, "Response", None)
+            if not self._is_supported_wb_response_cls(resp_cls):
+                self._wb_pooling_active = False
+                if not _logged_webull_pool_fallback:
+                    _logged_webull_pool_fallback = True
+                    log_event(
+                        "WARN",
+                        "Webull SDK Response shape changed; falling back to stock per-request HTTP sessions.",
+                    )
+                return False
+            env_dbg_key = str(
+                getattr(wb_resp_mod, "ENV_DEBUG", "WEBULL_API_DEBUG")
+                or "WEBULL_API_DEBUG"
+            )
+            env_dbg_val = str(
+                getattr(wb_resp_mod, "DEBUG_VAL", "sdk") or "sdk"
+            ).lower()
+        except Exception:
+            self._wb_pooling_active = False
+            return False
+
+        orig_make_http = api_client._make_http_response
+        req_attrs = (
+            "_Response__port",
+            "_Response__connect_timeout",
+            "_Response__read_timeout",
+            "get_verify_value",
+            "get_ssl_enabled",
+            "get_host",
+            "get_url",
+            "get_method",
+            "get_body",
+            "get_headers",
+        )
+
+        def _send_get_once(sess, r_obj):
+            current_protocol = "https://" if r_obj.get_ssl_enabled() else "http://"
+            host = r_obj.get_host()
+            port_val = getattr(r_obj, "_Response__port", None)
+            if host.startswith("https://") or (
+                not host.startswith("https://") and current_protocol == "https://"
+            ):
+                port = (
+                    ":%s" % port_val
+                    if port_val is not None and port_val != 80 and port_val != 443
+                    else ""
+                )
+            else:
+                port = (
+                    ":%s" % port_val
+                    if port_val is not None and port_val != 80
+                    else ""
+                )
+            if host.startswith("http://") or host.startswith("https://"):
+                url = host + port + r_obj.get_url()
+            else:
+                url = current_protocol + host + port + r_obj.get_url()
+            req = requests.Request(
+                method=r_obj.get_method(),
+                url=url,
+                data=r_obj.get_body(),
+                headers=r_obj.get_headers(),
+            )
+            prepped = sess.prepare_request(req)
+            proxy_https = os.environ.get("HTTPS_PROXY") or os.environ.get(
+                "https_proxy"
+            )
+            proxy_http = os.environ.get("HTTP_PROXY") or os.environ.get(
+                "http_proxy"
+            )
+            proxies = {"http": proxy_http, "https": proxy_https}
+            conn_to = getattr(r_obj, "_Response__connect_timeout", None)
+            read_to = getattr(r_obj, "_Response__read_timeout", None)
+            response = sess.send(
+                prepped,
+                proxies=proxies,
+                timeout=(conn_to, read_to),
+                allow_redirects=False,
+                verify=r_obj.get_verify_value(),
+                cert=None,
+            )
+            http_debug = os.environ.get(env_dbg_key)
+            if http_debug is not None and http_debug.lower() == env_dbg_val:
+                try:
+                    r_obj.do_http_debug(prepped, response)
+                except Exception:
+                    pass
+            if response.status_code in (401, 403) or response.status_code >= 500:
+                self._flush_wb_http_session()
+            return (
+                response.status_code,
+                response.headers,
+                response.content,
+                response,
+            )
+
+        def _wrapped_make_http_response(*args, **kwargs):
+            resp_obj = orig_make_http(*args, **kwargs)
+            try:
+                if resp_obj is None or not all(
+                    hasattr(resp_obj, a_n) for a_n in req_attrs
+                ):
+                    return resp_obj
+                if str(resp_obj.get_method() or "").upper() != "GET":
+                    return resp_obj
+            except Exception:
+                return resp_obj
+
+            def _pooled_get_response_object():
+                for attempt_idx in (0, 1):
+                    sess = self._get_or_create_wb_http_session()
+                    try:
+                        return _send_get_once(sess, resp_obj)
+                    except requests.exceptions.Timeout:
+                        self._flush_wb_http_session()
+                        raise
+                    except requests.exceptions.ConnectionError:
+                        self._flush_wb_http_session()
+                        if attempt_idx == 0:
+                            continue
+                        raise
+                    except IOError:
+                        self._flush_wb_http_session()
+                        raise
+
+            resp_obj.get_response_object = _pooled_get_response_object
+            return resp_obj
+
+        api_client._make_http_response = _wrapped_make_http_response
+        api_client._enforcer_get_pool_wrapped = True
+        self._wb_pooling_active = True
+        return True
 
     def _ensure_orders_cache_infra(self):
         if not hasattr(self, "_cache_lock") or self._cache_lock is None:
@@ -19115,23 +19426,40 @@ class WebullAdapter:
             )
             from webull.core.client import ApiClient
             from webull.trade.trade_client import TradeClient
+        global _logged_webull_sdk_info
+        self._flush_wb_http_session()
         try:
             self.api_client = ApiClient(
                 self.app_key,
                 self.app_secret,
                 "us",
-                connect_timeout=3.5,
-                timeout=4.5,
+                connect_timeout=WEBULL_CONNECT_TIMEOUT_SEC,
+                timeout=WEBULL_READ_TIMEOUT_SEC,
             )
         except TypeError:
             self.api_client = ApiClient(self.app_key, self.app_secret, "us")
-            self.api_client._connect_timeout = 3.5
-            self.api_client._read_timeout = 4.5
+            self.api_client._connect_timeout = WEBULL_CONNECT_TIMEOUT_SEC
+            self.api_client._read_timeout = WEBULL_READ_TIMEOUT_SEC
         self.api_client._stream_logger_set = True
         self.api_client._file_logger_set = True
         if hasattr(self.api_client, "set_token_dir"):
             self.api_client.set_token_dir(os.path.join(USER_HOME, "conf"))
         self.api_client.add_endpoint("us", "api.webull.com")
+        pooled_ok = self._attach_wb_get_keepalive_pool(self.api_client)
+        if not _logged_webull_sdk_info and "webull" in type(self.api_client).__module__.lower():
+            _logged_webull_sdk_info = True
+            try:
+                import webull.core as _wb_core_mod
+
+                wb_sdk_ver = str(getattr(_wb_core_mod, "__version__", "unknown") or "unknown")
+            except Exception:
+                wb_sdk_ver = "unknown"
+            log_event(
+                "SESSION",
+                f"Webull OpenAPI SDK initialized (sdk=v{wb_sdk_ver}, "
+                f"pooling={'GET-keepalive' if pooled_ok else 'stock-fallback'}, "
+                f"timeout=({WEBULL_CONNECT_TIMEOUT_SEC:.1f}s, {WEBULL_READ_TIMEOUT_SEC:.1f}s)).",
+            )
         self.trade_client = TradeClient(self.api_client)
         try:
             from webull.data.data_client import DataClient
@@ -19171,23 +19499,18 @@ class WebullAdapter:
             needs_full_reinit = (
                 self.api_client is None
                 or self.trade_client is None
-                or any(
-                    k in err_l
-                    for k in (
-                        "401",
-                        "403",
-                        "unauthorized",
-                        "token",
-                        "expired",
-                        "sign",
-                        "error_check_token_enable",
-                        "error_init_token",
+                or bool(
+                    re.search(
+                        r"(?<![a-z0-9])(?:401|403|unauthorized|invalid[_\s]+credentials|token|expired|sign|signature|error_check_token_enable|error_init_token)(?![a-z0-9])",
+                        err_l,
                     )
                 )
             )
             if not needs_full_reinit:
-                self.api_client._connect_timeout = 3.5
-                self.api_client._read_timeout = 4.5
+                self.api_client._connect_timeout = WEBULL_CONNECT_TIMEOUT_SEC
+                self.api_client._read_timeout = WEBULL_READ_TIMEOUT_SEC
+                self._flush_wb_http_session()
+                self._attach_wb_get_keepalive_pool(self.api_client)
                 self._market_data_unsubscribed_until = 0.0
                 if not self.api_client.get_token():
                     tok_file = os.path.join(USER_HOME, "conf", "token.txt")
@@ -19203,8 +19526,8 @@ class WebullAdapter:
                     self.app_key,
                     self.app_secret,
                     "us",
-                    connect_timeout=3.5,
-                    timeout=4.5,
+                    connect_timeout=WEBULL_CONNECT_TIMEOUT_SEC,
+                    timeout=WEBULL_READ_TIMEOUT_SEC,
                     token_check_duration_seconds=8,
                     token_check_interval_seconds=2,
                 )
@@ -19214,13 +19537,13 @@ class WebullAdapter:
                         self.app_key,
                         self.app_secret,
                         "us",
-                        connect_timeout=3.5,
-                        timeout=4.5,
+                        connect_timeout=WEBULL_CONNECT_TIMEOUT_SEC,
+                        timeout=WEBULL_READ_TIMEOUT_SEC,
                     )
                 except TypeError:
                     new_api = ApiClient(self.app_key, self.app_secret, "us")
-                    new_api._connect_timeout = 3.5
-                    new_api._read_timeout = 4.5
+                    new_api._connect_timeout = WEBULL_CONNECT_TIMEOUT_SEC
+                    new_api._read_timeout = WEBULL_READ_TIMEOUT_SEC
                 new_api._token_check_duration_seconds = 8
                 new_api._token_check_interval_seconds = 2
             new_api._stream_logger_set = True
@@ -19228,9 +19551,11 @@ class WebullAdapter:
             if hasattr(new_api, "set_token_dir"):
                 new_api.set_token_dir(os.path.join(USER_HOME, "conf"))
             new_api.add_endpoint("us", "api.webull.com")
+            self._attach_wb_get_keepalive_pool(new_api)
             new_trade = TradeClient(new_api)
             self.api_client = new_api
             self.trade_client = new_trade
+            self._flush_wb_http_session()
             try:
                 from webull.data.data_client import DataClient
                 self.data_client = DataClient(new_api)
@@ -20269,6 +20594,7 @@ class WebullAdapter:
         gen_before = 0
         tc_before = None
         acct_before = ""
+        ep_fail_trail = []
         try:
             with self._cache_lock:
                 gen_before = self._snapshot_gen
@@ -20371,41 +20697,18 @@ class WebullAdapter:
                     new_cnt += 1
                 return new_cnt, last_cid, last_oid
 
-            def _extract_err_status(code_v=None, exc_v=None):
-                if isinstance(code_v, int):
-                    return code_v
-                if exc_v is None:
-                    return None
-                g_st = getattr(exc_v, "get_http_status", None)
-                st_v = g_st() if callable(g_st) else getattr(exc_v, "http_status", None)
-                if st_v is not None:
-                    try:
-                        return int(st_v)
-                    except Exception:
-                        pass
-                m_st = re.search(
-                    r"(?:HTTP\s+Status:\s*|HTTP(?:/\d(?:\.\d)?)?[\s:=-]+)([1-5]\d{2})\b",
-                    str(exc_v),
-                    flags=re.IGNORECASE,
-                )
-                if m_st:
-                    try:
-                        return int(m_st.group(1))
-                    except Exception:
-                        pass
-                return None
-
             def _should_abort_wb_cascade(code_v=None, exc_v=None, call_dt_s=0.0):
-                st_i = _extract_err_status(code_v, exc_v)
+                st_i = _extract_sdk_http_status(code_v=code_v, exc_v=exc_v)
                 low_msg = str(exc_v or code_v or "").lower()
-                if (
-                    st_i == 429
-                    or "429" in low_msg
-                    or "too_many_requests" in low_msg
-                    or "too many requests" in low_msg
+                if st_i == 429 or bool(
+                    re.search(
+                        r"(?<![a-z0-9])429(?![a-z0-9])|too[_\s]+many[_\s]+requests",
+                        low_msg,
+                    )
                 ):
                     self._rate_limit_until = max(
-                        self._rate_limit_until, time.time() + 2.5
+                        float(getattr(self, "_rate_limit_until", 0.0) or 0.0),
+                        time.time() + 2.5,
                     )
                     return True
                 if st_i in (401, 403):
@@ -20686,6 +20989,11 @@ class WebullAdapter:
 
                 last_fail_code = ep_code
                 last_fail_exc = ep_exc
+                ep_fail_trail.append(
+                    _format_safe_sdk_order_err(
+                        exc_v=ep_exc, code_v=ep_code, ep_name=ep_name
+                    )
+                )
                 if _should_abort_wb_cascade(
                     code_v=ep_code, exc_v=ep_exc, call_dt_s=ep_dt_s
                 ):
@@ -20705,12 +21013,10 @@ class WebullAdapter:
                             (acct_before, gen_before)
                         ] = (time.monotonic(), dt_f_ms)
                 fail_why = (
-                    type(last_fail_exc).__name__
-                    if last_fail_exc is not None
-                    else (
-                        f"HTTP {last_fail_code}"
-                        if last_fail_code is not None
-                        else "non-200/incomplete response"
+                    " > ".join(ep_fail_trail)
+                    if ep_fail_trail
+                    else _format_safe_sdk_order_err(
+                        exc_v=last_fail_exc, code_v=last_fail_code
                     )
                 )
                 log_event(
@@ -20764,9 +21070,15 @@ class WebullAdapter:
                         self._orders_window_fail_ts[
                             (acct_before, gen_before)
                         ] = (time.monotonic(), dt_exc_ms)
+                exc_tok = _format_safe_sdk_order_err(exc_v=e)
+                exc_why = (
+                    f"{' > '.join(ep_fail_trail)} > {exc_tok}"
+                    if ep_fail_trail
+                    else exc_tok
+                )
                 log_event(
                     "WARN",
-                    f"Webull order_history failed in {dt_exc_ms:.0f}ms ({type(e).__name__}).",
+                    f"Webull order_history failed in {dt_exc_ms:.0f}ms ({exc_why}).",
                 )
             return None
         finally:
@@ -25366,7 +25678,10 @@ def _get_feed_health_state(now_mono=None, now_wall=None, advance_streak=False):
             "tooltip_fg": "#fca5a5",
         }
 
-    if api_disconnect_alerted or consecutive_api_failures >= 2:
+    auth_grace_2 = _is_transient_auth_grace_active()
+    if api_disconnect_alerted or (
+        consecutive_api_failures >= 2 and not auth_grace_2
+    ):
         att_n = max(2, int(consecutive_api_failures))
         age_t = _format_feed_age_short(poll_age)
         sync_sfx = f" (last sync {age_t} ago)" if age_t else ""
@@ -25386,7 +25701,12 @@ def _get_feed_health_state(now_mono=None, now_wall=None, advance_streak=False):
         }
 
     if _feed_wake_resync_until_fresh or not has_match:
-        if consecutive_api_failures == 1:
+        if consecutive_api_failures == 1 or auth_grace_2:
+            hic_lbl = (
+                "Auth/Gateway Hiccup — Retrying API (Attempt #2)"
+                if auth_grace_2
+                else "Connection Hiccup — Retrying API (Attempt #1)"
+            )
             return {
                 "state": "AMBER",
                 "led_hex": "#f59e0b",
@@ -25396,7 +25716,7 @@ def _get_feed_health_state(now_mono=None, now_wall=None, advance_streak=False):
                 "is_stalled": False,
                 "hb_age": hb_age,
                 "tooltip_line": (
-                    f"● Connection Hiccup — Retrying API (Attempt #1)  "
+                    f"● {hic_lbl}  "
                     f"·  Poll: {int(round(cur_poll_s))}s"
                 ),
                 "tooltip_fg": "#fde68a",
@@ -25425,7 +25745,12 @@ def _get_feed_health_state(now_mono=None, now_wall=None, advance_streak=False):
     if poll_age <= green_limit:
         if advance_streak:
             _feed_degrade_streak = 0
-        if consecutive_api_failures == 1:
+        if consecutive_api_failures == 1 or auth_grace_2:
+            hic_tag = (
+                "Auth/Gateway Hiccup (Retry #2)"
+                if auth_grace_2
+                else "Connection Hiccup (Retry #1)"
+            )
             return {
                 "state": "AMBER",
                 "led_hex": "#f59e0b",
@@ -25435,7 +25760,7 @@ def _get_feed_health_state(now_mono=None, now_wall=None, advance_streak=False):
                 "is_stalled": False,
                 "hb_age": hb_age,
                 "tooltip_line": (
-                    f"● Connection Hiccup (Retry #1)  ·  last live sync {age_disp} ago  "
+                    f"● {hic_tag}  ·  last live sync {age_disp} ago  "
                     f"·  Poll: {int(round(cur_poll_s))}s"
                 ),
                 "tooltip_fg": "#fde68a",
@@ -25488,9 +25813,13 @@ def _get_feed_health_state(now_mono=None, now_wall=None, advance_streak=False):
             "is_stalled": False,
             "hb_age": hb_age,
             "tooltip_line": (
-                f"● Feed Aging (Retry #1)  ·  last live sync {age_disp} ago  ·  Poll: {int(round(cur_poll_s))}s"
-                if consecutive_api_failures == 1
-                else f"● Feed Aging  ·  last live sync {age_disp} ago  ·  Poll: {int(round(cur_poll_s))}s"
+                f"● Feed Aging (Auth Retry #2)  ·  last live sync {age_disp} ago  ·  Poll: {int(round(cur_poll_s))}s"
+                if auth_grace_2
+                else (
+                    f"● Feed Aging (Retry #1)  ·  last live sync {age_disp} ago  ·  Poll: {int(round(cur_poll_s))}s"
+                    if consecutive_api_failures == 1
+                    else f"● Feed Aging  ·  last live sync {age_disp} ago  ·  Poll: {int(round(cur_poll_s))}s"
+                )
             ),
             "tooltip_fg": "#fde68a",
         }
@@ -25545,7 +25874,9 @@ def _apply_hud_status_pill_state(ui_button, advance_streak=False):
                 cfg_kw["led_hex"] = fh["led_hex"]
                 cfg_kw["led_style"] = fh["led_style"]
             ui_button.config(**cfg_kw)
-        elif consecutive_api_failures >= 2 or api_disconnect_alerted:
+        elif api_disconnect_alerted or (
+            consecutive_api_failures >= 2 and not _is_transient_auth_grace_active()
+        ):
             att = max(2, int(consecutive_api_failures))
             age_sfx = f" · {fh['age_tag']}" if fh["age_tag"] else ""
             re_pfx = str(_disc_active_reason_prefix or "CONNECTION LOST — AUTO-RECONNECTING").strip()
@@ -25575,6 +25906,24 @@ def _apply_hud_status_pill_state(ui_button, advance_streak=False):
                 )
             cfg_kw = {
                 "text": re_txt,
+                "bg": "#78350f",
+                "fg": "#fde68a",
+                "disabledforeground": "#fde68a",
+                "state": "disabled",
+            }
+            if led_on:
+                cfg_kw["led_hex"] = fh["led_hex"]
+                cfg_kw["led_style"] = fh["led_style"]
+            ui_button.config(**cfg_kw)
+        elif _is_transient_auth_grace_active():
+            age_sfx = f" · {fh['age_tag']}" if fh["age_tag"] else ""
+            r2_txt = (
+                f"⚠️ AUTH RETRY (#2){age_sfx}"
+                if compact_now
+                else f"⚠️ AUTH/GATEWAY HICCUP — RETRYING API (ATTEMPT #2){age_sfx}..."
+            )
+            cfg_kw = {
+                "text": r2_txt,
                 "bg": "#78350f",
                 "fg": "#fde68a",
                 "disabledforeground": "#fde68a",
@@ -37761,7 +38110,9 @@ def _maybe_expire_disconnect_flap_quiet(now_mono=None):
         _disc_flap_unstable_announced = False
 
 
-def _evaluate_disconnect_flap_start(is_tok_exp, is_hard_keys, v_msg, now_mono=None):
+def _evaluate_disconnect_flap_start(
+    is_tok_exp, is_hard_keys, v_msg, now_mono=None, attempt=1
+):
     """Records a new outage episode in the 60s sliding flap window and returns
     whether initial disconnect speech should play immediately or be suppressed
     until the outage proves sustained (att >= 3)."""
@@ -37786,7 +38137,10 @@ def _evaluate_disconnect_flap_start(is_tok_exp, is_hard_keys, v_msg, now_mono=No
                 )
                 speak_async("Broker connection is unstable. I'm watching it.")
     suppress_audio = bool(
-        _disc_flap_quiet_active and not is_tok_exp and not is_hard_keys
+        _disc_flap_quiet_active
+        and not is_tok_exp
+        and not is_hard_keys
+        and int(attempt) < 3
     )
     _disc_audio_suppressed_for_outage = suppress_audio
     _disc_audio_announced = not suppress_audio
@@ -37852,9 +38206,11 @@ def _handle_disconnect_recovery(recovered_attempts, was_alerted, mute_btn, now_m
                 cooldown_s=20.0,
             )
     else:
+        retry_cnt = max(1, int(recovered_attempts))
+        retry_lbl = "1 retry" if retry_cnt == 1 else f"{retry_cnt} retries"
         log_event(
             "SESSION",
-            "Broker API poll recovered after 1 retry.",
+            f"Broker API poll recovered after {retry_lbl}.",
         )
         if not alarm_active and not cooldown_active and mute_btn is not None:
             mute_btn.after(
@@ -40793,24 +41149,52 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     is_wb_auth_err = is_webull_poll and (
                         auth_kind == "auth_transient"
                     )
-                    if consecutive_api_failures == 1 and not is_tok_exp:
+                    is_auth_grace_2 = (
+                        not is_tok_exp
+                        and auth_kind == "auth_transient"
+                        and consecutive_api_failures == 2
+                        and _consecutive_auth_failures == 2
+                    )
+                    if (
+                        consecutive_api_failures == 1 and not is_tok_exp
+                    ) or is_auth_grace_2:
+                        att_g = consecutive_api_failures
                         if is_wb_auth_err:
-                            log_event(
-                                "WARN",
-                                f"Broker API poll failed (Attempt #1: {_clip_log_detail(raw_err, 140)}) — "
-                                f"retrying automatically...",
-                            )
+                            if hasattr(poll_ad, "_flush_wb_http_session"):
+                                try:
+                                    poll_ad._flush_wb_http_session()
+                                except Exception:
+                                    pass
+                            if att_g == 2:
+                                log_event(
+                                    "WARN",
+                                    f"Broker API auth/gateway hiccup (Attempt #2: {_clip_log_detail(raw_err, 140)}) — "
+                                    f"retrying automatically...",
+                                )
+                            else:
+                                log_event(
+                                    "WARN",
+                                    f"Broker API poll failed (Attempt #1: {_clip_log_detail(raw_err, 140)}) — "
+                                    f"retrying automatically...",
+                                )
                         else:
                             if hasattr(poll_ad, "reconnect_session"):
                                 try:
                                     poll_ad.reconnect_session()
                                 except Exception:
                                     pass
-                            log_event(
-                                "WARN",
-                                f"Broker API poll failed (Attempt #1: {_clip_log_detail(raw_err, 140)}) — "
-                                f"refreshed HTTP session & retrying automatically...",
-                            )
+                            if att_g == 2:
+                                log_event(
+                                    "WARN",
+                                    f"Broker API auth/gateway hiccup (Attempt #2: {_clip_log_detail(raw_err, 140)}) — "
+                                    f"refreshed HTTP session & retrying automatically...",
+                                )
+                            else:
+                                log_event(
+                                    "WARN",
+                                    f"Broker API poll failed (Attempt #1: {_clip_log_detail(raw_err, 140)}) — "
+                                    f"refreshed HTTP session & retrying automatically...",
+                                )
                         if not alarm_active and not cooldown_active:
                             if getattr(mute_btn, "_show_status_led", False):
                                 mute_btn.after(
@@ -40820,14 +41204,21 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                     ),
                                 )
                             else:
-                                retry_1_txt = (
-                                    "⚠️ RETRYING API (#1)..."
-                                    if is_compact_hud()
-                                    else "⚠️ CONNECTION HICCUP — RETRYING BROKER API (ATTEMPT #1)..."
-                                )
+                                if att_g == 2:
+                                    retry_g_txt = (
+                                        "⚠️ AUTH RETRY (#2)..."
+                                        if is_compact_hud()
+                                        else "⚠️ AUTH/GATEWAY HICCUP — RETRYING API (ATTEMPT #2)..."
+                                    )
+                                else:
+                                    retry_g_txt = (
+                                        "⚠️ RETRYING API (#1)..."
+                                        if is_compact_hud()
+                                        else "⚠️ CONNECTION HICCUP — RETRYING BROKER API (ATTEMPT #1)..."
+                                    )
                                 mute_btn.after(
                                     0,
-                                    lambda t=retry_1_txt: mute_btn.config(
+                                    lambda t=retry_g_txt: mute_btn.config(
                                         text=t,
                                         bg="#78350f",
                                         fg="#fde68a",
@@ -40847,6 +41238,11 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             if should_reinit_wb or should_reinit_std:
                                 try:
                                     poll_ad.reconnect_session()
+                                except Exception:
+                                    pass
+                            elif hasattr(poll_ad, "_flush_wb_http_session"):
+                                try:
+                                    poll_ad._flush_wb_http_session()
                                 except Exception:
                                     pass
                         (
@@ -40887,7 +41283,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                 f"Auto-reconnecting (Attempt #{att})...",
                             )
                             _evaluate_disconnect_flap_start(
-                                is_tok_exp, is_hard_keys, v_msg
+                                is_tok_exp, is_hard_keys, v_msg, attempt=att
                             )
                             if not _is_disconnect_audio_suppressed():
                                 enqueue_mobile_push(
@@ -69760,15 +70156,29 @@ def attach_hud_mute_tooltip(widget, hud_win):
                     getattr(active_adapter, "last_error", "")
                     or "Network / socket timeout"
                 )[:70]
-                conn_txt = (
-                    f"CONNECTION LOST: Auto-reconnecting (Attempt #{max(1, consecutive_api_failures)})  ·  "
-                    f"Last Error: {err_snip}"
+                tip_grace_2 = _is_transient_auth_grace_active()
+                conn_lead = (
+                    "AUTH/GATEWAY HICCUP: Retrying API (Attempt #2)"
+                    if tip_grace_2
+                    else (
+                        "CONNECTION HICCUP: Retrying API (Attempt #1)"
+                        if (consecutive_api_failures == 1 and not api_disconnect_alerted)
+                        else f"CONNECTION LOST: Auto-reconnecting (Attempt #{max(1, consecutive_api_failures)})"
+                    )
                 )
+                conn_txt = f"{conn_lead}  ·  Last Error: {err_snip}"
                 tk.Label(
                     inner,
                     text=conn_txt,
                     font=("Segoe UI", 10, "bold"),
-                    fg="#fca5a5" if consecutive_api_failures >= 2 else "#fde68a",
+                    fg=(
+                        "#fca5a5"
+                        if (
+                            api_disconnect_alerted
+                            or (consecutive_api_failures >= 2 and not tip_grace_2)
+                        )
+                        else "#fde68a"
+                    ),
                     bg="#0f1722",
                     justify="left",
                     anchor="w",
