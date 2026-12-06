@@ -5,7 +5,7 @@ Not financial advice; no guarantee of loss prevention; not affiliated with Schwa
 See LICENSE.txt for full terms, limitation of liability, and indemnification.
 """
 
-APP_VERSION = "0.9.98"
+APP_VERSION = "0.9.99"
 
 import os
 import io
@@ -39,6 +39,7 @@ import ctypes
 import time
 import atexit
 import queue
+import random
 import secrets
 import tempfile
 import builtins
@@ -1116,7 +1117,7 @@ class NeonBarCanvas(tk.Canvas):
 
 
 _ASTRAL_EMOJI_RUN_RE = re.compile(
-    r"((?:[\U0001F000-\U0001FAFF]\uFE0F?|\u26A0\uFE0F|\u2728\uFE0F?)+)"
+    r"((?:[\U0001F000-\U0001FAFF]\uFE0F?|\u26A0\uFE0F|\u26A1\uFE0F?|\u2728\uFE0F?)+)"
 )
 _FONT_MEASURE_INT_CACHE = {}
 
@@ -1125,7 +1126,7 @@ def _has_astral_emoji(text):
     if not text:
         return False
     s = str(text)
-    if "\u26a0\ufe0f" in s or "\u2728" in s:
+    if "\u26a0\ufe0f" in s or "\u26a1" in s or "\u2728" in s:
         return True
     for ch in s:
         o = ord(ch)
@@ -1491,7 +1492,7 @@ class AlignedEmojiLabel(tk.Canvas):
 
 def _make_emoji_header_label(parent, **kwargs):
     """Factory for single-line modal/banner headers: returns AlignedEmojiLabel
-    only when text contains U+1F000..U+1FAFF / ⚠️ / ✨ and has no wraplength,
+    only when text contains U+1F000..U+1FAFF / ⚠️ / ⚡ / ✨ and has no wraplength,
     otherwise returns a standard tk.Label."""
     if "wraplength" not in kwargs and _has_astral_emoji(kwargs.get("text", "")):
         return AlignedEmojiLabel(parent, **kwargs)
@@ -3678,6 +3679,7 @@ DEFAULT_CONFIG = {
     "enable_voice_cues": True,
     "tts_voice": "Zira",
     "enable_upside_chime": True,
+    "enable_lockout_sting": False,
     "hud_columns": [
         "realized_pnl",
         "open_pnl",
@@ -3813,19 +3815,25 @@ def _clamp_max_trades_per_day(val, default=5):
 
 
 def parse_et_time_to_minutes(raw_val, default_mins=None):
-    """Parses an Eastern Time string (`'09:30'`, `'9:30'`, `'9:30 AM'`,
-    `'15:55'`, `'3:55 PM'`, `'1130'`) into minutes since midnight (`0..1439`).
-    Never raises; returns `default_mins` on invalid input."""
-    if raw_val is None or isinstance(raw_val, bool):
+    """Parses an Eastern Time string (`'09:30'`, `'9:30'`, `'7a'`, `'12p'`,
+    `'9:30 AM'`, `'15:55'`, `'3:55 PM'`, `'1130'`, `'7'`, `'16'`) into minutes
+    since midnight (`0..1439`). Never raises; returns `default_mins` on invalid
+    input."""
+    if raw_val is None or isinstance(raw_val, (bool, float)):
         return default_mins
-    s = str(raw_val).strip().upper()
+    try:
+        s = str(raw_val).strip().upper()
+    except Exception:
+        return default_mins
     if not s:
         return default_mins
-    s = re.sub(r"\s*ET$", "", s).strip()
+    s = re.sub(r"(?:\s+|(?<=[\d.])|(?<=[AP]M))(?:ET|EST|EDT)$", "", s).strip()
+    if not s:
+        return default_mins
     ampm = ""
-    m_ap = re.search(r"(AM|PM|A|P)$", s)
+    m_ap = re.search(r"(?:A\.?\s*M\.?|P\.?\s*M\.?|A\.?|P\.?)$", s)
     if m_ap:
-        tok = m_ap.group(1)
+        tok = m_ap.group(0)
         ampm = "AM" if tok.startswith("A") else "PM"
         s = s[: m_ap.start()].strip()
     if ":" in s:
@@ -3833,11 +3841,23 @@ def parse_et_time_to_minutes(raw_val, default_mins=None):
         if len(parts) != 2:
             return default_mins
         h_s, m_s = parts[0].strip(), parts[1].strip()
-    elif s.isdigit() and len(s) in (3, 4):
-        h_s, m_s = s[:-2], s[-2:]
+        if not (
+            h_s.isascii()
+            and h_s.isdigit()
+            and 1 <= len(h_s) <= 2
+            and m_s.isascii()
+            and m_s.isdigit()
+            and len(m_s) == 2
+        ):
+            return default_mins
+    elif s.isascii() and s.isdigit():
+        if len(s) in (1, 2):
+            h_s, m_s = s, "00"
+        elif len(s) in (3, 4):
+            h_s, m_s = s[:-2], s[-2:]
+        else:
+            return default_mins
     else:
-        return default_mins
-    if not (h_s.isdigit() and m_s.isdigit()):
         return default_mins
     hh, mm = int(h_s), int(m_s)
     if mm < 0 or mm > 59:
@@ -4288,6 +4308,7 @@ pending_scale_out_tol = 0.0
 recent_loss_timestamps = []
 triggered_alarms = {}
 pending_halt_breach = None
+_pre_lock_verify_state = None
 active_non_breach_halted_syms = []
 _notified_non_breach_halt_syms = set()
 ALARM_COOLDOWN_SEC = 180
@@ -4394,11 +4415,15 @@ def maybe_warm_schwab_cancel_memo_async(ad, expected_epoch=None):
             j_w = resp_w.json()
             if (
                 not isinstance(j_w, list)
-                or len(j_w) >= SCHWAB_ORDERS_DEFAULT_MAX_RESULTS
                 or _is_schwab_cancel_memo_warm_blocked(ad)
                 or (expected_epoch is not None and get_adapter_epoch() != expected_epoch)
                 or str(getattr(ad, "account_id", "") or "").strip() != acct_id
             ):
+                return
+            if len(j_w) >= SCHWAB_ORDERS_DEFAULT_MAX_RESULTS:
+                with ad._cache_lock:
+                    ad._cancel_cold_memo.pop(acct_id, None)
+                    ad._cancel_memo_last_reason[acct_id] = "truncated"
                 return
             ad._record_cancel_cold_memo_from_120h(acct_id, j_w, obs_utc)
         except Exception as bg_e:
@@ -4676,6 +4701,7 @@ def _bump_adapter_epoch():
     global _feed_wake_resync_until_fresh, _last_live_hud_snapshot
     global _pending_postlaunch_auth, pending_baseline_revert, pending_baseline_revert_done_today
     global _manual_reanchor_pending, _pending_flat_recap, _presync_rearm_token
+    global _pre_lock_verify_state
     with _postlaunch_auth_lock:
         _pending_postlaunch_auth = None
     pending_baseline_revert = None
@@ -4683,6 +4709,7 @@ def _bump_adapter_epoch():
     _manual_reanchor_pending = False
     _pending_flat_recap = None
     _presync_rearm_token = None
+    _pre_lock_verify_state = None
     _reset_session_pacing_runtime_state(arm_launch_seed=False)
     with _adapter_epoch_lock:
         _adapter_epoch += 1
@@ -4979,7 +5006,7 @@ def _classify_preview_order_result(
         r"\1[REDACTED]\2",
         clean_body,
     )
-    snip = (clean_body or raw_code or f"HTTP {status_int}")[:120]
+    snip = _clip_log_detail(clean_body or raw_code or f"HTTP {status_int}", 120)
 
     blocked_keywords = (
         "read-only",
@@ -5032,6 +5059,27 @@ def _classify_preview_order_result(
         return (
             "VERIFIED",
             "Order preview endpoint accepted 1-share SPY @ $1.00 probe (HTTP 200).",
+        )
+
+    oauth_exp_codes = [
+        c for c in ("unsupported_token_type", "invalid_grant") if c in combined
+    ]
+    has_invalid_client = "invalid_client" in combined
+    if oauth_exp_codes or (
+        has_invalid_client and ("refresh" in combined or "token" in combined)
+    ):
+        matched_codes = list(oauth_exp_codes)
+        if has_invalid_client and "invalid_client" not in matched_codes:
+            matched_codes.append("invalid_client")
+        codes_str = ", ".join(matched_codes)
+        return (
+            "UNCONFIRMED",
+            f"OAuth sign-in expired ({codes_str}) — renew your 7-day token and retry.",
+        )
+    if has_invalid_client:
+        return (
+            "UNCONFIRMED",
+            "OAuth session/credentials rejected (invalid_client) — try renewing your 7-day token first, or verify your App Key/Secret and Ready-for-Use status.",
         )
 
     if any(k in combined for k in blocked_keywords):
@@ -8937,6 +8985,7 @@ def format_config_summary(cfg):
         f"Vol={_clamp_alarm_volume_pct(cfg.get('alarm_volume_pct', DEFAULT_ALARM_VOLUME_PCT))}% | "
         f"Voice={'ON' if cfg.get('enable_voice_cues', True) else 'OFF'} | "
         f"UpChime={'ON' if cfg.get('enable_upside_chime', True) else 'OFF'} | "
+        f"Sting={'ON' if cfg.get('enable_lockout_sting', False) else 'OFF'} | "
         f"Push={push_str} | "
         f"ResetSwitch={'ON' if cfg.get('reset_at_925', True) else 'OFF'} | "
         f"IgnorePrePos={'ON' if cfg.get('ignore_preexisting_positions', True) else 'OFF'} | "
@@ -14459,6 +14508,81 @@ def should_revert_pf_status_notice(
     return (False, False)
 
 
+def _resolve_preflight_in_trade_transition(
+    was_only_in_trade,
+    now_only_in_trade,
+    was_open_trade,
+    now_open_trade,
+    comm_now,
+    now_tilt_locked,
+    has_active_notice=False,
+):
+    """Pure helper returning (log_msg, status_txt, status_fg) for Pre-Flight
+    in-trade / position-verification tamper-lock transitions while respecting
+    `Commit Today`, active Tilt Streaks, and unverified flat refreshes."""
+    if not was_open_trade and now_open_trade:
+        if comm_now:
+            return (
+                "Active daytrade opened while Settings window was open (Rulebook already locked by Commit Today).",
+                "🔒 In Trade (Commit Today): Risk & Rulebook cards (1, 2, 4, 5) remain locked. HUD Columns, Logs & Audio remain editable.",
+                "#fbbf24",
+            )
+        return (
+            "Settings auto-locked: new daytrade opened while Settings window was open.",
+            "🔒 In Trade: Risk & Rulebook cards (1, 2, 4, 5) are locked. HUD Columns, Logs & Audio remain editable.",
+            "#fbbf24",
+        )
+    if was_open_trade and not now_open_trade:
+        if now_only_in_trade:
+            if not comm_now and not has_active_notice:
+                return (
+                    None,
+                    "🔒 Verifying live positions — Risk & Rulebook cards locked until flat check completes.",
+                    "#fbbf24",
+                )
+            return (None, None, None)
+        if comm_now:
+            return (
+                "Active daytrade closed flat while Settings window was open (Rulebook remains locked by Commit Today).",
+                "🔒 Position closed flat — Risk & Rulebook remain locked by Commit Today.",
+                "#7dd3fc",
+            )
+        if now_tilt_locked:
+            return (
+                "Settings auto-unlocked: active daytrade closed flat while Settings window was open (Tilt Streak lock remains active).",
+                "✓ Position closed (100% flat) — Risk & Rulebook unlocked (Tilt Stop remains locked on active streak).",
+                "#58d68d",
+            )
+        return (
+            "Settings auto-unlocked: active daytrade closed flat while Settings window was open.",
+            "✓ Position closed (100% flat) — Risk & Rulebook settings unlocked.",
+            "#58d68d",
+        )
+    if not was_only_in_trade and now_only_in_trade and not now_open_trade:
+        if not comm_now and not has_active_notice:
+            return (
+                None,
+                "🔒 Verifying live positions — Risk & Rulebook cards locked until flat check completes.",
+                "#fbbf24",
+            )
+        return (None, None, None)
+    if was_only_in_trade and not now_only_in_trade and not was_open_trade:
+        if not comm_now and not has_active_notice:
+            if now_tilt_locked:
+                return (
+                    None,
+                    "✓ Live positions verified (100% flat) — Risk & Rulebook unlocked (Tilt Stop remains locked on active streak).",
+                    "#58d68d",
+                )
+            return (
+                None,
+                "✓ Live positions verified (100% flat) — Risk & Rulebook settings unlocked.",
+                "#58d68d",
+            )
+        return (None, None, None)
+    return (None, None, None)
+
+
 def _resolve_failed_bg_sync_ui_state(
     broker_name, token_hard_expired, had_saved_baseline
 ):
@@ -15344,6 +15468,7 @@ class SchwabAdapter:
         self._cancel_cold_memo = {}
         self._cancel_memo_warm_inflight = False
         self._cancel_memo_last_attempt_ts = {}
+        self._cancel_memo_last_reason = {}
         self._trade_perm_cache = {}
         self.last_error = ""
 
@@ -15397,6 +15522,8 @@ class SchwabAdapter:
             self._cancel_memo_warm_inflight = False
         if not isinstance(getattr(self, "_cancel_memo_last_attempt_ts", None), dict):
             self._cancel_memo_last_attempt_ts = {}
+        if not isinstance(getattr(self, "_cancel_memo_last_reason", None), dict):
+            self._cancel_memo_last_reason = {}
 
     def invalidate_cached_snapshots(self):
         self._ensure_orders_cache_infra()
@@ -15477,17 +15604,18 @@ class SchwabAdapter:
         """Runs a non-destructive 1-share DAY Limit BUY of SPY @ $1.00 preview
         probe via client.preview_order() and returns a 3-state tuple:
         ('VERIFIED' | 'BLOCKED' | 'UNCONFIRMED', detail_str)."""
-        if not self.account_id or self.client is None or not hasattr(self.client, "preview_order"):
+        acct = self.account_id
+        if not acct or self.client is None or not hasattr(self.client, "preview_order"):
             return ("UNCONFIRMED", "Broker client or preview_order endpoint unavailable.")
         if not force:
-            entry = self._trade_perm_cache.get(self.account_id)
+            entry = self._trade_perm_cache.get(acct)
             if isinstance(entry, tuple) and len(entry) >= 2:
                 if (
                     len(entry) >= 3
                     and entry[0] != "VERIFIED"
                     and (time.time() - float(entry[2])) > 120.0
                 ):
-                    self._trade_perm_cache.pop(self.account_id, None)
+                    self._trade_perm_cache.pop(acct, None)
                 else:
                     return entry[0], entry[1]
         order_spec = {
@@ -15506,17 +15634,17 @@ class SchwabAdapter:
         }
         try:
             try:
-                resp = self.client.preview_order(self.account_id, order_spec)
+                resp = self.client.preview_order(acct, order_spec)
             except Exception as inner_e:
                 if (
                     "token_invalid" in str(inner_e).lower()
                     and self.reconnect_session()
                 ):
-                    resp = self.client.preview_order(self.account_id, order_spec)
+                    resp = self.client.preview_order(acct, order_spec)
                 else:
                     raise
             if getattr(resp, "status_code", None) == 401 and self.reconnect_session():
-                resp = self.client.preview_order(self.account_id, order_spec)
+                resp = self.client.preview_order(acct, order_spec)
             code = getattr(resp, "status_code", None)
             txt = ""
             try:
@@ -15535,10 +15663,10 @@ class SchwabAdapter:
             state, detail = _classify_preview_order_result(
                 http_status=None, body_text=str(e)
             )
-        self._trade_perm_cache[self.account_id] = (state, detail, time.time())
+        self._trade_perm_cache[acct] = (state, detail, time.time())
         log_event(
             "SESSION",
-            f"Schwab Trade API permission preview check: {state} ({detail[:100]})",
+            f"Schwab Trade API permission preview check: {state} ({_clip_log_detail(detail, 200)})",
         )
         return state, detail
 
@@ -15608,6 +15736,7 @@ class SchwabAdapter:
                 check=False
             )
             from schwab.auth import client_from_manual_flow, client_from_token_file
+        self._trade_perm_cache.clear()
         try:
             if os.path.exists(SCHWAB_TOKEN_PATH):
                 rem_hrs = get_schwab_token_remaining_hours()
@@ -16165,57 +16294,118 @@ class SchwabAdapter:
 
     @classmethod
     def _order_tree_has_replace_status(cls, order_dict):
-        """Returns True if `order_dict` or any child carries `REPLACED` /
-        `PENDING_REPLACE`, where a replacement order may carry a newer ID."""
+        """Returns True if `order_dict` or any child/replacement node carries
+        `REPLACED` / `PENDING_REPLACE`, where a replacement order may carry a
+        newer ID."""
         if not isinstance(order_dict, dict):
             return True
         st = str(order_dict.get("status") or "").strip().upper()
         if st in _SCHWAB_REPLACE_HAZARD_STATUSES:
             return True
-        children = order_dict.get("childOrderStrategies")
-        if isinstance(children, list):
-            for ch in children:
+        for col_key in ("childOrderStrategies", "replacingOrderCollection"):
+            col_val = order_dict.get(col_key)
+            if col_val is None:
+                continue
+            if not isinstance(col_val, list):
+                return True
+            for ch in col_val:
                 if cls._order_tree_has_replace_status(ch):
                     return True
         return False
 
+    @classmethod
+    def _is_order_tree_cold_for_memo(cls, order_dict, replace_cutoff_ep):
+        """Returns `(is_cold, fail_reason)` for 120h cold-memo building only.
+        Accepts strictly terminal statuses plus historical `REPLACED` nodes whose
+        explicit `closeTime` is valid (`> 0.0`) and `<= replace_cutoff_ep`
+        (`split_utc - 60s`), recursing both `childOrderStrategies` and
+        `replacingOrderCollection`.
+        Fails closed on `PENDING_REPLACE`, missing/recent `REPLACED` closeTime,
+        or malformed child/replacement entries."""
+        if not isinstance(order_dict, dict):
+            return False, "invalid_node"
+        st = str(order_dict.get("status") or "").strip().upper()
+        if st == "PENDING_REPLACE":
+            return False, "pending_replace"
+        if st == "REPLACED":
+            close_ep = cls._order_ts_to_epoch(order_dict.get("closeTime"))
+            if close_ep <= 0.0:
+                return False, "replaced_no_closetime"
+            if close_ep > float(replace_cutoff_ep):
+                return False, "replaced_recent"
+        elif st not in _SCHWAB_STRICT_TERMINAL_STATUSES:
+            return False, ""
+        for col_key in ("childOrderStrategies", "replacingOrderCollection"):
+            col_val = order_dict.get(col_key)
+            if col_val is None:
+                continue
+            if not isinstance(col_val, list):
+                return False, "invalid_node"
+            for ch in col_val:
+                ch_cold, ch_why = cls._is_order_tree_cold_for_memo(
+                    ch, replace_cutoff_ep
+                )
+                if not ch_cold:
+                    return False, ch_why
+        return True, ""
+
     def _record_cancel_cold_memo_from_120h(self, acct_id, orders_list, obs_utc):
         """Builds/updates `_cancel_cold_memo[acct_id]` from an untruncated 120h
         unfiltered order list. Orders entered before `split_utc = obs_utc - 5m`
-        whose entire tree is strictly terminal can never become active again;
-        if <= 3 pre-split non-terminal orders exist (with valid orderIds and no
-        replace-hazard status), stores them for fast `get_order` re-verification."""
+        whose entire tree is cold (`_is_order_tree_cold_for_memo`) can never
+        become active again; if <= 3 pre-split non-cold orders exist (with valid
+        orderIds and no replace-hazard status), stores them for fast `get_order`
+        re-verification."""
         self._ensure_orders_cache_infra()
         acct_s = str(acct_id or "").strip()
-        if (
-            not acct_s
-            or not isinstance(orders_list, list)
-            or len(orders_list) >= SCHWAB_ORDERS_DEFAULT_MAX_RESULTS
-        ):
+        if not acct_s or not isinstance(orders_list, list):
+            if acct_s:
+                with self._cache_lock:
+                    self._cancel_cold_memo.pop(acct_s, None)
+                    self._cancel_memo_last_reason[acct_s] = "invalid_input"
+            return False
+        if len(orders_list) >= SCHWAB_ORDERS_DEFAULT_MAX_RESULTS:
             with self._cache_lock:
                 self._cancel_cold_memo.pop(acct_s, None)
+                self._cancel_memo_last_reason[acct_s] = "truncated"
             return False
         split_utc = obs_utc - timedelta(minutes=5)
         split_ceil_ep = split_utc.timestamp() + 60.0
+        replace_cutoff_ep = split_utc.timestamp() - 60.0
         pre_split_live_oids = []
         for item_o in orders_list:
             if not isinstance(item_o, dict):
                 continue
-            if self._is_order_tree_strictly_terminal(item_o):
+            is_cold, cold_why = self._is_order_tree_cold_for_memo(
+                item_o, replace_cutoff_ep
+            )
+            if is_cold:
                 continue
             ent_ep = self._order_ts_to_epoch(item_o.get("enteredTime"))
             if ent_ep > split_ceil_ep:
                 continue
             oid_s = str(item_o.get("orderId") or "").strip()
             if not oid_s or self._order_tree_has_replace_status(item_o):
+                fail_why = (
+                    "missing_oid"
+                    if not oid_s
+                    else (cold_why or "replace_in_live_tree")
+                )
                 with self._cache_lock:
                     self._cancel_cold_memo.pop(acct_s, None)
+                    self._cancel_memo_last_reason[acct_s] = fail_why
+                return False
+            if cold_why:
+                with self._cache_lock:
+                    self._cancel_cold_memo.pop(acct_s, None)
+                    self._cancel_memo_last_reason[acct_s] = cold_why
                 return False
             if oid_s not in pre_split_live_oids:
                 pre_split_live_oids.append(oid_s)
         if len(pre_split_live_oids) > 3:
             with self._cache_lock:
                 self._cancel_cold_memo.pop(acct_s, None)
+                self._cancel_memo_last_reason[acct_s] = "too_many_live"
             return False
         with self._cache_lock:
             self._cancel_cold_memo[acct_s] = {
@@ -16223,6 +16413,7 @@ class SchwabAdapter:
                 "live_oids": tuple(pre_split_live_oids),
                 "mono_ts": time.monotonic(),
             }
+            self._cancel_memo_last_reason[acct_s] = "ok"
         return True
 
     def cancel_all_working_orders(
@@ -16310,22 +16501,31 @@ class SchwabAdapter:
         # Step 1: Fast cold-memo hot window `[split_utc - 10m .. now + 1h]` (+ `get_order`
         # verification on <= 3 pre-split live IDs), falling back automatically to full 120h.
         t1_0 = time.monotonic()
-        acct_s = str(acct_id)
+        acct_s = str(acct_id).strip()
         cand_memo = None
+        memo_miss_reason = ""
         with self._cache_lock:
             m_raw = self._cancel_cold_memo.get(acct_s)
-            if (
-                isinstance(m_raw, dict)
-                and isinstance(m_raw.get("split_utc"), datetime)
-                and (t1_0 - float(m_raw.get("mono_ts", 0.0) or 0.0))
-                <= SCHWAB_CANCEL_MEMO_TTL_SEC
-            ):
-                cand_memo = dict(m_raw)
+            if isinstance(m_raw, dict) and isinstance(m_raw.get("split_utc"), datetime):
+                if (
+                    t1_0 - float(m_raw.get("mono_ts", 0.0) or 0.0)
+                ) <= SCHWAB_CANCEL_MEMO_TTL_SEC:
+                    cand_memo = dict(m_raw)
+                else:
+                    memo_miss_reason = "expired"
+            else:
+                prev_why = str(self._cancel_memo_last_reason.get(acct_s) or "").strip()
+                memo_miss_reason = (
+                    prev_why if (prev_why and prev_why != "ok") else "not_warmed"
+                )
 
         if cand_memo is not None:
             m_live_oids = tuple(cand_memo.get("live_oids") or ())
             get_ord_fn = getattr(cl, "get_order", None)
-            if not m_live_oids or callable(get_ord_fn):
+            if m_live_oids and not callable(get_ord_fn):
+                memo_miss_reason = "no_get_order"
+            else:
+                hot_fail_why = "hot_fallback"
                 try:
                     hot_start = cand_memo["split_utc"] - timedelta(minutes=10)
                     r_hot = cl.get_orders_for_account(
@@ -16351,6 +16551,7 @@ class SchwabAdapter:
                                     continue
                                 r_mo = get_ord_fn(m_oid, acct_id)
                                 if getattr(r_mo, "status_code", None) != 200:
+                                    hot_fail_why = "hot_get_order_err"
                                     memo_ok = False
                                     break
                                 d_mo = r_mo.json()
@@ -16358,6 +16559,7 @@ class SchwabAdapter:
                                     not isinstance(d_mo, dict)
                                     or self._order_tree_has_replace_status(d_mo)
                                 ):
+                                    hot_fail_why = "hot_replace"
                                     memo_ok = False
                                     break
                                 memo_verified.append(d_mo)
@@ -16369,11 +16571,16 @@ class SchwabAdapter:
                                     raw_batches.append(memo_verified)
                                 step1_ok = True
                                 used_memo_hot = True
+                        elif isinstance(j_hot, list):
+                            hot_fail_why = "hot_truncated"
                 except Exception:
                     step1_ok = False
+                    hot_fail_why = "hot_exc"
                 if not step1_ok:
+                    memo_miss_reason = hot_fail_why
                     with self._cache_lock:
                         self._cancel_cold_memo.pop(acct_s, None)
+                        self._cancel_memo_last_reason[acct_s] = hot_fail_why
 
         if not step1_ok:
             try:
@@ -16392,10 +16599,9 @@ class SchwabAdapter:
                         s1_cnt = len(j1)
                         raw_batches.append(j1)
                         step1_ok = True
-                        if s1_cnt < SCHWAB_ORDERS_DEFAULT_MAX_RESULTS:
-                            self._record_cancel_cold_memo_from_120h(
-                                acct_s, j1, now_utc
-                            )
+                        self._record_cancel_cold_memo_from_120h(
+                            acct_s, j1, now_utc
+                        )
                 else:
                     last_http_err = getattr(resp1, "status_code", None)
             except Exception as e1:
@@ -16483,7 +16689,7 @@ class SchwabAdapter:
             memo_sfx = (
                 f"[memo_hot,rechecked={memo_rechecked_cnt}]"
                 if used_memo_hot
-                else ""
+                else (f"[memo_cold:{memo_miss_reason}]" if memo_miss_reason else "")
             )
             s3_perf = (
                 f" | 58d_STOP={s3_cnt} row(s) in {s3_ms:.0f}ms"
@@ -16548,27 +16754,35 @@ class SchwabAdapter:
                 st_s = str(item_o.get("status") or "").upper()
                 strat_s = str(item_o.get("orderStrategyType") or "").upper()
                 children = item_o.get("childOrderStrategies")
+                repl_children = item_o.get("replacingOrderCollection")
+                has_children = isinstance(children, list) and bool(children)
+                has_repl = isinstance(repl_children, list) and bool(repl_children)
                 if st_s in active_statuses and oid_s:
                     if oid_s in seen_active_oids:
                         continue
                     seen_active_oids.add(oid_s)
                     # Active parent/container has its own orderId; canceling it cascades to its children
                     candidates.append((item_o, oco_gid))
-                elif isinstance(children, list) and children:
+                elif has_children or has_repl:
                     if not oid_s:
                         ptr_i = id(item_o)
                         if ptr_i in seen_ptrs:
                             continue
                         seen_ptrs.add(ptr_i)
                     # Non-active parent container (e.g. FILLED OTOCA returned across separate
-                    # 58d_WORKING and 58d_STOP batches): always recurse into children so cross-batch
-                    # child legs are never skipped, while tagging shared `SC_OCO_<parent_oid>`.
-                    next_gid = (
-                        f"SC_OCO_{oid_s or id(item_o)}"
-                        if (strat_s == "OCO" or len(children) > 1 or bool(oid_s))
-                        else oco_gid
-                    )
-                    _collect_cancel_candidates(children, next_gid)
+                    # 58d_WORKING and 58d_STOP batches): synthesize shared `SC_OCO_<parent_oid>`
+                    # strictly for `childOrderStrategies`, NEVER for `replacingOrderCollection`
+                    # (replacement successors are not OCO-linked siblings that cascade-cancel
+                    # each other, so keep inherited `oco_gid` when recursing them).
+                    if has_children:
+                        next_gid = (
+                            f"SC_OCO_{oid_s or id(item_o)}"
+                            if (strat_s == "OCO" or len(children) > 1 or bool(oid_s))
+                            else oco_gid
+                        )
+                        _collect_cancel_candidates(children, next_gid)
+                    if has_repl:
+                        _collect_cancel_candidates(repl_children, oco_gid)
 
         for batch in raw_batches:
             _collect_cancel_candidates(batch, None)
@@ -17240,7 +17454,7 @@ class SchwabAdapter:
                 or first_poll_of_launch
                 or not _initial_positions_verified
             ):
-                c_f = c_c = c_w = c_o = 0
+                c_f = c_c = c_w = c_r = c_o = 0
                 for _ho in orders:
                     if not isinstance(_ho, dict):
                         continue
@@ -17251,15 +17465,18 @@ class SchwabAdapter:
                         c_c += 1
                     elif _hst == "WORKING":
                         c_w += 1
+                    elif _hst in ("REPLACED", "PENDING_REPLACE"):
+                        c_r += 1
                     else:
                         c_o += 1
                 caller_sfx = f":{caller_tag}" if caller_tag else ""
                 slice_sfx = f" across {n_slices} slices" if n_slices > 1 else ""
+                repl_sfx = f", REPLACED={c_r}" if c_r > 0 else ""
                 log_event(
                     "PERF",
                     f"Schwab get_orders_for_account({win_tag}{caller_sfx}) fetched "
                     f"{len(orders)} order(s){slice_sfx} ({resp_kb:.1f} KB) in {dt_ms:.0f}ms "
-                    f"[FILLED={c_f}, CANCELED={c_c}, WORKING={c_w}, OTHER={c_o}].",
+                    f"[FILLED={c_f}, CANCELED={c_c}, WORKING={c_w}{repl_sfx}, OTHER={c_o}].",
                 )
             if is_truncated:
                 log_event(
@@ -19452,6 +19669,8 @@ class WebullAdapter:
             self._cancel_memo_warm_inflight = False
         if not isinstance(getattr(self, "_cancel_memo_last_attempt_ts", None), dict):
             self._cancel_memo_last_attempt_ts = {}
+        if not isinstance(getattr(self, "_cancel_memo_last_reason", None), dict):
+            self._cancel_memo_last_reason = {}
 
     def invalidate_cached_snapshots(self):
         self._ensure_orders_cache_infra()
@@ -19702,17 +19921,18 @@ class WebullAdapter:
         probe via trade_client.order_v3.preview_order() (or order_v2) and
         returns a 3-state tuple:
         ('VERIFIED' | 'BLOCKED' | 'UNCONFIRMED', detail_str)."""
-        if not self.account_id or self.trade_client is None:
+        acct = self.account_id
+        if not acct or self.trade_client is None:
             return ("UNCONFIRMED", "Webull trade_client or account_id unavailable.")
         if not force:
-            entry = self._trade_perm_cache.get(self.account_id)
+            entry = self._trade_perm_cache.get(acct)
             if isinstance(entry, tuple) and len(entry) >= 2:
                 if (
                     len(entry) >= 3
                     and entry[0] != "VERIFIED"
                     and (time.time() - float(entry[2])) > 120.0
                 ):
-                    self._trade_perm_cache.pop(self.account_id, None)
+                    self._trade_perm_cache.pop(acct, None)
                 else:
                     return entry[0], entry[1]
         preview_item = {
@@ -19744,7 +19964,7 @@ class WebullAdapter:
                         )
 
                         req = PreviewOrderRequest()
-                        req.set_account_id(account_id=self.account_id)
+                        req.set_account_id(account_id=acct)
                         req.set_new_orders(new_orders=[preview_item])
                         req.add_header("category", "US_EQUITY")
                         r = self.api_client.get_response(req)
@@ -19759,13 +19979,13 @@ class WebullAdapter:
                         self.trade_client.order_v3, "preview_order"
                     ):
                         r = self.trade_client.order_v3.preview_order(
-                            self.account_id, [preview_item]
+                            acct, [preview_item]
                         )
                     elif hasattr(self.trade_client, "order_v2") and hasattr(
                         self.trade_client.order_v2, "preview_order"
                     ):
                         r = self.trade_client.order_v2.preview_order(
-                            self.account_id, [preview_item]
+                            acct, [preview_item]
                         )
                     else:
                         return ("_NO_METHOD_", None)
@@ -19839,10 +20059,10 @@ class WebullAdapter:
             state, detail = _classify_preview_order_result(
                 http_status=http_st, body_text=full_txt, error_code=err_cd
             )
-        self._trade_perm_cache[self.account_id] = (state, detail, time.time())
+        self._trade_perm_cache[acct] = (state, detail, time.time())
         log_event(
             "SESSION",
-            f"Webull Trade API permission preview check: {state} ({detail[:100]})",
+            f"Webull Trade API permission preview check: {state} ({_clip_log_detail(detail, 200)})",
         )
         return state, detail
 
@@ -19931,6 +20151,7 @@ class WebullAdapter:
             from webull.core.client import ApiClient
             from webull.trade.trade_client import TradeClient
         global _logged_webull_sdk_info
+        self._trade_perm_cache.clear()
         self._flush_wb_http_session()
         try:
             self.api_client = ApiClient(
@@ -26381,10 +26602,93 @@ def _get_feed_health_state(now_mono=None, now_wall=None, advance_streak=False):
     }
 
 
+def _get_active_pre_lock_verify_state(now_mono=None):
+    """Returns active `_pre_lock_verify_state` dict when epoch matches and
+    monotonic expiry backstop has not elapsed; otherwise None."""
+    st = _pre_lock_verify_state
+    if not isinstance(st, dict):
+        return None
+    if int(st.get("epoch", -1)) != get_adapter_epoch():
+        return None
+    cur_m = time.monotonic() if now_mono is None else float(now_mono)
+    if cur_m >= float(st.get("until_mono", 0.0) or 0.0):
+        return None
+    return st
+
+
+def _format_pre_lock_verify_pill(kind, compact_now=False):
+    """Returns `(text, bg, fg, rim, glow)` for the non-blocking HUD status pill
+    while a breach/cooldown flatten & flat-verification sweep is in flight."""
+    k_u = str(kind or "COOLDOWN").upper()
+    if k_u == "LOCKDOWN":
+        txt = (
+            "🔒 VERIFYING..."
+            if compact_now
+            else "🔒 DAILY LOCKOUT — VERIFYING FLAT..."
+        )
+    elif k_u == "FLATTEN":
+        txt = (
+            "🛑 FLATTENING..."
+            if compact_now
+            else "🛑 OPEN STOP — FLATTENING & VERIFYING..."
+        )
+    else:
+        txt = (
+            "🔒 VERIFYING..."
+            if compact_now
+            else "🔒 PENALTY BOX — VERIFYING FLAT..."
+        )
+    return txt, "#78350f", "#fde68a", "#d97706", "#f59e0b"
+
+
+def _repaint_pre_lock_verify_pill(ui_button):
+    if ui_button is None:
+        return
+    try:
+        if getattr(ui_button, "_show_status_led", False):
+            _apply_hud_status_pill_state(ui_button, advance_streak=False)
+        elif not alarm_active and not cooldown_active:
+            apply_idle_button_config(ui_button)
+    except Exception:
+        pass
+
+
+def _begin_pre_lock_verify_pill(kind, adapter, eff_epoch, ui_button):
+    """Sets `_pre_lock_verify_state` with a self-expiring monotonic backstop and
+    queues a non-blocking HUD status pill repaint. Returns the unique token to
+    pass into `_end_pre_lock_verify_pill()` inside a `finally:` block."""
+    global _pre_lock_verify_state
+    tok = {
+        "kind": str(kind or "COOLDOWN").upper(),
+        "epoch": int(get_adapter_epoch() if eff_epoch is None else eff_epoch),
+        "until_mono": time.monotonic() + _get_flatten_timeout_sec(adapter) + 20.0,
+    }
+    _pre_lock_verify_state = tok
+    if ui_button is not None and callable(getattr(ui_button, "after", None)):
+        try:
+            ui_button.after(0, lambda b=ui_button: _repaint_pre_lock_verify_pill(b))
+        except Exception:
+            pass
+    return tok
+
+
+def _end_pre_lock_verify_pill(tok, ui_button):
+    """Clears `_pre_lock_verify_state` if still owned by `tok` and queues one
+    non-blocking HUD status pill repaint (respecting alarm/cooldown takeover)."""
+    global _pre_lock_verify_state
+    if _pre_lock_verify_state is tok:
+        _pre_lock_verify_state = None
+    if ui_button is not None and callable(getattr(ui_button, "after", None)):
+        try:
+            ui_button.after(0, lambda b=ui_button: _repaint_pre_lock_verify_pill(b))
+        except Exception:
+            pass
+
+
 def _apply_hud_status_pill_state(ui_button, advance_streak=False):
     """Single source of truth for HUD middle status pill text, colors, and
-    Option C freshness LED across idle, aging, retry, reconnect, stall, alarm,
-    and cooldown states."""
+    Option C freshness LED across idle, aging, retry, reconnect, stall,
+    pre-lock verification, alarm, and cooldown states."""
     global _hud_compact_had_age_suffix
     if ui_button is None:
         return
@@ -26396,6 +26700,26 @@ def _apply_hud_status_pill_state(ui_button, advance_streak=False):
         if alarm_active or cooldown_active:
             if led_on:
                 ui_button.config(led_hex=fh["led_hex"], led_style=fh["led_style"])
+            return
+
+        pv_st = _get_active_pre_lock_verify_state()
+        if pv_st is not None:
+            pv_txt, pv_bg, pv_fg, pv_rim, pv_glow = _format_pre_lock_verify_pill(
+                pv_st.get("kind"), compact_now=compact_now
+            )
+            cfg_kw = {
+                "text": pv_txt,
+                "bg": pv_bg,
+                "fg": pv_fg,
+                "disabledforeground": pv_fg,
+                "rim": pv_rim,
+                "glow": pv_glow,
+                "state": "disabled",
+            }
+            if led_on:
+                cfg_kw["led_hex"] = fh["led_hex"]
+                cfg_kw["led_style"] = fh["led_style"]
+            ui_button.config(**cfg_kw)
             return
 
         if fh["is_stalled"]:
@@ -26543,6 +26867,22 @@ def apply_idle_button_config(ui_button):
         if getattr(ui_button, "_show_status_led", False):
             _apply_hud_status_pill_state(ui_button, advance_streak=False)
             return
+        if not alarm_active and not cooldown_active:
+            pv_st = _get_active_pre_lock_verify_state()
+            if pv_st is not None:
+                pv_txt, pv_bg, pv_fg, pv_rim, pv_glow = _format_pre_lock_verify_pill(
+                    pv_st.get("kind"), compact_now=is_compact_hud()
+                )
+                ui_button.config(
+                    text=pv_txt,
+                    bg=pv_bg,
+                    fg=pv_fg,
+                    disabledforeground=pv_fg,
+                    rim=pv_rim,
+                    glow=pv_glow,
+                    state="disabled",
+                )
+                return
         fh_chk = _get_feed_health_state(advance_streak=False)
         if fh_chk["is_stalled"] and not alarm_active and not cooldown_active:
             _apply_hud_status_pill_state(ui_button, advance_streak=False)
@@ -26570,7 +26910,7 @@ def _humanize_alarm_reason(reason, for_tts=False):
         amt, _tier = m1.group(1), m1.group(2)
         if for_tts:
             return f"Net PnL {amt} early warning, heads-up only, not a stop"
-        return f"Net {amt} Warn · No Stop"
+        return f"Net {amt} Warn Only"
     m2 = re.match(r"^Hit \$0 \(Tier (\d+)\)$", r_str)
     if m2:
         tier = m2.group(1)
@@ -26588,7 +26928,7 @@ def _humanize_alarm_reason(reason, for_tts=False):
                 f"Extended-hours Net PnL {amt} early warning {wnum}, "
                 f"heads-up only, not a stop"
             )
-        return f"Ext Net {amt} Warn · No Stop"
+        return f"Ext Net {amt} Warn Only"
     return r_str
 
 
@@ -27505,6 +27845,7 @@ def _tts_worker_loop():
     global _tts_active_proc, _tts_worker_running
     try:
         while True:
+            _wait_for_audible_lockout_sting_if_needed()
             with _tts_state_lock:
                 if not _tts_queue:
                     _tts_active_proc = None
@@ -27615,6 +27956,7 @@ def stop_active_tts():
     """Clears any queued speech and terminates any currently speaking TTS
     subprocess so unlock chimes or completion announcements start cleanly."""
     global _tts_active_proc
+    _release_sting_tts_hold()
     with _tts_state_lock:
         _tts_queue.clear()
         if _tts_active_proc is not None:
@@ -28397,6 +28739,1057 @@ def _format_lock_duration_human(
     return f"{duration_mins:g} minutes ({sec}s)"
 
 
+# ==========================================
+# 6B. OPT-IN LOCKOUT VIDEO STING ("BOUNCER" CLIP)
+# ==========================================
+LOCKOUT_STING_MARQUEE_GAP_PX = 14
+LOCKOUT_STING_MAX_SIZE_PX = 360
+LOCKOUT_STING_MIN_SIZE_PX = 240
+LOCKOUT_STING_MIN_BRIEFING_SEC = 8.0
+LOCKOUT_STING_TTS_MAX_HOLD_SEC = 13.0
+LOCKOUT_STING_ASSET_TAG = "sting-assets-v1"
+LOCKOUT_STING_REMOTE_BASES = (
+    f"https://github.com/DBCodez/pnl-enforcer-beta/releases/download/{LOCKOUT_STING_ASSET_TAG}/",
+    f"https://raw.githubusercontent.com/DBCodez/pnl-enforcer-beta/{LOCKOUT_STING_ASSET_TAG}/assets/lockout_videos/",
+)
+LOCKOUT_STING_BUNDLED_DIR = os.path.join(SCRIPT_DIR, "assets", "lockout_videos")
+LOCKOUT_STING_CLIPS = (
+    (
+        "enforcer_1_slam.mp4",
+        1058530,
+        "01d340c3d664ad732f92cfa1c66b0f964f75a816db74c0ef1aeb4be9f89562ae",
+        "1 · Slam",
+    ),
+    (
+        "enforcer_2_spotlight.mp4",
+        584092,
+        "5985417ee83d95a49ea4c24aa9b3db4161bb15dd2e4e28269e0df04182a2111d",
+        "2 · Spotlight",
+    ),
+    (
+        "enforcer_3_warp_spin.mp4",
+        1900321,
+        "a24bcfc7df4b70769ed7ad16310a03b387b8d8dc13ec9a4257f53aa691c64900",
+        "3 · Warp Spin",
+    ),
+    (
+        "enforcer_4_rising_up.mp4",
+        2626489,
+        "6958e8ab4293e74f62a38bb6b8dee3b7f9ad0cf3e92d3bd4b48ab2dc449bf216",
+        "4 · Rising Up",
+    ),
+    (
+        "enforcer_5_heartbeat.mp4",
+        1181774,
+        "35f7a529681f5403a36bb41f8bf106ddb063c991fbcb8ea580e36734c91e6495",
+        "5 · Heartbeat",
+    ),
+    (
+        "enforcer_6_jail_cell.mp4",
+        2500684,
+        "3a234a870073fabd52741b34bb2501fd5e7da0d84563e392646fbde8d57809d9",
+        "6 · Jail Cell",
+    ),
+    (
+        "enforcer_7_magic_word.mp4",
+        1035051,
+        "db21cefffffd4133532e3f2e4065767c4de7be17f9aa7d07502b6aacb28ac821",
+        "7 · Magic Word",
+    ),
+    (
+        "enforcer_8_mr_hat.mp4",
+        2625378,
+        "6bb1362bfbad80be7ac5ae7f21e8e25c5fc9dc5732e0fad3592dd5b4154cd44e",
+        "8 · Mr. Hat",
+    ),
+)
+_LOCKOUT_STING_ASPECT_RATIOS = {
+    "enforcer_6_jail_cell.mp4": (16, 9),
+    "enforcer_7_magic_word.mp4": (16, 9),
+    "enforcer_8_mr_hat.mp4": (16, 9),
+}
+_LOCKOUT_STING_DURATIONS_SEC = {
+    "enforcer_7_magic_word.mp4": 10.7,
+    "enforcer_8_mr_hat.mp4": 4.3,
+}
+
+
+def get_sting_clip_duration_sec(clip_fname):
+    """Returns nominal clip playback duration in seconds (default `5.1s` for
+    standard 5s clips, `10.7s` for `Magic Word`, `4.3s` for `Mr. Hat`)."""
+    return float(_LOCKOUT_STING_DURATIONS_SEC.get(str(clip_fname or ""), 5.1))
+
+
+def compute_sting_box_dims(clip_fname, target_h, max_w=None):
+    """Computes exact aspect-preserving `(width, height)` pixel bounds for a
+    lockout video clip (`1:1` square -> `360x360`, `16:9` widescreen -> `640x360`,
+    clamped proportionally if `max_w` is tighter) so widescreen clips render
+    edge-to-edge without black letterbox bars."""
+    aw, ah = _LOCKOUT_STING_ASPECT_RATIOS.get(str(clip_fname or ""), (1, 1))
+    h = max(120, int(target_h))
+    w = max(120, int(round(float(h) * float(aw) / float(max(1, ah)))))
+    if max_w is not None and w > max(120, int(max_w)):
+        w = max(120, int(max_w))
+        h = max(120, int(round(float(w) * float(ah) / float(max(1, aw)))))
+    return (int(w), int(h))
+
+_sting_state_lock = threading.Lock()
+_active_sting_state = None
+_sting_circuit_broken = False
+_sting_verified_memo = {}
+_sting_download_lock = threading.Lock()
+_sting_download_in_flight = False
+_sting_download_callbacks = []
+_sting_download_progress = {"done": 0, "total": len(LOCKOUT_STING_CLIPS), "failed": False}
+_sting_http_fetch_fn = None
+
+_sting_tts_lock = threading.Lock()
+_sting_tts_hold_until_mono = 0.0
+_sting_tts_launch_grace_until = 0.0
+_sting_tts_hold_token = 0
+_sting_tts_release_event = threading.Event()
+_sting_tts_release_event.set()
+
+_u32_sting = None
+_u32_get_exstyle_fn = None
+_u32_set_exstyle_fn = None
+if os.name == "nt":
+    try:
+        _u32_sting = ctypes.WinDLL("user32")
+        _u32_sting.SetWindowPos.argtypes = [
+            ctypes.c_ssize_t,
+            ctypes.c_ssize_t,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+        ]
+        _u32_sting.SetWindowPos.restype = ctypes.c_int
+        _u32_sting.GetWindowThreadProcessId.argtypes = [
+            ctypes.c_ssize_t,
+            ctypes.POINTER(ctypes.c_ulong),
+        ]
+        _u32_sting.GetWindowThreadProcessId.restype = ctypes.c_ulong
+        _u32_sting.IsWindow.argtypes = [ctypes.c_ssize_t]
+        _u32_sting.IsWindow.restype = ctypes.c_int
+        _u32_sting.GetAncestor.argtypes = [ctypes.c_ssize_t, ctypes.c_uint]
+        _u32_sting.GetAncestor.restype = ctypes.c_ssize_t
+        _u32_sting.GetParent.argtypes = [ctypes.c_ssize_t]
+        _u32_sting.GetParent.restype = ctypes.c_ssize_t
+        _u32_sting.GetWindowRect.argtypes = [
+            ctypes.c_ssize_t,
+            ctypes.POINTER(_WIN32_RECT),
+        ]
+        _u32_sting.GetWindowRect.restype = ctypes.c_int
+        if hasattr(_u32_sting, "GetDpiForWindow"):
+            _u32_sting.GetDpiForWindow.argtypes = [ctypes.c_ssize_t]
+            _u32_sting.GetDpiForWindow.restype = ctypes.c_uint
+        if hasattr(_u32_sting, "GetWindowLongPtrW") and hasattr(
+            _u32_sting, "SetWindowLongPtrW"
+        ):
+            _u32_get_exstyle_fn = _u32_sting.GetWindowLongPtrW
+            _u32_set_exstyle_fn = _u32_sting.SetWindowLongPtrW
+        else:
+            _u32_get_exstyle_fn = _u32_sting.GetWindowLongW
+            _u32_set_exstyle_fn = _u32_sting.SetWindowLongW
+        _u32_get_exstyle_fn.argtypes = [ctypes.c_ssize_t, ctypes.c_int]
+        _u32_get_exstyle_fn.restype = ctypes.c_ssize_t
+        _u32_set_exstyle_fn.argtypes = [
+            ctypes.c_ssize_t,
+            ctypes.c_int,
+            ctypes.c_ssize_t,
+        ]
+        _u32_set_exstyle_fn.restype = ctypes.c_ssize_t
+    except Exception:
+        _u32_sting = None
+        _u32_get_exstyle_fn = None
+        _u32_set_exstyle_fn = None
+
+
+def _get_lockout_sting_cache_dir():
+    return os.path.join(USER_HOME, ".enforcer_cache", "lockout_videos")
+
+
+def _get_lockout_sting_state_path():
+    return os.path.join(USER_HOME, "enforcer_sting_state.json")
+
+
+def _is_user_home_temp_sandboxed():
+    try:
+        uh = os.path.normcase(os.path.abspath(USER_HOME))
+        td = os.path.normcase(os.path.abspath(tempfile.gettempdir()))
+        if uh == td or uh.startswith(td + os.sep):
+            return True
+        if (os.sep + ".test_tmp" + os.sep) in (uh + os.sep):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _verify_lockout_sting_file(fpath, expected_size, expected_sha256):
+    """Verifies exact byte size and SHA-256 digest of a lockout video file,
+    memoizing verified `(size, mtime_ns)` tuples for the session so lockout
+    staging never re-hashes multi-MB files on the UI path."""
+    try:
+        st = os.stat(fpath)
+        if int(st.st_size) != int(expected_size):
+            return False
+        memo_key = os.path.normcase(os.path.abspath(fpath))
+        sig = (int(st.st_size), int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))))
+        with _sting_state_lock:
+            cached = _sting_verified_memo.get(memo_key)
+            if cached is not None and cached[0] == sig:
+                return bool(cached[1])
+        h = hashlib.sha256()
+        with open(fpath, "rb") as vf:
+            while True:
+                chunk = vf.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        ok = h.hexdigest().lower() == str(expected_sha256).lower()
+        with _sting_state_lock:
+            _sting_verified_memo[memo_key] = (sig, ok)
+        return ok
+    except Exception:
+        return False
+
+
+def get_verified_lockout_sting_clips():
+    """Returns an ordered list of `(filename, full_path, label)` for all locally
+    available, SHA-256-verified lockout sting clips (checking read-only bundled
+    `assets/lockout_videos/` first, then `USER_HOME/.enforcer_cache/lockout_videos/`).
+    Never performs any network I/O or creates directories."""
+    ready = []
+    bundled_dir = LOCKOUT_STING_BUNDLED_DIR
+    cache_dir = _get_lockout_sting_cache_dir()
+    for fname, exp_sz, exp_sha, lbl in LOCKOUT_STING_CLIPS:
+        for base_dir in (bundled_dir, cache_dir):
+            if not base_dir:
+                continue
+            cand = os.path.join(base_dir, fname)
+            if os.path.isfile(cand) and _verify_lockout_sting_file(
+                cand, exp_sz, exp_sha
+            ):
+                ready.append((fname, cand, lbl))
+                break
+    return ready
+
+
+def _default_sting_http_fetch(url, max_bytes):
+    if not str(url).lower().startswith("https://"):
+        raise ValueError("Lockout sting asset fetch requires HTTPS.")
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": f"PnL-Enforcer-AssetCache/{APP_VERSION}",
+            "Cache-Control": "no-cache",
+        },
+    )
+    with _urlopen_https(req, timeout=15) as resp:
+        data = resp.read(int(max_bytes) + 1)
+    if len(data) > int(max_bytes):
+        raise ValueError("Lockout sting asset exceeded expected byte cap.")
+    return data
+
+
+def ensure_lockout_sting_clips_async(on_progress=None, on_complete=None):
+    """Lazily downloads any missing lockout video clips into
+    `USER_HOME/.enforcer_cache/lockout_videos/` ONLY when explicitly called
+    after the user enables the feature or clicks `▶ Preview Clip`.
+    Verifies exact byte count and SHA-256 before atomic disk placement."""
+    global _sting_download_in_flight
+    ready_now = get_verified_lockout_sting_clips()
+    if len(ready_now) >= len(LOCKOUT_STING_CLIPS):
+        if callable(on_complete):
+            try:
+                on_complete(True, len(ready_now))
+            except Exception:
+                pass
+        return False
+
+    if _sting_http_fetch_fn is None and _is_user_home_temp_sandboxed():
+        if callable(on_complete):
+            try:
+                on_complete(bool(ready_now), len(ready_now))
+            except Exception:
+                pass
+        return False
+
+    with _sting_download_lock:
+        if callable(on_progress) or callable(on_complete):
+            _sting_download_callbacks.append((on_progress, on_complete))
+        if _sting_download_in_flight:
+            return True
+        _sting_download_in_flight = True
+        _sting_download_progress["done"] = len(ready_now)
+        _sting_download_progress["total"] = len(LOCKOUT_STING_CLIPS)
+        _sting_download_progress["failed"] = False
+
+    def _dl_worker():
+        global _sting_download_in_flight
+        any_failed = False
+        try:
+            cache_dir = _get_lockout_sting_cache_dir()
+            os.makedirs(cache_dir, exist_ok=True)
+            ready_names = {fn for fn, _, _ in get_verified_lockout_sting_clips()}
+            done_cnt = len(ready_names)
+            fetch_fn = _sting_http_fetch_fn or _default_sting_http_fetch
+            for fname, exp_sz, exp_sha, _lbl in LOCKOUT_STING_CLIPS:
+                if fname in ready_names:
+                    continue
+                with _sting_download_lock:
+                    prog_subs = [
+                        p_cb for p_cb, _c_cb in _sting_download_callbacks if callable(p_cb)
+                    ]
+                for p_cb in prog_subs:
+                    try:
+                        p_cb(done_cnt, len(LOCKOUT_STING_CLIPS))
+                    except Exception:
+                        pass
+                fetched_ok = False
+                for base_u in LOCKOUT_STING_REMOTE_BASES:
+                    tmp_p = ""
+                    try:
+                        raw_b = fetch_fn(f"{base_u}{fname}", exp_sz)
+                        if (
+                            isinstance(raw_b, (bytes, bytearray))
+                            and len(raw_b) == int(exp_sz)
+                            and hashlib.sha256(raw_b).hexdigest().lower()
+                            == str(exp_sha).lower()
+                        ):
+                            dst_p = os.path.join(cache_dir, fname)
+                            tmp_p = f"{dst_p}.{os.getpid()}.{threading.get_ident()}.tmp"
+                            with open(tmp_p, "wb") as wf:
+                                wf.write(raw_b)
+                                wf.flush()
+                                os.fsync(wf.fileno())
+                            os.replace(tmp_p, dst_p)
+                            tmp_p = ""
+                            _verify_lockout_sting_file(dst_p, exp_sz, exp_sha)
+                            fetched_ok = True
+                            break
+                    except Exception:
+                        if tmp_p and os.path.exists(tmp_p):
+                            try:
+                                os.remove(tmp_p)
+                            except Exception:
+                                pass
+                        continue
+                if fetched_ok:
+                    done_cnt += 1
+                    _sting_download_progress["done"] = done_cnt
+                else:
+                    any_failed = True
+        except Exception:
+            any_failed = True
+        finally:
+            ready_end = len(get_verified_lockout_sting_clips())
+            with _sting_download_lock:
+                _sting_download_progress["done"] = ready_end
+                _sting_download_progress["failed"] = bool(
+                    any_failed and ready_end < len(LOCKOUT_STING_CLIPS)
+                )
+                _sting_download_in_flight = False
+                done_subs = [
+                    c_cb for _p_cb, c_cb in _sting_download_callbacks if callable(c_cb)
+                ]
+                _sting_download_callbacks.clear()
+            for c_cb in done_subs:
+                try:
+                    c_cb(ready_end > 0, ready_end)
+                except Exception:
+                    pass
+
+    threading.Thread(target=_dl_worker, daemon=True).start()
+    return True
+
+
+def pick_next_lockout_sting_clip(available_clips=None, rng=None):
+    """Picks the next `(filename, full_path, label)` from a persistent 5-clip
+    shuffle bag stored in `USER_HOME/enforcer_sting_state.json`, preventing
+    back-to-back repeats even across deck reshuffles and app restarts."""
+    clips = (
+        list(available_clips)
+        if available_clips is not None
+        else get_verified_lockout_sting_clips()
+    )
+    if not clips:
+        return None
+    avail_map = {fn: (fp, lbl) for fn, fp, lbl in clips}
+    avail_order = [fn for fn, _, _ in clips]
+    rand_src = rng if rng is not None else random
+    state_path = _get_lockout_sting_state_path()
+
+    with _sting_state_lock:
+        deck = []
+        last_fn = ""
+        try:
+            if os.path.isfile(state_path):
+                with open(state_path, "r", encoding="utf-8") as sf:
+                    st_data = json.load(sf)
+                if isinstance(st_data, dict):
+                    raw_deck = st_data.get("deck")
+                    if isinstance(raw_deck, list):
+                        seen_d = set()
+                        for item in raw_deck:
+                            s_it = str(item or "")
+                            if s_it in avail_map and s_it not in seen_d:
+                                deck.append(s_it)
+                                seen_d.add(s_it)
+                    last_fn = str(st_data.get("last") or "")
+        except Exception:
+            deck = []
+            last_fn = ""
+
+        if not deck:
+            deck = list(avail_order)
+            rand_src.shuffle(deck)
+            if len(deck) >= 2 and last_fn and deck[0] == last_fn:
+                swap_i = rand_src.randrange(1, len(deck))
+                deck[0], deck[swap_i] = deck[swap_i], deck[0]
+
+        chosen_fn = deck.pop(0)
+        tmp_st = ""
+        try:
+            tmp_st = f"{state_path}.{os.getpid()}.tmp"
+            with open(tmp_st, "w", encoding="utf-8") as wf:
+                json.dump({"deck": deck, "last": chosen_fn}, wf)
+            os.replace(tmp_st, state_path)
+            tmp_st = ""
+        except Exception:
+            if tmp_st and os.path.exists(tmp_st):
+                try:
+                    os.remove(tmp_st)
+                except Exception:
+                    pass
+
+    fp_out, lbl_out = avail_map[chosen_fn]
+    return (chosen_fn, fp_out, lbl_out)
+
+
+def _arm_sting_tts_hold(max_hold_sec=LOCKOUT_STING_TTS_MAX_HOLD_SEC):
+    global _sting_tts_hold_until_mono, _sting_tts_launch_grace_until, _sting_tts_hold_token
+    dur = max(0.5, min(LOCKOUT_STING_TTS_MAX_HOLD_SEC, float(max_hold_sec)))
+    now_m = time.monotonic()
+    with _sting_tts_lock:
+        _sting_tts_hold_token += 1
+        tok = _sting_tts_hold_token
+        _sting_tts_hold_until_mono = now_m + dur
+        _sting_tts_launch_grace_until = now_m + 1.8
+        _sting_tts_release_event.clear()
+        return tok
+
+
+def _release_sting_tts_hold(expected_token=None):
+    global _sting_tts_hold_until_mono, _sting_tts_launch_grace_until
+    with _sting_tts_lock:
+        if expected_token is not None and int(expected_token) != int(
+            _sting_tts_hold_token
+        ):
+            return
+        _sting_tts_hold_until_mono = 0.0
+        _sting_tts_launch_grace_until = 0.0
+        _sting_tts_release_event.set()
+
+
+def _is_audible_sting_holding_tts():
+    now_m = time.monotonic()
+    with _sting_tts_lock:
+        deadline = _sting_tts_hold_until_mono
+        grace_until = _sting_tts_launch_grace_until
+    if deadline <= 0.0 or now_m >= deadline:
+        return False
+    with _sting_state_lock:
+        st = _active_sting_state
+        if st is None:
+            return now_m < grace_until
+        if st.get("cancelled"):
+            return False
+        proc = st.get("proc")
+        if proc is not None and proc.poll() is not None:
+            return False
+    return True
+
+
+def _wait_for_audible_lockout_sting_if_needed():
+    saw_hold = False
+    seen_tok = 0
+    while _is_audible_sting_holding_tts():
+        saw_hold = True
+        with _sting_tts_lock:
+            seen_tok = _sting_tts_hold_token
+            rem = max(0.0, _sting_tts_hold_until_mono - time.monotonic())
+        if rem <= 0.0:
+            break
+        _sting_tts_release_event.wait(timeout=min(0.10, rem))
+    if saw_hold and seen_tok:
+        _release_sting_tts_hold(expected_token=seen_tok)
+
+
+def _get_toplevel_root_hwnd(tk_win):
+    if tk_win is None or os.name != "nt":
+        return 0
+    try:
+        wid = int(tk_win.winfo_id() or 0)
+        if wid <= 0:
+            return 0
+        if _u32_sting is not None:
+            root_h = int(_u32_sting.GetAncestor(wid, 2) or 0)
+            if root_h:
+                return root_h
+            par_h = int(_u32_sting.GetParent(wid) or 0)
+            if par_h:
+                return par_h
+        return wid
+    except Exception:
+        return 0
+
+
+def _get_window_dpi_scale(hwnd):
+    if os.name == "nt" and _u32_sting is not None and hwnd:
+        try:
+            if hasattr(_u32_sting, "GetDpiForWindow"):
+                dpi = int(_u32_sting.GetDpiForWindow(int(hwnd)) or 96)
+                if 48 <= dpi <= 576:
+                    return float(dpi) / 96.0
+        except Exception:
+            pass
+    return 1.0
+
+
+def _is_hwnd_owned_by_pid(hwnd, pid):
+    if os.name != "nt" or _u32_sting is None or not hwnd or not pid:
+        return False
+    try:
+        if not _u32_sting.IsWindow(int(hwnd)):
+            return False
+        owner_pid = ctypes.c_ulong(0)
+        _u32_sting.GetWindowThreadProcessId(int(hwnd), ctypes.byref(owner_pid))
+        return int(owner_pid.value) == int(pid)
+    except Exception:
+        return False
+
+
+def _position_sting_hwnd(hwnd, pid, x, y, w, h, no_activate=False):
+    if not _is_hwnd_owned_by_pid(hwnd, pid) or _u32_sting is None:
+        return False
+    try:
+        if no_activate and _u32_get_exstyle_fn is not None and _u32_set_exstyle_fn is not None:
+            # GWL_EXSTYLE = -20, WS_EX_NOACTIVATE = 0x08000000, WS_EX_TOOLWINDOW = 0x00000080
+            cur_ex = int(_u32_get_exstyle_fn(int(hwnd), -20) or 0)
+            _u32_set_exstyle_fn(int(hwnd), -20, cur_ex | 0x08000000 | 0x00000080)
+        # HWND_TOPMOST = -1, SWP_NOACTIVATE (0x0010) | SWP_SHOWWINDOW (0x0040) | SWP_ASYNCWINDOWPOS (0x4000)
+        res = _u32_sting.SetWindowPos(
+            int(hwnd),
+            -1,
+            int(x),
+            int(y),
+            int(w),
+            int(h),
+            0x0010 | 0x0040 | 0x4000,
+        )
+        return bool(res)
+    except Exception:
+        return False
+
+
+def _is_fg_hwnd_owned_by_overlay_sting(fg_hwnd, overlay_owner):
+    if os.name != "nt" or not fg_hwnd or overlay_owner is None:
+        return False
+    sting_hwnd = 0
+    sting_pid = 0
+    with _sting_state_lock:
+        st = _active_sting_state
+        if (
+            st is not None
+            and not st.get("cancelled")
+            and st.get("owner") is overlay_owner
+        ):
+            proc = st.get("proc")
+            if proc is not None and proc.poll() is None:
+                sting_hwnd = int(st.get("hwnd") or 0)
+                sting_pid = int(getattr(proc, "pid", 0) or 0)
+    if not sting_hwnd or not sting_pid:
+        return False
+    return int(fg_hwnd) == sting_hwnd and _is_hwnd_owned_by_pid(sting_hwnd, sting_pid)
+
+
+def _sync_primary_backdrop_below_sting(tk_win, primary_top_hwnd, owner=None):
+    """Places the primary monitor's Penalty Box backdrop immediately beneath
+    the active lockout video sting HWND in a single atomic Win32 call (avoiding
+    cross-process Owner input-queue coupling and `lift()` Z-order clobbering)."""
+    if tk_win is None:
+        return
+    on_main = threading.current_thread() is threading.main_thread()
+    placed_under = False
+    if os.name == "nt" and _u32_sting is not None and primary_top_hwnd:
+        sting_hwnd = 0
+        sting_pid = 0
+        with _sting_state_lock:
+            st = _active_sting_state
+            if (
+                st is not None
+                and not st.get("cancelled")
+                and (owner is None or st.get("owner") is owner)
+            ):
+                proc = st.get("proc")
+                if proc is not None and proc.poll() is None:
+                    sting_hwnd = int(st.get("hwnd") or 0)
+                    sting_pid = int(getattr(proc, "pid", 0) or 0)
+        if sting_hwnd and _is_hwnd_owned_by_pid(sting_hwnd, sting_pid):
+            try:
+                # SWP_NOSIZE (0x0001) | SWP_NOMOVE (0x0002) | SWP_NOACTIVATE (0x0010) | optional SWP_ASYNCWINDOWPOS (0x4000)
+                swp_flags = (0x0001 | 0x0002 | 0x0010) | (0 if on_main else 0x4000)
+                if _u32_sting.SetWindowPos(
+                    int(primary_top_hwnd),
+                    int(sting_hwnd),
+                    0,
+                    0,
+                    0,
+                    0,
+                    swp_flags,
+                ):
+                    placed_under = True
+            except Exception:
+                placed_under = False
+    if not placed_under and on_main:
+        try:
+            tk_win.lift()
+        except Exception:
+            pass
+
+
+def _build_lockout_sting_ps_cmd():
+    """Builds a pure-WPF zero-P/Invoke PowerShell command that reads all media
+    parameters strictly from environment variables, parks off-screen at Opacity=0
+    until `MediaOpened` prevents any Frame-0 flash, never steals foreground focus
+    (`ShowActivated = $false`), and self-terminates via an 8s watchdog."""
+    return (
+        "$ErrorActionPreference = 'Stop'; "
+        "$inv = [System.Globalization.CultureInfo]::InvariantCulture; "
+        "$clip = [string]$env:_ENF_STING_PATH; "
+        "if (-not $clip -or -not [System.IO.File]::Exists($clip)) { exit 2 }; "
+        "$mode = ([string]$env:_ENF_STING_MODE).ToLowerInvariant(); "
+        "$rimHex = [string]$env:_ENF_STING_RIM; if (-not $rimHex) { $rimHex = '#38bdf8' }; "
+        "$vol = 0.0; [void][double]::TryParse([string]$env:_ENF_STING_VOL, [System.Globalization.NumberStyles]::Float, $inv, [ref]$vol); "
+        "$vol = [Math]::Max(0.0, [Math]::Min(1.0, $vol)); "
+        "$dipW = 360.0; [void][double]::TryParse([string]$env:_ENF_STING_DIP_W, [System.Globalization.NumberStyles]::Float, $inv, [ref]$dipW); "
+        "$dipH = 360.0; [void][double]::TryParse([string]$env:_ENF_STING_DIP_H, [System.Globalization.NumberStyles]::Float, $inv, [ref]$dipH); "
+        "$maxSec = 9.0; [void][double]::TryParse([string]$env:_ENF_STING_MAX_SEC, [System.Globalization.NumberStyles]::Float, $inv, [ref]$maxSec); "
+        "$maxSec = [Math]::Max(6.0, [Math]::Min(20.0, $maxSec)); "
+        "Add-Type -AssemblyName PresentationCore, PresentationFramework, WindowsBase; "
+        "$bc = New-Object System.Windows.Media.BrushConverter; "
+        "$bgBrush = $bc.ConvertFromString('#070a0f'); "
+        "$rimBrush = $bc.ConvertFromString($rimHex); "
+        "$script:exitCode = 0; "
+        "$win = New-Object System.Windows.Window; "
+        "$win.Title = 'PnL Enforcer Sting'; "
+        "$win.WindowStyle = [System.Windows.WindowStyle]::None; "
+        "$win.ResizeMode = [System.Windows.ResizeMode]::NoResize; "
+        "$win.AllowsTransparency = $false; "
+        "$win.ShowInTaskbar = $false; "
+        "$win.ShowActivated = $false; "
+        "$win.Topmost = $true; "
+        "$win.Background = $bgBrush; "
+        "$win.WindowStartupLocation = [System.Windows.WindowStartupLocation]::Manual; "
+        "$win.Left = -32000; $win.Top = -32000; "
+        "$win.Width = [Math]::Max(120.0, $dipW); $win.Height = [Math]::Max(120.0, $dipH); "
+        "if ($mode -eq 'preview' -or $mode -eq 'demo') { $win.Cursor = [System.Windows.Input.Cursors]::Hand }; "
+        "$border = New-Object System.Windows.Controls.Border; "
+        "$border.Background = $bgBrush; "
+        "$border.BorderBrush = $rimBrush; "
+        "$border.BorderThickness = New-Object System.Windows.Thickness(2); "
+        "$media = New-Object System.Windows.Controls.MediaElement; "
+        "$media.LoadedBehavior = [System.Windows.Controls.MediaState]::Manual; "
+        "$media.UnloadedBehavior = [System.Windows.Controls.MediaState]::Stop; "
+        "$media.Stretch = [System.Windows.Media.Stretch]::Uniform; "
+        "$media.Volume = $vol; "
+        "$media.IsMuted = ($vol -le 0.0001); "
+        "$media.Opacity = 0.0; "
+        "$border.Child = $media; "
+        "$win.Content = $border; "
+        "$wd = New-Object System.Windows.Threading.DispatcherTimer; "
+        "$wd.Interval = [TimeSpan]::FromSeconds($maxSec); "
+        "$wd.Add_Tick({ $wd.Stop(); try { $media.Stop() } catch {}; try { $win.Close() } catch {}; [Environment]::Exit($script:exitCode) }); "
+        "$media.Add_MediaOpened({ "
+        "  $media.Opacity = 1.0; "
+        "  $h = (New-Object System.Windows.Interop.WindowInteropHelper($win)).Handle.ToInt64(); "
+        "  [Console]::Out.WriteLine(('HWND:' + $h)); [Console]::Out.Flush() "
+        "}); "
+        "$media.Add_MediaEnded({ $script:exitCode = 0; $wd.Stop(); $win.Close() }); "
+        "$media.Add_MediaFailed({ "
+        "  [Console]::Out.WriteLine('MEDIA_FAILED'); [Console]::Out.Flush(); "
+        "  $script:exitCode = 2; $wd.Stop(); $win.Close() "
+        "}); "
+        "$win.Add_MouseDown({ "
+        "  if ($mode -eq 'live') { "
+        "    [Console]::Out.WriteLine('LIVE_CLICK'); [Console]::Out.Flush() "
+        "  } else { "
+        "    $script:exitCode = 3; $wd.Stop(); $win.Close() "
+        "  } "
+        "}); "
+        "$win.Add_KeyDown({ param($s, $e) "
+        "  if ($mode -eq 'live') { "
+        "    [Console]::Out.WriteLine('LIVE_KEY'); [Console]::Out.Flush() "
+        "  } elseif ($e.Key -eq [System.Windows.Input.Key]::Escape) { "
+        "    $script:exitCode = 3; $wd.Stop(); $win.Close() "
+        "  } "
+        "}); "
+        "$win.Add_Loaded({ "
+        "  $wd.Start(); "
+        "  try { $media.Source = New-Object System.Uri($clip); $media.Play() } catch { "
+        "    [Console]::Out.WriteLine('MEDIA_FAILED'); [Console]::Out.Flush(); "
+        "    $script:exitCode = 2; $wd.Stop(); $win.Close() "
+        "  } "
+        "}); "
+        "[void]$win.ShowDialog(); "
+        "$wd.Stop(); "
+        "exit $script:exitCode"
+    )
+
+
+def _spawn_lockout_sting_helper(ps_cmd, child_env):
+    """Single subprocess spawn seam for the WPF lockout video helper so test
+    suites can assert zero spawns when disabled or mock playback deterministically."""
+    return subprocess.Popen(
+        [
+            "powershell",
+            "-Sta",
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            ps_cmd,
+        ],
+        env=child_env,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+
+def stop_active_lockout_sting(owner=None, mode_filter=None, release_tts=True):
+    """Immediately terminates any active lockout sting subprocess (`proc.kill()`)
+    and releases any active TTS speech hold."""
+    proc_to_kill = None
+    killed_tts_tok = None
+    should_release_tts = False
+    with _sting_state_lock:
+        global _active_sting_state
+        st = _active_sting_state
+        if st is not None:
+            owner_match = (owner is None) or (st.get("owner") is owner)
+            mode_match = (mode_filter is None) or (st.get("mode") == mode_filter)
+            if owner_match and mode_match:
+                st["cancelled"] = True
+                proc_to_kill = st.get("proc")
+                killed_tts_tok = st.get("tts_token")
+                _active_sting_state = None
+                should_release_tts = True
+    if proc_to_kill is not None:
+        try:
+            proc_to_kill.kill()
+        except Exception:
+            pass
+    if release_tts:
+        if owner is None and mode_filter is None:
+            _release_sting_tts_hold()
+        elif should_release_tts and killed_tts_tok:
+            _release_sting_tts_hold(expected_token=killed_tts_tok)
+
+
+atexit.register(stop_active_lockout_sting)
+
+
+def compute_paired_sting_overlay_layout(
+    mon_rect, work_rect, card_req_w, card_req_h, gap_px=LOCKOUT_STING_MARQUEE_GAP_PX
+):
+    """Computes paired vertical centering for `[Video Sting + 14px gap + Penalty Box Card]`
+    inside the primary monitor's taskbar-safe work area (`work_rect`), shrinking
+    the square video from `360px` down to `240px` if needed, or returning `None`
+    if vertical headroom cannot fit both without clipping."""
+    m_left, m_top, m_right, m_bottom = [int(v) for v in mon_rect]
+    m_w = max(640, m_right - m_left)
+    wa_l = max(m_left, int(work_rect[0]))
+    wa_t = max(m_top, int(work_rect[1]))
+    wa_r = min(m_right, int(work_rect[2]))
+    wa_b = min(m_bottom, int(work_rect[3]))
+    if (wa_b - wa_t) < 320:
+        wa_l, wa_t, wa_r, wa_b = m_left, m_top, m_right, m_bottom
+
+    work_h = wa_b - wa_t
+    c_h = max(240, int(card_req_h))
+    gap = max(8, int(gap_px))
+    margin_v = 20
+    max_vid = work_h - c_h - gap - (2 * margin_v)
+    if max_vid < LOCKOUT_STING_MIN_SIZE_PX:
+        return None
+
+    vid_sz = min(LOCKOUT_STING_MAX_SIZE_PX, int(max_vid))
+    total_h = vid_sz + gap + c_h
+    stack_top_screen_y = wa_t + max(margin_v // 2, (work_h - total_h) // 2)
+    vid_screen_x = m_left + (m_w - vid_sz) // 2
+    vid_screen_y = stack_top_screen_y
+    card_screen_top_y = stack_top_screen_y + vid_sz + gap
+    card_rel_x = m_w // 2
+    card_rel_y = card_screen_top_y - m_top
+    return {
+        "vid_x": int(vid_screen_x),
+        "vid_y": int(vid_screen_y),
+        "vid_sz": int(vid_sz),
+        "mon_center_x": int(m_left + (m_w // 2)),
+        "max_vid_w": int(max(320, min(680, int(card_req_w) - 24))),
+        "card_rel_x": int(card_rel_x),
+        "card_rel_y": int(card_rel_y),
+        "work_top": int(wa_t),
+        "work_bottom": int(wa_b),
+    }
+
+
+def launch_lockout_sting_async(
+    *,
+    phys_x,
+    phys_y,
+    phys_sz=360,
+    phys_w=None,
+    phys_h=None,
+    volume_gain,
+    mode="live",
+    rim_hex="#38bdf8",
+    ref_hwnd=0,
+    owner=None,
+    clip_choice=None,
+    tts_hold_token=None,
+    on_demo_dismiss=None,
+    on_finished=None,
+):
+    """Launches a single 5-second lockout video clip in an isolated background
+    process and coordinates physical-pixel placement, Z-order, click reporting,
+    and automatic teardown. Strictly non-blocking and swallows all errors."""
+    if os.name != "nt" or _sting_circuit_broken:
+        if tts_hold_token is not None:
+            _release_sting_tts_hold(expected_token=tts_hold_token)
+        return False
+
+    chosen = (
+        clip_choice
+        if (isinstance(clip_choice, tuple) and len(clip_choice) == 3)
+        else pick_next_lockout_sting_clip()
+    )
+    if not chosen:
+        if tts_hold_token is not None:
+            _release_sting_tts_hold(expected_token=tts_hold_token)
+        return False
+
+    clip_fname, clip_path, clip_lbl = chosen
+    stop_active_lockout_sting(
+        release_tts=(
+            tts_hold_token is None
+            and (mode == "preview" or float(volume_gain or 0.0) <= 0.0)
+        )
+    )
+
+    eff_pw = max(120, int(phys_w if phys_w is not None else phys_sz))
+    eff_ph = max(120, int(phys_h if phys_h is not None else phys_sz))
+    dpi_scale = _get_window_dpi_scale(ref_hwnd)
+    dip_w = max(120.0, float(eff_pw) / max(0.5, float(dpi_scale)))
+    dip_h = max(120.0, float(eff_ph) / max(0.5, float(dpi_scale)))
+    eff_gain = max(0.0, min(1.0, float(volume_gain or 0.0)))
+    clip_dur_s = get_sting_clip_duration_sec(clip_fname)
+    max_wd_s = max(8.0, float(clip_dur_s) + 3.5)
+
+    state_entry = {
+        "proc": None,
+        "hwnd": 0,
+        "mode": str(mode or "live"),
+        "owner": owner,
+        "clip": clip_fname,
+        "tts_token": tts_hold_token,
+        "cancelled": False,
+    }
+    with _sting_state_lock:
+        global _active_sting_state
+        _active_sting_state = state_entry
+
+    def _sting_runner():
+        global _sting_circuit_broken, _active_sting_state
+        proc = None
+        exit_rc = 0
+        try:
+            if state_entry["cancelled"] or (
+                owner is not None and getattr(owner, "closed", True)
+            ):
+                return
+            ps_cmd = _build_lockout_sting_ps_cmd()
+            child_env = {
+                **os.environ,
+                "_ENF_STING_PATH": str(clip_path),
+                "_ENF_STING_MODE": str(mode or "live"),
+                "_ENF_STING_RIM": str(rim_hex or "#38bdf8"),
+                "_ENF_STING_VOL": f"{eff_gain:.4f}",
+                "_ENF_STING_DIP_W": f"{dip_w:.2f}",
+                "_ENF_STING_DIP_H": f"{dip_h:.2f}",
+                "_ENF_STING_MAX_SEC": f"{max_wd_s:.2f}",
+            }
+            proc = _spawn_lockout_sting_helper(ps_cmd, child_env)
+            kill_now = False
+            with _sting_state_lock:
+                state_entry["proc"] = proc
+                if (
+                    state_entry["cancelled"]
+                    or _active_sting_state is not state_entry
+                    or (owner is not None and getattr(owner, "closed", True))
+                ):
+                    kill_now = True
+            if kill_now:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                return
+
+            log_event(
+                "SESSION",
+                f"Playing lockout video sting ({clip_lbl}, mode={mode}, vol={int(round(eff_gain * 100))}%).",
+            )
+
+            def _hard_backstop():
+                time.sleep(max_wd_s + 1.0)
+                if proc is not None and proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_hard_backstop, daemon=True).start()
+
+            if getattr(proc, "stdout", None) is not None:
+                for raw_ln in iter(proc.stdout.readline, ""):
+                    ln = str(raw_ln or "").strip()
+                    if not ln:
+                        continue
+                    if ln.startswith("HWND:"):
+                        try:
+                            hwnd_val = int(ln.split(":", 1)[1].strip())
+                        except Exception:
+                            hwnd_val = 0
+                        if state_entry["cancelled"] or (
+                            owner is not None and getattr(owner, "closed", True)
+                        ):
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
+                            break
+                        if owner is not None and getattr(
+                            owner, "_stage_b_started_ts", None
+                        ) is not None:
+                            rem_b = float(getattr(owner, "briefing_sec", 0.0)) - (
+                                time.time() - float(owner._stage_b_started_ts)
+                            )
+                            if rem_b < 5.2:
+                                try:
+                                    proc.kill()
+                                except Exception:
+                                    pass
+                                break
+                        if hwnd_val and _position_sting_hwnd(
+                            hwnd_val,
+                            proc.pid,
+                            phys_x,
+                            phys_y,
+                            eff_pw,
+                            eff_ph,
+                            no_activate=(str(mode or "live") == "live"),
+                        ):
+                            with _sting_state_lock:
+                                state_entry["hwnd"] = hwnd_val
+                            if owner is not None:
+                                try:
+                                    owner._run_on_ui(
+                                        lambda: _sync_primary_backdrop_below_sting(
+                                            getattr(owner, "_primary_win", None),
+                                            getattr(owner, "_primary_top_hwnd", 0),
+                                            owner=owner,
+                                        ),
+                                        wait=False,
+                                    )
+                                except Exception:
+                                    pass
+                    elif ln == "LIVE_CLICK":
+                        if owner is not None and not getattr(owner, "closed", True):
+                            try:
+                                owner._on_bypass_event("mouse click")
+                            except Exception:
+                                pass
+                    elif ln == "LIVE_KEY":
+                        if owner is not None and not getattr(owner, "closed", True):
+                            try:
+                                owner._on_bypass_event("keyboard input")
+                            except Exception:
+                                pass
+                    elif ln == "MEDIA_FAILED":
+                        _sting_circuit_broken = True
+                        log_event(
+                            "WARN",
+                            "Lockout video sting reported MediaFailed; disabling sting for remainder of session.",
+                        )
+
+            if proc is not None:
+                try:
+                    exit_rc = int(proc.wait(timeout=max_wd_s + 0.5) or 0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    exit_rc = -1
+                if exit_rc == 2:
+                    _sting_circuit_broken = True
+                elif (
+                    exit_rc == 3
+                    and mode == "demo"
+                    and not state_entry["cancelled"]
+                    and callable(on_demo_dismiss)
+                ):
+                    try:
+                        on_demo_dismiss()
+                    except Exception:
+                        pass
+        except Exception:
+            if proc is not None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        finally:
+            if proc is not None and getattr(proc, "stdout", None) is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            with _sting_state_lock:
+                if _active_sting_state is state_entry:
+                    _active_sting_state = None
+            if tts_hold_token is not None:
+                _release_sting_tts_hold(expected_token=tts_hold_token)
+            if callable(on_finished):
+                try:
+                    on_finished(exit_rc)
+                except Exception:
+                    pass
+
+    threading.Thread(target=_sting_runner, daemon=True).start()
+    return True
+
+
 class PenaltyBoxBriefingOverlay:
     """Full-screen all-monitor Penalty Box / Lockdown Briefing overlay that
     appears across every connected display when a lockout triggers. Displays
@@ -28417,6 +29810,7 @@ class PenaltyBoxBriefingOverlay:
         flat_enabled=True,
         is_dry_run=False,
         briefing_sec=None,
+        sting_override=None,
     ):
         self.mode = str(mode or "OPEN_PNL").upper()
         self.title = str(title or "PENALTY BOX LOCKOUT")
@@ -28431,6 +29825,9 @@ class PenaltyBoxBriefingOverlay:
             if briefing_sec is not None
             else (10.0 if self.is_dry_run else 15.0)
         )
+        self._sting_override = (
+            dict(sting_override) if isinstance(sting_override, dict) else None
+        )
         self.windows = []
         self.card_views = []
         self.hwnd_set = set()
@@ -28442,6 +29839,50 @@ class PenaltyBoxBriefingOverlay:
         self._prev_grab = None
         self._demo_safety_after_ids = []
         self._demo_opened_mono_ts = 0.0
+        self._sting_staged = False
+        self._sting_slot = None
+        self._sting_rim_hex = "#38bdf8"
+        self._primary_win = None
+        self._primary_top_hwnd = 0
+        self._primary_card_outer = None
+        self._tk_master_cached = None
+        self._sting_launched = False
+        self._sting_tts_token = 0
+
+    def _resolve_sting_prefs(self):
+        ov = self._sting_override
+        if isinstance(ov, dict):
+            en = bool(ov.get("enabled", False))
+            muted = bool(ov.get("muted", False))
+            vol_pct = _clamp_alarm_volume_pct(
+                ov.get(
+                    "volume_pct",
+                    config.get("alarm_volume_pct", DEFAULT_ALARM_VOLUME_PCT),
+                )
+            )
+        else:
+            en = bool(config.get("enable_lockout_sting", False))
+            muted = bool(config.get("mute_all_audio", False))
+            vol_pct = _clamp_alarm_volume_pct(
+                config.get("alarm_volume_pct", DEFAULT_ALARM_VOLUME_PCT)
+            )
+        gain = 0.0 if (muted or vol_pct <= 0) else float(_alarm_volume_gain(vol_pct))
+        return en, muted, vol_pct, gain
+
+    def _should_stage_lockout_sting(self, master):
+        if os.name != "nt" or _sting_circuit_broken or master is None:
+            return False
+        if float(self.briefing_sec) < LOCKOUT_STING_MIN_BRIEFING_SEC:
+            return False
+        if (
+            globals().get("hud_root") is None
+            and globals().get("active_preflight_win") is None
+        ):
+            return False
+        en, _muted, _vp, _gain = self._resolve_sting_prefs()
+        if not en:
+            return False
+        return len(get_verified_lockout_sting_clips()) > 0
 
     def _get_tk_master(self):
         for cand in (
@@ -28458,16 +29899,30 @@ class PenaltyBoxBriefingOverlay:
                     continue
         return None
 
+    def _resolve_ui_dispatch_target(self):
+        for cand in (
+            self._tk_master_cached,
+            globals().get("hud_root"),
+            globals().get("active_preflight_win"),
+            self.ui_anchor,
+        ):
+            if cand is not None and hasattr(cand, "after"):
+                return cand
+        return None
+
     def _run_on_ui(self, fn, wait=False):
-        master = self._get_tk_master()
-        if master is None:
-            return
         if threading.current_thread() is threading.main_thread():
+            master = self._tk_master_cached or self._get_tk_master()
+            if master is None:
+                return
             try:
                 fn()
                 master.update_idletasks()
             except Exception:
                 pass
+            return
+        master = self._resolve_ui_dispatch_target()
+        if master is None:
             return
         done_ev = threading.Event() if wait else None
 
@@ -28507,15 +29962,32 @@ class PenaltyBoxBriefingOverlay:
         self.bypass_triggered = True
         self.bypass_reason = str(why)
         if is_demo_preview and why == "demo_dismiss_btn":
-            master = self._get_tk_master()
-            if master is not None:
-                try:
-                    master.after(
-                        250,
-                        lambda: self.close() if not self.closed else None,
-                    )
-                except Exception:
-                    pass
+            stop_active_tts()
+
+            def _sched_demo_close():
+                if self.closed:
+                    return
+                m_ui = self._tk_master_cached or self._get_tk_master()
+                if m_ui is not None:
+                    try:
+                        if m_ui.winfo_exists():
+                            aid_d = m_ui.after(
+                                250,
+                                lambda: self.close() if not self.closed else None,
+                            )
+                            self._demo_safety_after_ids.append((m_ui, aid_d))
+                    except Exception:
+                        pass
+
+            if threading.current_thread() is threading.main_thread():
+                _sched_demo_close()
+            else:
+                disp_m = self._resolve_ui_dispatch_target()
+                if disp_m is not None:
+                    try:
+                        disp_m.after(0, _sched_demo_close)
+                    except Exception:
+                        pass
 
     def open(self):
         global _active_penalty_box_overlay
@@ -28537,6 +30009,7 @@ class PenaltyBoxBriefingOverlay:
             master = self._get_tk_master()
             if master is None:
                 return
+            self._tk_master_cached = master
             try:
                 hide_all_tooltips()
             except Exception:
@@ -28637,6 +30110,12 @@ class PenaltyBoxBriefingOverlay:
 
             mon_bounds = get_all_monitor_bounds(widget=master)
             primary_win = None
+            primary_idx = next(
+                (i for i, mb in enumerate(mon_bounds) if mb[4]), 0
+            )
+            self._sting_staged = self._should_stage_lockout_sting(master)
+            self._sting_slot = None
+            self._sting_rim_hex = accent_rim
 
             for idx, (m_left, m_top, m_right, m_bottom, is_prim) in enumerate(
                 mon_bounds
@@ -28980,6 +30459,34 @@ class PenaltyBoxBriefingOverlay:
                     _bind_clicks_recursive(win)
 
                 self.windows.append(win)
+                if idx == primary_idx and self._sting_staged:
+                    try:
+                        card_outer.update_idletasks()
+                        req_h = max(320, int(card_outer.winfo_reqheight()))
+                        wa_rect = get_monitor_work_area(
+                            x=m_left + (m_w // 2), y=m_top + (m_h // 2)
+                        )
+                        paired = compute_paired_sting_overlay_layout(
+                            (m_left, m_top, m_right, m_bottom),
+                            wa_rect,
+                            card_w,
+                            req_h,
+                        )
+                        if paired is not None:
+                            card_outer.place_configure(
+                                relx=0.0,
+                                rely=0.0,
+                                x=paired["card_rel_x"],
+                                y=paired["card_rel_y"],
+                                anchor="n",
+                            )
+                            self._sting_slot = paired
+                            self._primary_card_outer = card_outer
+                        else:
+                            self._sting_staged = False
+                    except Exception:
+                        self._sting_staged = False
+                        self._sting_slot = None
                 self.card_views.append(
                     {
                         "win": win,
@@ -28993,8 +30500,9 @@ class PenaltyBoxBriefingOverlay:
                         "accent_core": accent_core,
                     }
                 )
-                if is_prim or primary_win is None:
+                if idx == primary_idx or primary_win is None:
                     primary_win = win
+                    self._primary_win = win
 
             for w in self.windows:
                 try:
@@ -29026,6 +30534,7 @@ class PenaltyBoxBriefingOverlay:
                         pass
 
             if primary_win is not None:
+                self._primary_top_hwnd = _get_toplevel_root_hwnd(primary_win)
                 try:
                     primary_win.lift()
                     primary_win.focus_force()
@@ -29200,6 +30709,44 @@ class PenaltyBoxBriefingOverlay:
             )
         )
 
+        should_fire_sting = bool(
+            self._sting_staged
+            and not self._sting_launched
+            and not self.closed
+            and float(self.briefing_sec) >= LOCKOUT_STING_MIN_BRIEFING_SEC
+            and isinstance(self._sting_slot, dict)
+        )
+        _st_en, _st_muted, _st_vp, st_gain = self._resolve_sting_prefs()
+        if not _st_en:
+            should_fire_sting = False
+        chosen_sting = (
+            pick_next_lockout_sting_clip() if should_fire_sting else None
+        )
+        if chosen_sting is None:
+            should_fire_sting = False
+        armed_tok = 0
+        if should_fire_sting:
+            self._sting_launched = True
+            try:
+                winsound.PlaySound(None, winsound.SND_PURGE)
+            except Exception:
+                pass
+            if st_gain > 0.0:
+                clip_dur_b = get_sting_clip_duration_sec(chosen_sting[0])
+                armed_tok = _arm_sting_tts_hold(
+                    max_hold_sec=min(
+                        LOCKOUT_STING_TTS_MAX_HOLD_SEC,
+                        max(
+                            4.5,
+                            min(
+                                float(self.briefing_sec) - 1.2,
+                                float(clip_dur_b) + 2.2,
+                            ),
+                        ),
+                    )
+                )
+                self._sting_tts_token = armed_tok
+
         def _upd_stage_b():
             for cv in self.card_views:
                 try:
@@ -29215,8 +30762,57 @@ class PenaltyBoxBriefingOverlay:
                     cv["win"].lift()
                 except Exception:
                     pass
+            if should_fire_sting and not self.closed and chosen_sting is not None:
+                slot = dict(self._sting_slot or {})
+                vsz = int(slot.get("vid_sz", LOCKOUT_STING_MAX_SIZE_PX))
+                vw, vh = compute_sting_box_dims(
+                    chosen_sting[0],
+                    vsz,
+                    max_w=slot.get("max_vid_w", 680),
+                )
+                cx = int(slot.get("mon_center_x", int(slot.get("vid_x", 0)) + (vsz // 2)))
+                vx = cx - (vw // 2)
+                vy = int(slot.get("vid_y", 0)) + (vsz - vh)
+                try:
+                    c_out = self._primary_card_outer
+                    if c_out is not None and c_out.winfo_exists():
+                        c_out.update_idletasks()
+                        real_card_top = int(c_out.winfo_rooty())
+                        cand_vy = (
+                            real_card_top - LOCKOUT_STING_MARQUEE_GAP_PX - vh
+                        )
+                        if cand_vy >= int(slot.get("work_top", cand_vy)) - 4:
+                            vy = cand_vy
+                except Exception:
+                    pass
+                sting_mode = "demo" if is_demo_preview else "live"
+                if not launch_lockout_sting_async(
+                    phys_x=vx,
+                    phys_y=vy,
+                    phys_sz=vh,
+                    phys_w=vw,
+                    phys_h=vh,
+                    volume_gain=st_gain,
+                    mode=sting_mode,
+                    rim_hex=self._sting_rim_hex,
+                    ref_hwnd=self._primary_top_hwnd,
+                    owner=self,
+                    clip_choice=chosen_sting,
+                    tts_hold_token=(armed_tok if armed_tok else None),
+                    on_demo_dismiss=(
+                        (lambda: self._on_bypass_event("demo_dismiss_btn"))
+                        if is_demo_preview
+                        else None
+                    ),
+                ):
+                    if armed_tok:
+                        _release_sting_tts_hold(expected_token=armed_tok)
+            elif armed_tok:
+                _release_sting_tts_hold(expected_token=armed_tok)
 
         self._run_on_ui(_upd_stage_b, wait=True)
+        if self.closed and armed_tok:
+            _release_sting_tts_hold(expected_token=armed_tok)
 
     def wait_out_briefing_or_bypass(
         self,
@@ -29266,7 +30862,9 @@ class PenaltyBoxBriefingOverlay:
             if not is_demo_preview:
                 try:
                     fg_hwnd = int(u32.GetForegroundWindow() or 0)
-                    if fg_hwnd in self.hwnd_set:
+                    if fg_hwnd in self.hwnd_set or _is_fg_hwnd_owned_by_overlay_sting(
+                        fg_hwnd, self
+                    ):
                         self._fg_acquired = True
                     elif (
                         elapsed >= 1.2
@@ -29281,6 +30879,7 @@ class PenaltyBoxBriefingOverlay:
 
             if self.bypass_triggered:
                 if self.bypass_reason == "demo_dismiss_btn":
+                    stop_active_tts()
                     log_event(
                         "SESSION",
                         "[DEMO] User dismissed Penalty Box briefing preview.",
@@ -29327,7 +30926,12 @@ class PenaltyBoxBriefingOverlay:
                         cvs.coords(
                             cv["prog_rect"], 0, 0, int(round(c_w * f_val)), 8
                         )
-                        cv["win"].lift()
+                        if cv["win"] is self._primary_win:
+                            _sync_primary_backdrop_below_sting(
+                                cv["win"], self._primary_top_hwnd, owner=self
+                            )
+                        else:
+                            cv["win"].lift()
                     except Exception:
                         pass
 
@@ -29368,6 +30972,9 @@ class PenaltyBoxBriefingOverlay:
         if self.closed:
             return
         self.closed = True
+        stop_active_lockout_sting(owner=self)
+        if self._sting_tts_token:
+            _release_sting_tts_hold(expected_token=self._sting_tts_token)
         if _active_penalty_box_overlay is self:
             _active_penalty_box_overlay = None
 
@@ -33395,51 +35002,60 @@ def trigger_open_pnl_flatten(
         f"OPEN PnL AUTO-FLATTEN {'(EQUITIES + OPTIONS BETA) ' if opt_exec_now else ''}INITIATED: "
         f"{reason} | {context_str}"
     )
-    all_flat = flatten_equities(
-        adapter,
-        force_flatten=True,
-        include_options=opt_exec_now,
+    pv_tok = (
+        _begin_pre_lock_verify_pill("FLATTEN", adapter, eff_epoch, ui_button)
+        if cd_on
+        else None
     )
-    with _in_flight_poll_lock:
-        if _is_breach_epoch_superseded(adapter, eff_epoch):
-            return
-        if all_flat:
-            pending_halt_breach = None
-    if all_flat:
-        log_event(
-            "GUARDRAIL",
-            "Open PnL bailout (Equities + Options BETA) confirmed 100% flat."
-            if opt_exec_now
-            else "Open PnL equity bailout confirmed 100% flat."
-        )
-        if cd_on:
-            alarm_active = False
-            start_cooldown_lock(
-                cd_mins,
-                ui_button,
-                label_prefix="PENALTY BOX LOCK",
-                adapter=adapter,
-                overlay=None,
-                reason_text=reason,
-                context_str=context_str,
-                expected_epoch=eff_epoch,
-            )
-    else:
-        if _is_breach_epoch_superseded(adapter, eff_epoch):
-            return
-        log_event(
-            "CRITICAL",
-            "Open PnL flatten timed out — Cool-Down Lock DEFERRED until "
-            "halted/unfilled shares close!"
-        )
-        _enter_halt_breach_watch(
-            "OPEN_PNL",
-            reason,
-            context_str,
-            bool(has_options or opt_exec_now),
+    try:
+        all_flat = flatten_equities(
             adapter,
-            ui_button,
+            force_flatten=True,
+            include_options=opt_exec_now,
         )
+        with _in_flight_poll_lock:
+            if _is_breach_epoch_superseded(adapter, eff_epoch):
+                return
+            if all_flat:
+                pending_halt_breach = None
+        if all_flat:
+            log_event(
+                "GUARDRAIL",
+                "Open PnL bailout (Equities + Options BETA) confirmed 100% flat."
+                if opt_exec_now
+                else "Open PnL equity bailout confirmed 100% flat."
+            )
+            if cd_on:
+                alarm_active = False
+                start_cooldown_lock(
+                    cd_mins,
+                    ui_button,
+                    label_prefix="PENALTY BOX LOCK",
+                    adapter=adapter,
+                    overlay=None,
+                    reason_text=reason,
+                    context_str=context_str,
+                    expected_epoch=eff_epoch,
+                )
+        else:
+            if _is_breach_epoch_superseded(adapter, eff_epoch):
+                return
+            log_event(
+                "CRITICAL",
+                "Open PnL flatten timed out — Cool-Down Lock DEFERRED until "
+                "halted/unfilled shares close!"
+            )
+            _enter_halt_breach_watch(
+                "OPEN_PNL",
+                reason,
+                context_str,
+                bool(has_options or opt_exec_now),
+                adapter,
+                ui_button,
+            )
+    finally:
+        if pv_tok is not None:
+            _end_pre_lock_verify_pill(pv_tok, ui_button)
 
 
 def trigger_open_loss_cooldown(
@@ -33597,50 +35213,54 @@ def trigger_open_loss_cooldown(
         "GUARDRAIL",
         f"OPEN PnL CLOSED-TRADE COOLDOWN TRIGGERED: {reason} | {context_str}",
     )
-    all_flat = flatten_equities(
-        adapter,
-        force_flatten=True,
-        include_options=opt_exec_now,
-    )
-    with _in_flight_poll_lock:
-        if _is_breach_epoch_superseded(adapter, eff_epoch):
-            return
-        if all_flat:
-            pending_halt_breach = None
-    if all_flat:
-        log_event(
-            "GUARDRAIL",
-            "Open PnL Closed-Trade Cooldown confirmed 100% flat.",
-        )
-        alarm_active = False
-        start_cooldown_lock(
-            cd_mins,
-            ui_button,
-            label_prefix="PENALTY BOX LOCK",
-            adapter=adapter,
-            overlay=None,
-            reason_text=reason,
-            context_str=context_str,
-            expected_epoch=eff_epoch,
-        )
-    else:
-        if _is_breach_epoch_superseded(adapter, eff_epoch):
-            return
-        log_event(
-            "CRITICAL",
-            "Open PnL Closed-Trade Cooldown flatten timed out — Cool-Down Lock DEFERRED "
-            "until halted/unfilled shares close!",
-        )
-        _enter_halt_breach_watch(
-            "OPEN_PNL",
-            reason,
-            context_str,
-            bool(has_options or opt_exec_now),
+    pv_tok = _begin_pre_lock_verify_pill("COOLDOWN", adapter, eff_epoch, ui_button)
+    try:
+        all_flat = flatten_equities(
             adapter,
-            ui_button,
-            manual_options_only=False,
-            force_armed=True,
+            force_flatten=True,
+            include_options=opt_exec_now,
         )
+        with _in_flight_poll_lock:
+            if _is_breach_epoch_superseded(adapter, eff_epoch):
+                return
+            if all_flat:
+                pending_halt_breach = None
+        if all_flat:
+            log_event(
+                "GUARDRAIL",
+                "Open PnL Closed-Trade Cooldown confirmed 100% flat.",
+            )
+            alarm_active = False
+            start_cooldown_lock(
+                cd_mins,
+                ui_button,
+                label_prefix="PENALTY BOX LOCK",
+                adapter=adapter,
+                overlay=None,
+                reason_text=reason,
+                context_str=context_str,
+                expected_epoch=eff_epoch,
+            )
+        else:
+            if _is_breach_epoch_superseded(adapter, eff_epoch):
+                return
+            log_event(
+                "CRITICAL",
+                "Open PnL Closed-Trade Cooldown flatten timed out — Cool-Down Lock DEFERRED "
+                "until halted/unfilled shares close!",
+            )
+            _enter_halt_breach_watch(
+                "OPEN_PNL",
+                reason,
+                context_str,
+                bool(has_options or opt_exec_now),
+                adapter,
+                ui_button,
+                manual_options_only=False,
+                force_armed=True,
+            )
+    finally:
+        _end_pre_lock_verify_pill(pv_tok, ui_button)
 
 
 def trigger_consec_loss_cooldown(
@@ -33780,49 +35400,58 @@ def trigger_consec_loss_cooldown(
         "GUARDRAIL",
         f"CONSECUTIVE LOSS COOLDOWN TRIGGERED: {reason} | {context_str}"
     )
-    all_flat = flatten_equities(
-        adapter,
-        force_flatten=True,
-        include_options=opt_exec_now,
+    pv_tok = (
+        _begin_pre_lock_verify_pill("COOLDOWN", adapter, eff_epoch, ui_button)
+        if cd_on
+        else None
     )
-    with _in_flight_poll_lock:
-        if _is_breach_epoch_superseded(adapter, eff_epoch):
-            return
-        if all_flat:
-            pending_halt_breach = None
-    if all_flat:
-        log_event(
-            "GUARDRAIL",
-            "Consecutive Loss Cooldown confirmed 100% flat."
-        )
-        if cd_on:
-            alarm_active = False
-            start_cooldown_lock(
-                cd_mins,
-                ui_button,
-                label_prefix="TILT STREAK LOCK",
-                adapter=adapter,
-                overlay=None,
-                reason_text=reason,
-                context_str=context_str,
-                expected_epoch=eff_epoch,
-            )
-    else:
-        if _is_breach_epoch_superseded(adapter, eff_epoch):
-            return
-        log_event(
-            "CRITICAL",
-            "Consecutive Loss Cooldown flatten timed out — OS Lock DEFERRED "
-            "until halted/unfilled shares close!"
-        )
-        _enter_halt_breach_watch(
-            "CONSEC_LOSS",
-            reason,
-            context_str,
-            bool(has_options or opt_exec_now),
+    try:
+        all_flat = flatten_equities(
             adapter,
-            ui_button,
+            force_flatten=True,
+            include_options=opt_exec_now,
         )
+        with _in_flight_poll_lock:
+            if _is_breach_epoch_superseded(adapter, eff_epoch):
+                return
+            if all_flat:
+                pending_halt_breach = None
+        if all_flat:
+            log_event(
+                "GUARDRAIL",
+                "Consecutive Loss Cooldown confirmed 100% flat."
+            )
+            if cd_on:
+                alarm_active = False
+                start_cooldown_lock(
+                    cd_mins,
+                    ui_button,
+                    label_prefix="TILT STREAK LOCK",
+                    adapter=adapter,
+                    overlay=None,
+                    reason_text=reason,
+                    context_str=context_str,
+                    expected_epoch=eff_epoch,
+                )
+        else:
+            if _is_breach_epoch_superseded(adapter, eff_epoch):
+                return
+            log_event(
+                "CRITICAL",
+                "Consecutive Loss Cooldown flatten timed out — OS Lock DEFERRED "
+                "until halted/unfilled shares close!"
+            )
+            _enter_halt_breach_watch(
+                "CONSEC_LOSS",
+                reason,
+                context_str,
+                bool(has_options or opt_exec_now),
+                adapter,
+                ui_button,
+            )
+    finally:
+        if pv_tok is not None:
+            _end_pre_lock_verify_pill(pv_tok, ui_button)
 
 
 def terminate_selected_apps(adapter=None):
@@ -34079,63 +35708,22 @@ def trigger_lockdown(
         f"{reason} | {context_str}"
     )
 
-    all_flat = flatten_equities(
-        adapter,
-        include_options=opt_exec_now,
-    )
-    if _is_breach_epoch_superseded(adapter, eff_epoch):
-        return
-
-    if has_options and not opt_exec_now:
-        log_event(
-            "CRITICAL",
-            "OPTIONS ARE STILL OPEN! Holding off on App Kill / OS Lock "
-            "until options are manually flattened!"
-        )
-        _enter_halt_breach_watch(
-            "DAILY",
-            f"{reason} (CLOSE OPTIONS MANUALLY!)",
-            context_str,
-            True,
+    if lock_on:
+        alarm_active = False
+    pv_tok = _begin_pre_lock_verify_pill("LOCKDOWN", adapter, eff_epoch, ui_button)
+    try:
+        all_flat = flatten_equities(
             adapter,
-            ui_button,
-            is_weekly_breach=is_weekly_breach,
-            wtd_net_pnl=wtd_net_pnl,
-            also_daily_breach=also_daily_breach,
+            include_options=opt_exec_now,
         )
-        return
+        if _is_breach_epoch_superseded(adapter, eff_epoch):
+            return
 
-    if not all_flat:
-        opt_flag = bool(has_options or opt_exec_now)
-        log_event(
-            "CRITICAL",
-            "OS ACTIONS ABORTED: Positions (Equities/Options) still open! "
-            "Holding off on App Kill / OS Lock until halted/unfilled shares close!"
-            if opt_flag
-            else "OS ACTIONS ABORTED: Equity shares still open (halt / unfilled)! "
-            "Holding off on App Kill / OS Lock until shares close!"
-        )
-        _enter_halt_breach_watch(
-            "DAILY",
-            reason,
-            context_str,
-            opt_flag,
-            adapter,
-            ui_button,
-            is_weekly_breach=is_weekly_breach,
-            wtd_net_pnl=wtd_net_pnl,
-            also_daily_breach=also_daily_breach,
-        )
-        return
-
-    if adapter is not None:
-        rem_eq_final, rem_opts_final = _query_uncached_positions_with_retry(
-            adapter, retries=3, delay_s=0.35
-        )
-        if rem_opts_final is not None and len(rem_opts_final) > 0:
+        if has_options and not opt_exec_now:
             log_event(
                 "CRITICAL",
-                f"OS ACTIONS ABORTED: Unflattened option position(s) detected on final pre-lock check ({rem_opts_final})!",
+                "OPTIONS ARE STILL OPEN! Holding off on App Kill / OS Lock "
+                "until options are manually flattened!"
             )
             _enter_halt_breach_watch(
                 "DAILY",
@@ -34149,16 +35737,22 @@ def trigger_lockdown(
                 also_daily_breach=also_daily_breach,
             )
             return
-        if rem_eq_final is not None and len(rem_eq_final) > 0:
+
+        if not all_flat:
+            opt_flag = bool(has_options or opt_exec_now)
             log_event(
                 "CRITICAL",
-                f"OS ACTIONS ABORTED: Unflattened equity position(s) detected on final pre-lock check ({rem_eq_final})!",
+                "OS ACTIONS ABORTED: Positions (Equities/Options) still open! "
+                "Holding off on App Kill / OS Lock until halted/unfilled shares close!"
+                if opt_flag
+                else "OS ACTIONS ABORTED: Equity shares still open (halt / unfilled)! "
+                "Holding off on App Kill / OS Lock until shares close!"
             )
             _enter_halt_breach_watch(
                 "DAILY",
                 reason,
                 context_str,
-                False,
+                opt_flag,
                 adapter,
                 ui_button,
                 is_weekly_breach=is_weekly_breach,
@@ -34166,15 +35760,92 @@ def trigger_lockdown(
                 also_daily_breach=also_daily_breach,
             )
             return
-        if rem_eq_final is None or rem_opts_final is None:
+
+        if adapter is not None:
+            rem_eq_final, rem_opts_final = _query_uncached_positions_with_retry(
+                adapter, retries=3, delay_s=0.35
+            )
+            if rem_opts_final is not None and len(rem_opts_final) > 0:
+                log_event(
+                    "CRITICAL",
+                    f"OS ACTIONS ABORTED: Unflattened option position(s) detected on final pre-lock check ({rem_opts_final})!",
+                )
+                _enter_halt_breach_watch(
+                    "DAILY",
+                    f"{reason} (CLOSE OPTIONS MANUALLY!)",
+                    context_str,
+                    True,
+                    adapter,
+                    ui_button,
+                    is_weekly_breach=is_weekly_breach,
+                    wtd_net_pnl=wtd_net_pnl,
+                    also_daily_breach=also_daily_breach,
+                )
+                return
+            if rem_eq_final is not None and len(rem_eq_final) > 0:
+                log_event(
+                    "CRITICAL",
+                    f"OS ACTIONS ABORTED: Unflattened equity position(s) detected on final pre-lock check ({rem_eq_final})!",
+                )
+                _enter_halt_breach_watch(
+                    "DAILY",
+                    reason,
+                    context_str,
+                    False,
+                    adapter,
+                    ui_button,
+                    is_weekly_breach=is_weekly_breach,
+                    wtd_net_pnl=wtd_net_pnl,
+                    also_daily_breach=also_daily_breach,
+                )
+                return
+            if rem_eq_final is None or rem_opts_final is None:
+                log_event(
+                    "CRITICAL",
+                    f"OS ACTIONS ABORTED: Final pre-lock position check returned unverified API status "
+                    f"(Equities={rem_eq_final}, Options={rem_opts_final}) — entering watch until verified flat!",
+                )
+                _enter_halt_breach_watch(
+                    "DAILY",
+                    f"{reason} (UNVERIFIED POSITIONS — API RETRYING)",
+                    context_str,
+                    bool(has_options),
+                    adapter,
+                    ui_button,
+                    is_weekly_breach=is_weekly_breach,
+                    wtd_net_pnl=wtd_net_pnl,
+                    also_daily_breach=also_daily_breach,
+                )
+                return
+
+        with _in_flight_poll_lock:
+            if _is_breach_epoch_superseded(adapter, eff_epoch):
+                return
+            pending_halt_breach = None
+            is_locked_down = True
+            active_breach_source = "LIVE"
+            last_breach_trigger_net_pnl = trig_net_captured
+            _breach_pin_rt_pending = bool(
+                (not deferred_from_halt) and len(prev_pos_snapshot) > 0
+            )
+            _breach_pin_retired = False
+            _lock_from_presync_save = False
+            daily_breach_settings_prompted = False
+            recent_loss_timestamps.clear()
+        save_session_state(expected_epoch=eff_epoch, adapter_override=adapter)
+
+        kill_status = terminate_selected_apps(adapter=adapter)
+        if kill_status in ("ABORT_OPEN", "ABORT_UNVERIFIED"):
             log_event(
                 "CRITICAL",
-                f"OS ACTIONS ABORTED: Final pre-lock position check returned unverified API status "
-                f"(Equities={rem_eq_final}, Options={rem_opts_final}) — entering watch until verified flat!",
+                f"Daily OS Lock DEFERRED because pre-kill verification reported {kill_status} "
+                f"— entering Halt / Unfilled Watch until 100% flat!",
             )
             _enter_halt_breach_watch(
                 "DAILY",
-                f"{reason} (UNVERIFIED POSITIONS — API RETRYING)",
+                reason
+                if kill_status == "ABORT_OPEN"
+                else f"{reason} (UNVERIFIED POSITIONS — API RETRYING)",
                 context_str,
                 bool(has_options),
                 adapter,
@@ -34185,187 +35856,153 @@ def trigger_lockdown(
             )
             return
 
-    with _in_flight_poll_lock:
-        if _is_breach_epoch_superseded(adapter, eff_epoch):
-            return
-        pending_halt_breach = None
-        is_locked_down = True
-        active_breach_source = "LIVE"
-        last_breach_trigger_net_pnl = trig_net_captured
-        _breach_pin_rt_pending = bool(
-            (not deferred_from_halt) and len(prev_pos_snapshot) > 0
-        )
-        _breach_pin_retired = False
-        _lock_from_presync_save = False
-        daily_breach_settings_prompted = False
-        recent_loss_timestamps.clear()
-    save_session_state(expected_epoch=eff_epoch, adapter_override=adapter)
+        if not lock_on:
+            trigger_alarm(reason, ui_button, context_str)
 
-    kill_status = terminate_selected_apps(adapter=adapter)
-    if kill_status in ("ABORT_OPEN", "ABORT_UNVERIFIED"):
-        log_event(
-            "CRITICAL",
-            f"Daily OS Lock DEFERRED because pre-kill verification reported {kill_status} "
-            f"— entering Halt / Unfilled Watch until 100% flat!",
-        )
-        _enter_halt_breach_watch(
-            "DAILY",
-            reason
-            if kill_status == "ABORT_OPEN"
-            else f"{reason} (UNVERIFIED POSITIONS — API RETRYING)",
-            context_str,
-            bool(has_options),
-            adapter,
-            ui_button,
-            is_weekly_breach=is_weekly_breach,
-            wtd_net_pnl=wtd_net_pnl,
-            also_daily_breach=also_daily_breach,
-        )
-        return
-
-    if not lock_on:
-        trigger_alarm(reason, ui_button, context_str)
-
-    if lock_on:
-        alarm_active = False
-        if dl_mins > 0:
-            log_event(
-                "LOCKDOWN",
-                f"Confirmed flat. Starting persistent Daily OS Lock "
-                f"for {dl_mins:g} mins..."
-            )
-            start_cooldown_lock(
-                dl_mins,
-                ui_button,
-                label_prefix="DAILY BREACH OS LOCK",
-                adapter=adapter,
-                overlay=None,
-                reason_text=reason,
-                context_str=context_str,
-                deferred_from_halt=deferred_from_halt,
-                expected_epoch=eff_epoch,
-            )
-        else:
-            if _is_breach_epoch_superseded(adapter, eff_epoch):
-                return
-            if cooldown_active and _cooldown_worker_seq == _cooldown_seq_id:
-                cooldown_label = "DAILY BREACH OS LOCK"
-                if not is_demo_mode_active(adapter):
-                    config["active_cooldown_label"] = str(cooldown_label)
-                    save_config(config)
+        if lock_on:
+            alarm_active = False
+            if dl_mins > 0:
                 log_event(
                     "LOCKDOWN",
-                    f"Daily breach folded into active persistent {cooldown_label} "
-                    f"(preserving active lockout timer).",
+                    f"Confirmed flat. Starting persistent Daily OS Lock "
+                    f"for {dl_mins:g} mins..."
                 )
-                if _cooldown_lock_engaged_seq == _cooldown_seq_id:
-                    _run_post_lock_watchdog(
-                        adapter,
-                        ui_button,
-                        cooldown_label,
-                        was_flat_at_lock_start=True,
-                    )
-                else:
-                    log_event(
-                        "GUARDRAIL",
-                        f"Post-lock watchdog ({cooldown_label}) deferred until Windows OS lock engages.",
-                    )
-                return
-            log_event(
-                "LOCKDOWN",
-                "Confirmed flat. Showing Penalty Box briefing before one-shot Windows OS lock..."
-            )
-            demo_mode_one_shot = is_demo_mode_active(adapter)
-            prev_one_shot_ov = _active_penalty_box_overlay
-            _cooldown_seq_id += 1
-            one_shot_seq = _cooldown_seq_id
-            cooldown_active = True
-            if prev_one_shot_ov is not None and not getattr(prev_one_shot_ov, "closed", True):
-                try:
-                    prev_one_shot_ov.close()
-                except Exception:
-                    pass
-            eff_one_reason = (
-                f"Halt Ended & Position Confirmed Flat — Deferred Lockout ({reason})"
-                if deferred_from_halt
-                else reason
-            )
-            overlay = PenaltyBoxBriefingOverlay(
-                mode="DAILY_LOCKDOWN",
-                title=(
-                    "POST-HALT LOCKDOWN — HALT ENDED & POSITION FLAT"
-                    if deferred_from_halt
-                    else "DAILY RULEBOOK LOCKDOWN — MAX LOSS / PROFIT STOP"
-                ),
-                reason=eff_one_reason,
-                context_str=context_str,
-                lock_mins=dl_mins,
-                ui_anchor=ui_button,
-                flat_enabled=flat_on,
-                is_dry_run=demo_mode_one_shot,
-            )
-            overlay.open()
-            _active_penalty_box_overlay = overlay
-
-            def _one_shot_daily_lock():
-                global cooldown_active
-                try:
-                    if overlay is not None:
-                        overlay.mark_flat_confirmed(
-                            broker_name=getattr(
-                                adapter, "name", config.get("active_broker", "SCHWAB")
-                            )
-                        )
-                        overlay.wait_out_briefing_or_bypass(
-                            briefing_sec=(
-                                12.0
-                                if (demo_mode_one_shot and hud_root is not None)
-                                else (3.5 if demo_mode_one_shot else 15.0)
-                            ),
-                            abort_check=lambda: (
-                                (not cooldown_active)
-                                or (_cooldown_seq_id != one_shot_seq)
-                                or _is_breach_epoch_superseded(adapter, eff_epoch)
-                            ),
-                            ui_button=ui_button,
-                            label_prefix="DAILY BREACH OS LOCK",
-                        )
-                finally:
-                    if overlay is not None and not getattr(overlay, "closed", True):
-                        try:
-                            overlay.close()
-                        except Exception:
-                            pass
-                if (
-                    (not cooldown_active)
-                    or (_cooldown_seq_id != one_shot_seq)
-                    or _is_breach_epoch_superseded(adapter, eff_epoch)
-                ):
-                    if _cooldown_seq_id == one_shot_seq:
-                        cooldown_active = False
+                start_cooldown_lock(
+                    dl_mins,
+                    ui_button,
+                    label_prefix="DAILY BREACH OS LOCK",
+                    adapter=adapter,
+                    overlay=None,
+                    reason_text=reason,
+                    context_str=context_str,
+                    deferred_from_halt=deferred_from_halt,
+                    expected_epoch=eff_epoch,
+                )
+            else:
+                if _is_breach_epoch_superseded(adapter, eff_epoch):
                     return
-                cooldown_active = False
-                if demo_mode_one_shot:
+                if cooldown_active and _cooldown_worker_seq == _cooldown_seq_id:
+                    cooldown_label = "DAILY BREACH OS LOCK"
+                    if not is_demo_mode_active(adapter):
+                        config["active_cooldown_label"] = str(cooldown_label)
+                        save_config(config)
                     log_event(
-                        "SESSION",
-                        "[DEMO] Simulated one-shot Windows OS Lock (Workstation kept unlocked in Demo Mode).",
+                        "LOCKDOWN",
+                        f"Daily breach folded into active persistent {cooldown_label} "
+                        f"(preserving active lockout timer).",
                     )
-                else:
-                    flush_mobile_push_queue(timeout_s=1.0)
+                    if _cooldown_lock_engaged_seq == _cooldown_seq_id:
+                        _run_post_lock_watchdog(
+                            adapter,
+                            ui_button,
+                            cooldown_label,
+                            was_flat_at_lock_start=True,
+                        )
+                    else:
+                        log_event(
+                            "GUARDRAIL",
+                            f"Post-lock watchdog ({cooldown_label}) deferred until Windows OS lock engages.",
+                        )
+                    return
+                log_event(
+                    "LOCKDOWN",
+                    "Confirmed flat. Showing Penalty Box briefing before one-shot Windows OS lock..."
+                )
+                demo_mode_one_shot = is_demo_mode_active(adapter)
+                prev_one_shot_ov = _active_penalty_box_overlay
+                _cooldown_seq_id += 1
+                one_shot_seq = _cooldown_seq_id
+                cooldown_active = True
+                if prev_one_shot_ov is not None and not getattr(prev_one_shot_ov, "closed", True):
                     try:
-                        ctypes.windll.user32.LockWorkStation()
+                        prev_one_shot_ov.close()
                     except Exception:
                         pass
-                _run_post_lock_watchdog(
-                    adapter, ui_button, "ONE-SHOT DAILY OS LOCK"
+                eff_one_reason = (
+                    f"Halt Ended & Position Confirmed Flat — Deferred Lockout ({reason})"
+                    if deferred_from_halt
+                    else reason
                 )
-                if ui_button is not None:
-                    ui_button.after(
-                        2500,
-                        lambda: _prompt_daily_breach_settings_on_unlock(ui_button),
-                    )
+                one_shot_brief_s = (
+                    12.0
+                    if (demo_mode_one_shot and hud_root is not None)
+                    else (3.5 if demo_mode_one_shot else 15.0)
+                )
+                overlay = PenaltyBoxBriefingOverlay(
+                    mode="DAILY_LOCKDOWN",
+                    title=(
+                        "POST-HALT LOCKDOWN — HALT ENDED & POSITION FLAT"
+                        if deferred_from_halt
+                        else "DAILY RULEBOOK LOCKDOWN — MAX LOSS / PROFIT STOP"
+                    ),
+                    reason=eff_one_reason,
+                    context_str=context_str,
+                    lock_mins=dl_mins,
+                    ui_anchor=ui_button,
+                    flat_enabled=flat_on,
+                    is_dry_run=demo_mode_one_shot,
+                    briefing_sec=one_shot_brief_s,
+                )
+                overlay.open()
+                _active_penalty_box_overlay = overlay
 
-            threading.Thread(target=_one_shot_daily_lock, daemon=True).start()
+                def _one_shot_daily_lock():
+                    global cooldown_active
+                    try:
+                        if overlay is not None:
+                            overlay.mark_flat_confirmed(
+                                broker_name=getattr(
+                                    adapter, "name", config.get("active_broker", "SCHWAB")
+                                )
+                            )
+                            overlay.wait_out_briefing_or_bypass(
+                                briefing_sec=one_shot_brief_s,
+                                abort_check=lambda: (
+                                    (not cooldown_active)
+                                    or (_cooldown_seq_id != one_shot_seq)
+                                    or _is_breach_epoch_superseded(adapter, eff_epoch)
+                                ),
+                                ui_button=ui_button,
+                                label_prefix="DAILY BREACH OS LOCK",
+                            )
+                    finally:
+                        if overlay is not None and not getattr(overlay, "closed", True):
+                            try:
+                                overlay.close()
+                            except Exception:
+                                pass
+                    if (
+                        (not cooldown_active)
+                        or (_cooldown_seq_id != one_shot_seq)
+                        or _is_breach_epoch_superseded(adapter, eff_epoch)
+                    ):
+                        if _cooldown_seq_id == one_shot_seq:
+                            cooldown_active = False
+                        return
+                    cooldown_active = False
+                    if demo_mode_one_shot:
+                        log_event(
+                            "SESSION",
+                            "[DEMO] Simulated one-shot Windows OS Lock (Workstation kept unlocked in Demo Mode).",
+                        )
+                    else:
+                        flush_mobile_push_queue(timeout_s=1.0)
+                        try:
+                            ctypes.windll.user32.LockWorkStation()
+                        except Exception:
+                            pass
+                    _run_post_lock_watchdog(
+                        adapter, ui_button, "ONE-SHOT DAILY OS LOCK"
+                    )
+                    if ui_button is not None:
+                        ui_button.after(
+                            2500,
+                            lambda: _prompt_daily_breach_settings_on_unlock(ui_button),
+                        )
+
+                threading.Thread(target=_one_shot_daily_lock, daemon=True).start()
+    finally:
+        _end_pre_lock_verify_pill(pv_tok, ui_button)
 
 
 # ==========================================
@@ -39444,6 +41081,52 @@ def _is_unlatched_off_session_daily_breach(
     )
 
 
+def _compute_poll_sleep_s(
+    poll_sec,
+    iter_elapsed_s,
+    broker_name,
+    fresh_healthy_poll,
+    snap_was_cached=False,
+    rate_limit_until=0.0,
+    now_wall=None,
+):
+    """Computes single-shot poll sleep duration for `data_loop()`.
+    Uses fixed-cadence subtraction (`max(0.5, poll_sec - iter_elapsed_s)`)
+    ONLY on healthy, non-cached Schwab polls with `poll_sec >= 2.0` so real
+    cadence tracks the configured interval without crowding Schwab's 120/min
+    ceiling (`Poll=1`) or Webull's rate limits, while errors, cached snapshots,
+    and 429 holds strictly preserve legacy full post-completion sleep."""
+    try:
+        target_s = max(0.0, float(poll_sec))
+    except Exception:
+        target_s = 2.0
+    try:
+        elapsed_s = max(0.0, float(iter_elapsed_s))
+    except Exception:
+        elapsed_s = 0.0
+    try:
+        rl_until_f = float(rate_limit_until or 0.0)
+    except Exception:
+        rl_until_f = 0.0
+    cur_w = time.time() if now_wall is None else float(now_wall)
+    rl_rem = rl_until_f - cur_w if rl_until_f > 0.0 else 0.0
+
+    b_upper = str(broker_name or "").strip().upper()
+    if (
+        fresh_healthy_poll
+        and not snap_was_cached
+        and rl_rem <= 0.0
+        and b_upper == "SCHWAB"
+        and target_s >= 2.0
+    ):
+        rem_s = max(0.5, target_s - elapsed_s)
+    else:
+        rem_s = target_s
+    if rl_rem > 0.0:
+        rem_s = max(rem_s, min(5.0, rl_rem + 0.05))
+    return rem_s
+
+
 def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
     global start_equity, max_equity, daily_max_equity, daily_min_equity, last_flat_equity
     global anchor_cash_flow, _last_logged_unanchored_cash_flow
@@ -39499,6 +41182,8 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
         poll_sec = 2
         poll_ad = None
         snap_was_cached = False
+        had_valid_live_snap = False
+        fresh_healthy_poll = False
         poll_iter_t0 = time.monotonic()
         was_poll_1_launch = bool(first_poll_of_launch)
         acct_fetch_ms = 0.0
@@ -40950,7 +42635,8 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         prev_poll_sfx = (
                             f", PrevPoll(Open={format_dollar(_prev_poll_diag['open'])}, "
                             f"Net={format_dollar(_prev_poll_diag['net'])}, "
-                            f"dt={max(0.0, time.time() - _prev_poll_diag['ts']):.1f}s)"
+                            f"dt={max(0.0, time.time() - _prev_poll_diag['ts']):.1f}s, "
+                            f"fetch={acct_fetch_ms:.0f}ms)"
                         )
                     spike_ctx = (
                         f"Realized={format_dollar(realized_pnl)}, "
@@ -41495,7 +43181,8 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             pp_sfx = (
                                 f", PrevPoll(Open={format_dollar(_prev_poll_diag['open'])}, "
                                 f"Net={format_dollar(_prev_poll_diag['net'])}, "
-                                f"dt={max(0.0, time.time() - _prev_poll_diag['ts']):.1f}s)"
+                                f"dt={max(0.0, time.time() - _prev_poll_diag['ts']):.1f}s, "
+                                f"fetch={acct_fetch_ms:.0f}ms)"
                                 if (
                                     _prev_poll_diag["epoch"] == poll_epoch
                                     and _prev_poll_diag["ts"] > 0.0
@@ -41524,7 +43211,8 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             pp_sfx = (
                                 f", PrevPoll(Open={format_dollar(_prev_poll_diag['open'])}, "
                                 f"Net={format_dollar(_prev_poll_diag['net'])}, "
-                                f"dt={max(0.0, time.time() - _prev_poll_diag['ts']):.1f}s)"
+                                f"dt={max(0.0, time.time() - _prev_poll_diag['ts']):.1f}s, "
+                                f"fetch={acct_fetch_ms:.0f}ms)"
                                 if (
                                     _prev_poll_diag["epoch"] == poll_epoch
                                     and _prev_poll_diag["ts"] > 0.0
@@ -41579,7 +43267,8 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             pp_sfx = (
                                 f", PrevPoll(Open={format_dollar(_prev_poll_diag['open'])}, "
                                 f"Net={format_dollar(_prev_poll_diag['net'])}, "
-                                f"dt={max(0.0, time.time() - _prev_poll_diag['ts']):.1f}s)"
+                                f"dt={max(0.0, time.time() - _prev_poll_diag['ts']):.1f}s, "
+                                f"fetch={acct_fetch_ms:.0f}ms)"
                                 if (
                                     _prev_poll_diag["epoch"] == poll_epoch
                                     and _prev_poll_diag["ts"] > 0.0
@@ -41794,6 +43483,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                 is_fresh_hud_snap = bool(
                     not snap_was_cached and not reverify_deferred_cached
                 )
+                had_valid_live_snap = is_fresh_hud_snap
                 spark_snap_arg = None
                 if is_fresh_hud_snap and ENABLE_HUD_SPARKLINE:
                     try:
@@ -42152,6 +43842,11 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                             ),
                                         )
             consecutive_loop_exceptions = 0
+            fresh_healthy_poll = bool(
+                had_valid_live_snap
+                and consecutive_api_failures == 0
+                and not api_disconnect_alerted
+            )
 
         except Exception as e:
             consecutive_loop_exceptions += 1
@@ -42167,21 +43862,32 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     force_repeat=(consecutive_loop_exceptions == 3),
                 )
 
-        rem_sleep = float(poll_sec)
-        if snap_was_cached and poll_ad is not None:
-            rl_until_slp = float(
-                getattr(poll_ad, "_rate_limit_until", 0.0) or 0.0
-            )
-            rl_rem = rl_until_slp - time.time()
-            if rl_rem > 0.0:
-                rem_sleep = max(rem_sleep, min(5.0, rl_rem + 0.05))
-        while rem_sleep > 0:
-            sl_step = min(0.25, rem_sleep)
+        iter_elapsed_s = max(0.0, time.monotonic() - poll_iter_t0)
+        rem_sleep = _compute_poll_sleep_s(
+            poll_sec=poll_sec,
+            iter_elapsed_s=iter_elapsed_s,
+            broker_name=(getattr(poll_ad, "name", "") if poll_ad is not None else ""),
+            fresh_healthy_poll=fresh_healthy_poll,
+            snap_was_cached=snap_was_cached,
+            rate_limit_until=(
+                float(getattr(poll_ad, "_rate_limit_until", 0.0) or 0.0)
+                if poll_ad is not None
+                else 0.0
+            ),
+        )
+        sleep_deadline = time.monotonic() + rem_sleep
+        rem_budget = rem_sleep
+        while rem_budget > 0.0:
+            rem_mono = sleep_deadline - time.monotonic()
+            rem_eff = min(rem_budget, rem_mono)
+            if rem_eff <= 0.0:
+                break
+            sl_step = min(0.25, rem_eff)
             if _data_loop_wake_event.wait(timeout=sl_step):
                 _data_loop_wake_event.clear()
                 _touch_data_loop_heartbeat()
                 break
-            rem_sleep -= sl_step
+            rem_budget -= sl_step
             _touch_data_loop_heartbeat()
 
 
@@ -44157,6 +45863,9 @@ def show_preflight_window(
         "cb_mute_all": None,
         "cb_voice_cues": None,
         "cb_upside_chime": None,
+        "cb_lockout_sting": None,
+        "btn_preview_sting": None,
+        "lbl_sting_hint": None,
         "lbl_silent_badge": None,
         "refresh_vol_slider_fn": None,
         "btn_test_audio": None,
@@ -44925,6 +46634,11 @@ def show_preflight_window(
     var_upside_chime = tk.BooleanVar(
         value=config.get("enable_upside_chime", True)
     )
+    var_lockout_sting = tk.BooleanVar(
+        value=bool(config.get("enable_lockout_sting", False))
+    )
+    if bool(config.get("enable_lockout_sting", False)):
+        ensure_lockout_sting_clips_async()
     var_audio_test = tk.StringVar(value="Warning Siren (Short Preview)")
     selected_hud_columns = list(get_active_hud_columns(config))
     var_poll = tk.StringVar(value=str(int(config["poll_interval"])))
@@ -45179,29 +46893,71 @@ def show_preflight_window(
         ent.bind("<Destroy>", _on_destroy, add="+")
 
     _perm_probe_state = {
-        "in_flight": False,
+        "gen": 0,
+        "seq": 0,
+        "in_flight_token": None,
+        "in_flight_seq": None,
+        "in_flight_cbs": [],
         "last_probed_key": None,
         "last_probed_ts": 0.0,
+        "bg_sync_pending": bool(
+            parent is None
+            and getattr(active_adapter, "_fast_auth_deferred", False)
+        ),
         "auto_alerted_blocked_keys": set(),
     }
 
+    def _drain_perm_probe_cbs(cbs_list):
+        items = list(cbs_list or ())
+        if isinstance(cbs_list, list):
+            cbs_list.clear()
+        for cb_fn in items:
+            if callable(cb_fn):
+                try:
+                    cb_fn()
+                except Exception:
+                    pass
+
+    def _reset_perm_probe_state(clear_blocked_broker=None):
+        _perm_probe_state["gen"] = int(_perm_probe_state.get("gen", 0)) + 1
+        _perm_probe_state["in_flight_token"] = None
+        _perm_probe_state["in_flight_seq"] = None
+        old_cbs_ref = _perm_probe_state.get("in_flight_cbs")
+        _perm_probe_state["in_flight_cbs"] = []
+        _perm_probe_state["last_probed_key"] = None
+        _perm_probe_state["last_probed_ts"] = 0.0
+        _perm_probe_state["bg_sync_pending"] = False
+        if clear_blocked_broker:
+            b_clr = str(clear_blocked_broker).upper()
+            _perm_probe_state["auto_alerted_blocked_keys"] = {
+                k
+                for k in _perm_probe_state["auto_alerted_blocked_keys"]
+                if not (isinstance(k, tuple) and len(k) >= 1 and str(k[0]).upper() == b_clr)
+            }
+        _drain_perm_probe_cbs(old_cbs_ref)
+
     def _trigger_trade_perm_probe(force_recheck=False, on_done_cb=None):
         ad = active_adapter
-        if ad is None or not getattr(ad, "account_id", ""):
-            if callable(on_done_cb):
-                try:
-                    on_done_cb()
-                except Exception:
-                    pass
+        acct_id = str(getattr(ad, "account_id", "") or "") if ad is not None else ""
+        if ad is None or not acct_id:
+            _drain_perm_probe_cbs([on_done_cb] if callable(on_done_cb) else [])
             return
         if not hasattr(ad, "check_trading_permission_preview"):
-            if callable(on_done_cb):
-                try:
-                    on_done_cb()
-                except Exception:
-                    pass
+            _drain_perm_probe_cbs([on_done_cb] if callable(on_done_cb) else [])
             return
-        key = (ad.name, ad.account_id)
+        if not force_recheck and (
+            _perm_probe_state.get("bg_sync_pending", False)
+            or getattr(ad, "_token_hard_expired", False)
+        ):
+            _drain_perm_probe_cbs([on_done_cb] if callable(on_done_cb) else [])
+            return
+        cur_gen = int(_perm_probe_state.get("gen", 0))
+        key = (ad.name, acct_id)
+        active_tok = (cur_gen, key)
+        if _perm_probe_state.get("in_flight_token") == active_tok:
+            if callable(on_done_cb):
+                _perm_probe_state["in_flight_cbs"].append(on_done_cb)
+            return
         cached_perm = (
             ad.get_cached_trading_permission()
             if hasattr(ad, "get_cached_trading_permission")
@@ -45213,20 +46969,20 @@ def show_preflight_window(
             and (time.time() - float(_perm_probe_state.get("last_probed_ts", 0.0)))
             <= 120.0
         )
-        if not force_recheck and (
-            st != "UNCONFIRMED"
-            or _perm_probe_state["in_flight"]
-            or recently_probed_same
-        ):
-            if callable(on_done_cb):
-                try:
-                    on_done_cb()
-                except Exception:
-                    pass
+        if not force_recheck and (st != "UNCONFIRMED" or recently_probed_same):
+            _drain_perm_probe_cbs([on_done_cb] if callable(on_done_cb) else [])
             return
-        if _perm_probe_state["in_flight"]:
-            return
-        _perm_probe_state["in_flight"] = True
+        prev_cbs_ref = _perm_probe_state.get("in_flight_cbs")
+        _perm_probe_state["in_flight_cbs"] = []
+        if prev_cbs_ref:
+            _drain_perm_probe_cbs(prev_cbs_ref)
+        my_seq = int(_perm_probe_state.get("seq", 0)) + 1
+        _perm_probe_state["seq"] = my_seq
+        my_cbs = [on_done_cb] if callable(on_done_cb) else []
+        had_explicit_cb = bool(my_cbs)
+        _perm_probe_state["in_flight_token"] = active_tok
+        _perm_probe_state["in_flight_seq"] = my_seq
+        _perm_probe_state["in_flight_cbs"] = my_cbs
         _perm_probe_state["last_probed_key"] = key
         _perm_probe_state["last_probed_ts"] = time.time()
 
@@ -45239,38 +46995,59 @@ def show_preflight_window(
             except Exception:
                 pass
             finally:
-                _perm_probe_state["in_flight"] = False
-
                 def _on_probe_ui_done():
                     try:
+                        if _perm_probe_state.get("in_flight_seq") == my_seq:
+                            _perm_probe_state["in_flight_token"] = None
+                            _perm_probe_state["in_flight_seq"] = None
+                            _perm_probe_state["in_flight_cbs"] = []
                         if pf_timer_state.get("closing") or not pf.winfo_exists():
                             return
-                        _render_card3_telemetry_live(force=True)
-                        if callable(on_done_cb):
-                            try:
-                                on_done_cb()
-                            except Exception:
-                                pass
+                        is_current = bool(
+                            int(_perm_probe_state.get("gen", 0)) == cur_gen
+                            and active_adapter is ad
+                            and str(getattr(ad, "account_id", "") or "") == acct_id
+                        )
+                        if is_current:
+                            _render_card3_telemetry_live(force=True)
+                        had_any_cb = bool(had_explicit_cb or my_cbs)
+                        _drain_perm_probe_cbs(my_cbs)
                         if (
-                            res_st == "BLOCKED"
+                            is_current
+                            and res_st == "BLOCKED"
                             and key not in _perm_probe_state["auto_alerted_blocked_keys"]
-                            and on_done_cb is None
+                            and not had_any_cb
                         ):
                             _perm_probe_state["auto_alerted_blocked_keys"].add(key)
-                            pf.after(
-                                120,
-                                lambda: open_trade_api_permission_dialog(
-                                    auto_opened_on_block=True
-                                ),
-                            )
+
+                            def _maybe_open_blocked_dlg():
+                                if (
+                                    not pf_timer_state.get("closing")
+                                    and pf.winfo_exists()
+                                    and int(_perm_probe_state.get("gen", 0)) == cur_gen
+                                    and active_adapter is ad
+                                    and str(getattr(ad, "account_id", "") or "") == acct_id
+                                ):
+                                    open_trade_api_permission_dialog(
+                                        auto_opened_on_block=True
+                                    )
+
+                            pf.after(120, _maybe_open_blocked_dlg)
                     except Exception:
                         pass
 
                 try:
-                    if not pf_timer_state.get("closing") and pf.winfo_exists():
+                    if not pf_timer_state.get("closing"):
                         pf.after(0, _on_probe_ui_done)
+                    elif _perm_probe_state.get("in_flight_seq") == my_seq:
+                        _perm_probe_state["in_flight_token"] = None
+                        _perm_probe_state["in_flight_seq"] = None
+                        _perm_probe_state["in_flight_cbs"] = []
                 except Exception:
-                    pass
+                    if _perm_probe_state.get("in_flight_seq") == my_seq:
+                        _perm_probe_state["in_flight_token"] = None
+                        _perm_probe_state["in_flight_seq"] = None
+                        _perm_probe_state["in_flight_cbs"] = []
 
         threading.Thread(target=_probe_worker, daemon=True).start()
 
@@ -46170,6 +47947,8 @@ def show_preflight_window(
                         _acct_sw_ad = active_adapter
                         _acct_sw_ep = get_adapter_epoch()
                         _acct_sw_id = acct_id
+                        if getattr(_acct_sw_ad, "_fast_auth_deferred", False):
+                            _perm_probe_state["bg_sync_pending"] = True
 
                         def _bg_acct_switch_sync():
                             sw_snap = None
@@ -46303,8 +48082,15 @@ def show_preflight_window(
                                     active_adapter is not _acct_sw_ad
                                     or get_adapter_epoch() != _acct_sw_ep
                                     or getattr(_acct_sw_ad, "account_id", "") != _acct_sw_id
-                                    or sw_snap is None
                                 ):
+                                    return
+                                _perm_probe_state["bg_sync_pending"] = False
+                                if getattr(_acct_sw_ad, "_token_hard_expired", False):
+                                    _sync_broker_acct_pills()
+                                    _render_card3_telemetry_live(force=True)
+                                    return
+                                if sw_snap is None:
+                                    _trigger_trade_perm_probe(force_recheck=False)
                                     return
                                 s_eq, s_fl, s_opnl, s_pos, _ = sw_snap
                                 if s_eq is not None and s_eq > 0:
@@ -46351,11 +48137,12 @@ def show_preflight_window(
                                     _sync_prefs_modal_state()
                                 except Exception:
                                     pass
+                                _trigger_trade_perm_probe(force_recheck=False)
 
                             try:
                                 pf.after(0, _apply_acct_sw_on_ui)
                             except Exception:
-                                pass
+                                _perm_probe_state["bg_sync_pending"] = False
 
                         threading.Thread(
                             target=_bg_acct_switch_sync, daemon=True
@@ -47604,6 +49391,14 @@ def show_preflight_window(
                         var_revert_done_today.set(False)
                         _pf_initial_shown["needs_bg_sync"] = False
                         _initial_positions_verified = False
+                        _perm_probe_state["bg_sync_pending"] = False
+                        _perm_probe_state["gen"] = int(_perm_probe_state.get("gen", 0)) + 1
+                        _perm_probe_state["in_flight_token"] = None
+                        _perm_probe_state["in_flight_seq"] = None
+                        _acct_prev_cbs = _perm_probe_state.get("in_flight_cbs")
+                        _perm_probe_state["in_flight_cbs"] = []
+                        if _acct_prev_cbs:
+                            _drain_perm_probe_cbs(_acct_prev_cbs)
                         active_adapter.account_id = chosen_id
                         config["brokers"][active_adapter.name]["selected_account_id"] = chosen_id
                         log_event(
@@ -47696,6 +49491,7 @@ def show_preflight_window(
                         _initial_positions_verified = False
                         active_adapter = new_ad
                         config["active_broker"] = chosen
+                        _reset_perm_probe_state(clear_blocked_broker=None)
                         populate_account_dropdown()
                         broker_reconfig_in_progress = False
                         refresh_baseline_preview(force_restore=True)
@@ -47819,6 +49615,7 @@ def show_preflight_window(
                     _initial_positions_verified = False
                     active_adapter = new_ad
                     config["active_broker"] = chosen
+                    _reset_perm_probe_state(clear_blocked_broker=chosen)
                     populate_account_dropdown()
                     broker_reconfig_in_progress = False
                     refresh_baseline_preview(force_restore=True)
@@ -50126,15 +51923,15 @@ def show_preflight_window(
 
         hdr_r = tk.Frame(dlg, bg="#0d1117")
         hdr_r.pack(fill="x", pady=(0, 6))
-        tk.Label(
+        _make_emoji_header_label(
             hdr_r,
             text=(
-                "⏸  QUICK CHECK — EXPAND WEEKLY ROOM VIA BACKFILL?"
+                "⚠️  QUICK CHECK — EXPAND WEEKLY ROOM VIA BACKFILL?"
                 if is_bf_ctx
                 else (
-                    "⏸  WEEKLY STOP BREACHED — LOOSEN WEEKLY LIMIT?"
+                    "⚠️  WEEKLY STOP BREACHED — LOOSEN WEEKLY LIMIT?"
                     if was_breached
-                    else "⏸  QUICK CHECK — LOOSEN WEEKLY LIMIT MID-WEEK?"
+                    else "⚠️  QUICK CHECK — LOOSEN WEEKLY LIMIT MID-WEEK?"
                 )
             ),
             font=("Arial", 12, "bold"),
@@ -50148,43 +51945,54 @@ def show_preflight_window(
             font=("Arial", 8, "bold"),
             fg="#fca5a5" if was_breached else "#fde68a",
             bg="#311820" if was_breached else "#33220c",
+            highlightthickness=1,
+            highlightbackground="#991b1b" if was_breached else "#92400e",
             padx=8,
             pady=3,
         ).pack(side="right", padx=(12, 0))
 
         wb = tk.Frame(
             dlg,
-            bg="#3b1d0c",
+            bg="#1f1710",
             bd=0,
             highlightthickness=1,
-            highlightbackground="#f59e0b",
-            padx=14,
-            pady=10,
+            highlightbackground="#b45309",
         )
         wb.pack(fill="x", pady=(0, 12))
+        NeonBarCanvas(
+            wb, core_color="#f59e0b", card_bg="#1f1710", glow_on=True
+        ).pack(side="left", fill="y")
+        wb_body = tk.Frame(wb, bg="#1f1710", padx=16, pady=12)
+        wb_body.pack(side="left", fill="both", expand=True)
         tk.Label(
-            wb,
+            wb_body,
             text="YOU SET THIS WEEKLY CAP WHEN YOUR HEAD WAS CLEAR",
             font=("Arial", 10, "bold"),
-            fg="#fef3c7",
-            bg="#3b1d0c",
+            fg="#fbbf24",
+            bg="#1f1710",
             anchor="w",
         ).pack(fill="x")
-        tk.Label(
-            wb,
-            text=(
-                f"Importing/adjusting prior days shifts WTD PnL from {wtd_str} → {new_wtd_str} (Weekly Stop: {old_st_str})\n"
-                "and expands your weekly drawdown room while already in drawdown. Take 5 seconds before confirming."
-                if is_bf_ctx
-                else f"Moving your Weekly Stop from {old_st_str} → {new_st_str} while WTD PnL is at {wtd_str}\n"
-                "opens the door to a multi-day drawdown spiral. Take 5 seconds before confirming."
-            ),
-            font=("Arial", 9, "bold"),
-            fg="#fde68a",
-            bg="#3b1d0c",
-            anchor="w",
-            justify="left",
-        ).pack(fill="x", pady=(3, 0))
+        _wk_wb_lines = (
+            (
+                f"Importing/adjusting prior days shifts WTD PnL from {wtd_str} → {new_wtd_str} (Weekly Stop: {old_st_str})",
+                "and expands your weekly drawdown room while already in drawdown. Take 5 seconds before confirming.",
+            )
+            if is_bf_ctx
+            else (
+                f"Moving your Weekly Stop from {old_st_str} → {new_st_str} while WTD PnL is at {wtd_str}",
+                "opens the door to a multi-day drawdown spiral. Take 5 seconds before confirming.",
+            )
+        )
+        for _wi, _wl in enumerate(_wk_wb_lines):
+            tk.Label(
+                wb_body,
+                text=_wl,
+                font=("Arial", 10, "bold"),
+                fg="#f1f5f9",
+                bg="#1f1710",
+                anchor="w",
+                justify="left",
+            ).pack(fill="x", pady=(6, 0) if _wi == 0 else (4, 0))
 
         card_o = tk.Frame(
             dlg,
@@ -51521,6 +53329,7 @@ def show_preflight_window(
         "reanchor": var_reanchor,
         "voice_cues": var_voice_cues,
         "upside_chime": var_upside_chime,
+        "lockout_sting": var_lockout_sting,
         "pm_w1_on": var_pm_w1_on,
         "pm_w2_on": var_pm_w2_on,
         "pm_lock_on": var_pm_lock_on,
@@ -52016,6 +53825,18 @@ def show_preflight_window(
         var_upside_chime.set(
             src.get("enable_upside_chime", DEFAULT_CONFIG["enable_upside_chime"])
         )
+        _prefs_trace_state["suppress_user_toggle"] = True
+        try:
+            var_lockout_sting.set(
+                bool(
+                    src.get(
+                        "enable_lockout_sting",
+                        DEFAULT_CONFIG["enable_lockout_sting"],
+                    )
+                )
+            )
+        finally:
+            _prefs_trace_state["suppress_user_toggle"] = False
         var_pm_w1_on.set(
             src.get("enable_pm_warn_1", DEFAULT_CONFIG["enable_pm_warn_1"])
         )
@@ -52180,6 +54001,7 @@ def show_preflight_window(
                 "enable_voice_cues": bool(var_voice_cues.get()),
                 "tts_voice": TTS_LABEL_TO_ID.get(var_tts_voice.get(), "Zira"),
                 "enable_upside_chime": bool(var_upside_chime.get()),
+                "enable_lockout_sting": bool(var_lockout_sting.get()),
                 "enable_pm_warn_1": bool(var_pm_w1_on.get()),
                 "enable_pm_warn_2": bool(var_pm_w2_on.get()),
                 "enable_pm_lock": bool(var_pm_lock_on.get()),
@@ -52315,6 +54137,7 @@ def show_preflight_window(
                     var_tts_voice.get(), "Zira"
                 )
                 new_cfg["enable_upside_chime"] = bool(var_upside_chime.get())
+                new_cfg["enable_lockout_sting"] = bool(var_lockout_sting.get())
                 new_cfg["auto_share_sanitized_logs"] = bool(
                     var_auto_share_logs.get()
                 )
@@ -52335,6 +54158,8 @@ def show_preflight_window(
                 if config.get("preflight_y") is not None:
                     new_cfg["preflight_y"] = config["preflight_y"]
                 save_config(new_cfg)
+                if bool(new_cfg.get("enable_lockout_sting", False)):
+                    ensure_lockout_sting_clips_async()
             except Exception as save_err:
                 log_event(
                     "ERROR",
@@ -52629,6 +54454,7 @@ def show_preflight_window(
                 var_tts_voice.get(), "Zira"
             )
             new_cfg["enable_upside_chime"] = bool(var_upside_chime.get())
+            new_cfg["enable_lockout_sting"] = bool(var_lockout_sting.get())
             new_cfg["enable_pm_warn_1"] = bool(var_pm_w1_on.get())
             new_cfg["enable_pm_warn_2"] = bool(var_pm_w2_on.get())
             new_cfg["enable_pm_lock"] = bool(var_pm_lock_on.get())
@@ -53378,6 +55204,8 @@ def show_preflight_window(
                     save_config(new_cfg)
                 finally:
                     _active_weekly_clear_ctx["keys"] = prev_clr_sl
+            if bool(new_cfg.get("enable_lockout_sting", False)):
+                ensure_lockout_sting_clips_async()
             log_event("CONFIG", format_config_summary(new_cfg))
             hud_refresh_failed_norm = False
             try:
@@ -55215,7 +57043,7 @@ def show_preflight_window(
         ent_d_end.pack(side="left")
         tk.Label(
             tw_time_row,
-            text="(24h or AM/PM, e.g. 09:30 – 11:30)",
+            text="(e.g. 7a, 9:30 AM, 12p, or 16:00)",
             font=("Arial", 8, "bold"),
             fg="#64748b",
             bg="#131922",
@@ -55231,6 +57059,15 @@ def show_preflight_window(
             bg="#131922",
         ).pack(side="left", padx=(22, 6))
         tw_chip_btns = []
+
+        def _apply_quick_window(s_val, e_val):
+            d_tw_on.set(True)
+            d_tw_start.set(s_val)
+            d_tw_end.set(e_val)
+            _set_time_rim(ent_d_start, "start", False)
+            _set_time_rim(ent_d_end, "end", False)
+            _clear_err("start", "end", "window")
+
         for _cw_lbl, _cw_s, _cw_e in (
             ("Morning 9:30–11:30", "09:30", "11:30"),
             ("Skip Open 9:45–15:55", "09:45", "15:55"),
@@ -55251,11 +57088,7 @@ def show_preflight_window(
                 height=22,
                 pad_x=14,
                 state="disabled" if is_locked else "normal",
-                command=lambda s=_cw_s, e=_cw_e: (
-                    d_tw_on.set(True),
-                    d_tw_start.set(s),
-                    d_tw_end.set(e),
-                ),
+                command=lambda s=_cw_s, e=_cw_e: _apply_quick_window(s, e),
             )
             _b_cw.pack(side="left", padx=(0, 6))
             tw_chip_btns.append(_b_cw)
@@ -55364,6 +57197,168 @@ def show_preflight_window(
             justify="left",
         ).pack(fill="x", pady=(0, 12))
 
+        _err = {"owner": None}
+        _rim_bad = {"start": False, "end": False}
+
+        def _set_err(owner, text):
+            _err["owner"] = owner
+            try:
+                if lbl_d_err.winfo_exists():
+                    lbl_d_err.config(text=str(text))
+            except Exception:
+                pass
+
+        def _clear_err(*owners):
+            if not owners or _err["owner"] in owners:
+                _err["owner"] = None
+                try:
+                    if lbl_d_err.winfo_exists():
+                        lbl_d_err.config(text="")
+                except Exception:
+                    pass
+
+        def _set_time_rim(ent, key, bad):
+            is_bad = bool(bad)
+            _rim_bad[key] = is_bad
+            try:
+                if ent.winfo_exists():
+                    ent.config(
+                        highlightbackground="#f43f5e" if is_bad else "#2e526e",
+                        highlightcolor="#f43f5e" if is_bad else "#38bdf8",
+                    )
+            except Exception:
+                pass
+
+        def _set_mt_rim(bad):
+            is_bad = bool(bad)
+            try:
+                if ent_d_mt.winfo_exists():
+                    ent_d_mt.config(
+                        highlightbackground="#f43f5e" if is_bad else "#2e526e",
+                        highlightcolor="#f43f5e" if is_bad else "#38bdf8",
+                    )
+            except Exception:
+                pass
+
+        def _focus_select_entry(ent):
+            try:
+                if ent.winfo_exists() and str(ent.cget("state")) == "normal":
+                    ent.focus_set()
+                    ent.selection_range(0, "end")
+                    ent.icursor("end")
+            except Exception:
+                pass
+
+        def _attach_et_time_entry_behavior(ent, var_obj, key):
+            def _on_double_click(_ev=None):
+                try:
+                    if not ent.winfo_exists() or str(ent.cget("state")) != "normal":
+                        return None
+                    ent.focus_set()
+                    ent.selection_range(0, "end")
+                    ent.icursor("end")
+                except Exception:
+                    return None
+                return "break"
+
+            def _on_focus_out(_ev=None):
+                try:
+                    if not ent.winfo_exists() or str(ent.cget("state")) != "normal":
+                        return
+                    raw_s = str(var_obj.get()).strip()
+                    if not raw_s:
+                        if bool(d_tw_on.get()):
+                            _set_time_rim(ent, key, True)
+                        return
+                    mins = parse_et_time_to_minutes(raw_s, None)
+                    if mins is not None:
+                        formatted = format_minutes_as_hhmm(mins)
+                        if var_obj.get() != formatted:
+                            var_obj.set(formatted)
+                        if key == "end" and _err["owner"] == "window":
+                            s_chk = parse_et_time_to_minutes(d_tw_start.get(), None)
+                            if s_chk is not None and (mins - s_chk) >= 5:
+                                _set_time_rim(ent, key, False)
+                                _clear_err("window")
+                        else:
+                            _set_time_rim(ent, key, False)
+                            _clear_err(key)
+                    else:
+                        _set_time_rim(ent, key, True)
+                except Exception:
+                    pass
+
+            def _on_var_write(*_):
+                try:
+                    if not ent.winfo_exists() or str(ent.cget("state")) != "normal":
+                        return
+                    cur_m = parse_et_time_to_minutes(var_obj.get(), None)
+                    if cur_m is not None:
+                        if _err["owner"] == key:
+                            _clear_err(key)
+                        if _rim_bad.get(key) and not (
+                            key == "end" and _err["owner"] == "window"
+                        ):
+                            _set_time_rim(ent, key, False)
+                    if _err["owner"] == "window":
+                        s_chk = parse_et_time_to_minutes(d_tw_start.get(), None)
+                        e_chk = parse_et_time_to_minutes(d_tw_end.get(), None)
+                        if (
+                            s_chk is not None
+                            and e_chk is not None
+                            and (e_chk - s_chk) >= 5
+                        ):
+                            _set_time_rim(ent_d_start, "start", False)
+                            _set_time_rim(ent_d_end, "end", False)
+                            _clear_err("window")
+                except Exception:
+                    pass
+
+            ent.bind("<Double-Button-1>", _on_double_click)
+            ent.bind("<FocusOut>", _on_focus_out, add="+")
+            ent._et_double_click_handler = _on_double_click
+            ent._et_focus_out_handler = _on_focus_out
+            trace_id = var_obj.trace_add("write", _on_var_write)
+
+            def _on_destroy(event=None):
+                if event is not None and getattr(event, "widget", None) is not ent:
+                    return
+                try:
+                    var_obj.trace_remove("write", trace_id)
+                except Exception:
+                    pass
+
+            ent.bind("<Destroy>", _on_destroy, add="+")
+
+        _attach_et_time_entry_behavior(ent_d_start, d_tw_start, "start")
+        _attach_et_time_entry_behavior(ent_d_end, d_tw_end, "end")
+
+        def _on_mt_var_write(*_):
+            try:
+                if not ent_d_mt.winfo_exists() or str(ent_d_mt.cget("state")) != "normal":
+                    return
+                raw_m = str(d_mt_max.get()).strip()
+                if not raw_m:
+                    return
+                mv = float(raw_m)
+                if math.isfinite(mv) and int(round(abs(mv))) >= 1:
+                    _set_mt_rim(False)
+                    _clear_err("mt")
+            except Exception:
+                pass
+
+        _mt_trace_id = d_mt_max.trace_add("write", _on_mt_var_write)
+
+        def _on_mt_destroy(event=None):
+            if event is not None and getattr(event, "widget", None) is not ent_d_mt:
+                return
+            try:
+                d_mt_max.trace_remove("write", _mt_trace_id)
+            except Exception:
+                pass
+
+        ent_d_mt.bind("<Destroy>", _on_mt_destroy, add="+")
+
         def _sync_pacing_modal_dimming(*_):
             if is_locked:
                 cb_d_tw.config(state="disabled")
@@ -55372,6 +57367,9 @@ def show_preflight_window(
                 cb_d_flat.config(state="disabled")
                 cb_d_mt.config(state="disabled")
                 ent_d_mt.config(state="disabled")
+                _set_time_rim(ent_d_start, "start", False)
+                _set_time_rim(ent_d_end, "end", False)
+                _set_mt_rim(False)
                 return
             tw_en = bool(d_tw_on.get())
             ent_d_start.config(state="normal" if tw_en else "disabled")
@@ -55382,9 +57380,16 @@ def show_preflight_window(
                 state="normal" if tw_en else "disabled",
                 fg="#cbd5e1" if tw_en else "#526070",
             )
+            if not tw_en:
+                _set_time_rim(ent_d_start, "start", False)
+                _set_time_rim(ent_d_end, "end", False)
+                _clear_err("start", "end", "window")
             mt_en = bool(d_mt_on.get())
             ent_d_mt.config(state="normal" if mt_en else "disabled")
             lbl_d_mt.config(fg="#97a7b9" if mt_en else "#526070")
+            if not mt_en:
+                _set_mt_rim(False)
+                _clear_err("mt")
 
         d_tw_on.trace_add("write", _sync_pacing_modal_dimming)
         d_mt_on.trace_add("write", _sync_pacing_modal_dimming)
@@ -55394,31 +57399,49 @@ def show_preflight_window(
             if is_locked:
                 _on_cancel()
                 return
+            _set_time_rim(ent_d_start, "start", False)
+            _set_time_rim(ent_d_end, "end", False)
+            _clear_err("start", "end", "window", "mt")
             s_m = parse_et_time_to_minutes(d_tw_start.get(), None)
             e_m = parse_et_time_to_minutes(d_tw_end.get(), None)
-            if bool(d_tw_on.get()) or (
-                str(d_tw_start.get()).strip() or str(d_tw_end.get()).strip()
-            ):
+            if bool(d_tw_on.get()):
+                if s_m is not None:
+                    s_fmt = format_minutes_as_hhmm(s_m)
+                    if d_tw_start.get() != s_fmt:
+                        d_tw_start.set(s_fmt)
+                if e_m is not None:
+                    e_fmt = format_minutes_as_hhmm(e_m)
+                    if d_tw_end.get() != e_fmt:
+                        d_tw_end.set(e_fmt)
                 if s_m is None:
-                    ent_d_start.config(highlightbackground="#f43f5e")
-                    lbl_d_err.config(
-                        text="Enter a valid Start (ET) time such as 09:30 or 9:30 AM."
+                    _set_time_rim(ent_d_start, "start", True)
+                    _set_err(
+                        "start",
+                        "Enter a valid Start (ET) time such as 7a, 09:30, or 9:30 AM.",
                     )
+                    _focus_select_entry(ent_d_start)
                     return
                 if e_m is None:
-                    ent_d_end.config(highlightbackground="#f43f5e")
-                    lbl_d_err.config(
-                        text="Enter a valid End (ET) time such as 11:30 or 3:55 PM."
+                    _set_time_rim(ent_d_end, "end", True)
+                    _set_err(
+                        "end",
+                        "Enter a valid End (ET) time such as 12p, 11:30, or 3:55 PM.",
                     )
+                    _focus_select_entry(ent_d_end)
                     return
                 if s_m >= e_m or (e_m - s_m) < 5:
-                    ent_d_end.config(highlightbackground="#f43f5e")
-                    lbl_d_err.config(
-                        text="Window End (ET) must be at least 5 minutes after Start (ET) on the same day."
+                    _set_time_rim(ent_d_end, "end", True)
+                    _set_err(
+                        "window",
+                        "Window End (ET) must be at least 5 minutes after Start (ET) on the same day.",
                     )
+                    _focus_select_entry(ent_d_end)
                     return
             else:
-                s_m, e_m = 570, 690
+                if s_m is None or e_m is None or s_m >= e_m or (e_m - s_m) < 5:
+                    s_m, e_m, _, _ = normalize_trading_window_pair(
+                        var_tw_start.get(), var_tw_end.get()
+                    )
 
             raw_mt_s = str(d_mt_max.get()).strip()
             try:
@@ -55426,13 +57449,17 @@ def show_preflight_window(
                 if not math.isfinite(mt_f) or int(round(abs(mt_f))) < 1:
                     raise ValueError("bad_mt")
                 mt_clean = _clamp_max_trades_per_day(mt_f)
+                _set_mt_rim(False)
             except Exception:
                 if bool(d_mt_on.get()):
-                    ent_d_mt.config(highlightbackground="#f43f5e")
-                    lbl_d_err.config(
-                        text="Enter a whole number >= 1 for Max Completed Trades Per Day."
+                    _set_mt_rim(True)
+                    _set_err(
+                        "mt",
+                        "Enter a whole number >= 1 for Max Completed Trades Per Day.",
                     )
+                    _focus_select_entry(ent_d_mt)
                     return
+                _set_mt_rim(False)
                 mt_clean = _clamp_max_trades_per_day(var_mt_max.get())
 
             var_tw_enable.set(bool(d_tw_on.get()))
@@ -55450,6 +57477,7 @@ def show_preflight_window(
         dlg.bind("<Escape>", _on_cancel)
         if not is_locked:
             dlg.bind("<Return>", _on_apply)
+            dlg.bind("<KP_Enter>", _on_apply)
 
         btn_row = tk.Frame(dlg, bg="#0d1117")
         btn_row.pack(fill="x")
@@ -55754,35 +57782,41 @@ def show_preflight_window(
 
         warn_banner = tk.Frame(
             dlg,
-            bg="#3b1d0c",
+            bg="#1f1710",
             bd=0,
             highlightthickness=1,
-            highlightbackground="#f59e0b",
-            padx=14,
-            pady=10,
+            highlightbackground="#b45309",
         )
         warn_banner.pack(fill="x", pady=(0, 10))
+        NeonBarCanvas(
+            warn_banner, core_color="#f59e0b", card_bg="#1f1710", glow_on=True
+        ).pack(side="left", fill="y")
+        wb_ks_body = tk.Frame(warn_banner, bg="#1f1710", padx=16, pady=12)
+        wb_ks_body.pack(side="left", fill="both", expand=True)
         tk.Label(
-            warn_banner,
+            wb_ks_body,
             text=f"✓  ONLY CLOSES {app_label.upper()} AFTER THE TRIPLE / 15-SECOND FLAT CHECK PASSES",
             font=("Arial", 10, "bold"),
-            fg="#fef3c7",
-            bg="#3b1d0c",
+            fg="#fbbf24",
+            bg="#1f1710",
             anchor="w",
         ).pack(fill="x")
-        tk.Label(
-            warn_banner,
-            text=(
-                f"When your Daily Max Loss or Profit Lock is hit, PnL Enforcer will NEVER force-close {app_label}\n"
-                f"while an order is still working or a position is open. It waits for the 15-second flatten verification\n"
-                f"and 3 consecutive live broker API checks (Triple-Confirm) to verify 0 open tracked positions first."
-            ),
-            font=("Arial", 9, "bold"),
-            fg="#fde68a",
-            bg="#3b1d0c",
-            anchor="w",
-            justify="left",
-        ).pack(fill="x", pady=(3, 0))
+        for _ki, _kl in enumerate(
+            (
+                f"When your Daily Max Loss or Profit Lock is hit, PnL Enforcer will NEVER force-close {app_label}",
+                "while an order is still working or a position is open. It waits for the 15-second flatten verification",
+                "and 3 consecutive live broker API checks (Triple-Confirm) to verify 0 open tracked positions first.",
+            )
+        ):
+            tk.Label(
+                wb_ks_body,
+                text=_kl,
+                font=("Arial", 10, "bold"),
+                fg="#f1f5f9",
+                bg="#1f1710",
+                anchor="w",
+                justify="left",
+            ).pack(fill="x", pady=(6, 0) if _ki == 0 else (4, 0))
 
         card_outer = tk.Frame(
             dlg,
@@ -58611,6 +60645,8 @@ def show_preflight_window(
         def _retest_now():
             if not dlg.winfo_exists():
                 return
+            if getattr(btn_retest, "_state", "normal") == "disabled":
+                return
             btn_retest.config(text="⏳ Testing Preview...", state="disabled")
             _trigger_trade_perm_probe(
                 force_recheck=True,
@@ -59536,6 +61572,37 @@ def show_preflight_window(
                 )
             except Exception:
                 pass
+        cb_ls = _prefs_modal_refs.get("cb_lockout_sting")
+        if cb_ls is not None:
+            try:
+                cb_ls.config(
+                    state="disabled"
+                    if (dry_run_lock_active or cooldown_active)
+                    else "normal",
+                    fg="#dce4ee",
+                    disabledforeground="#526070",
+                )
+            except Exception:
+                pass
+        btn_ps = _prefs_modal_refs.get("btn_preview_sting")
+        if btn_ps is not None:
+            try:
+                if dry_run_lock_active or cooldown_active:
+                    btn_ps.config(text="🔒 10s", state="disabled")
+                elif _sting_download_in_flight:
+                    d_i = int(_sting_download_progress.get("done", 0))
+                    t_i = int(
+                        _sting_download_progress.get(
+                            "total", len(LOCKOUT_STING_CLIPS)
+                        )
+                    )
+                    btn_ps.config(
+                        text=f"⏳ Caching ({d_i}/{t_i})", state="disabled"
+                    )
+                else:
+                    btn_ps.config(text="▶ Preview Clip", state="normal")
+            except Exception:
+                pass
         btn_ta = _prefs_modal_refs.get("btn_test_audio")
         if btn_ta is not None:
             try:
@@ -59851,6 +61918,11 @@ def show_preflight_window(
                     pass
                 try:
                     sim_broker = str(var_broker.get() or "SCHWAB").upper()
+                    dry_sting_ov = {
+                        "enabled": bool(var_lockout_sting.get()),
+                        "muted": False,
+                        "volume_pct": dry_vol_pct,
+                    }
                     overlay = PenaltyBoxBriefingOverlay(
                         mode="DRY_RUN",
                         title="PENALTY BOX LOCKOUT PREVIEW — 10s DRY-RUN TEST",
@@ -59864,6 +61936,7 @@ def show_preflight_window(
                         flat_enabled=True,
                         is_dry_run=True,
                         briefing_sec=10.0,
+                        sting_override=dry_sting_ov,
                     )
                     overlay.open()
                     for _ in range(4):
@@ -59874,9 +61947,19 @@ def show_preflight_window(
                         )
                         time.sleep(0.04)
                     overlay.mark_flat_confirmed(broker_name=sim_broker)
+                    dry_sting_audible = bool(
+                        getattr(overlay, "_sting_launched", False)
+                        and int(dry_vol_pct) > 0
+                    )
                     speak_async(
-                        "Dry run lockout test started. Penalty box briefing active. "
-                        "Windows will lock in 10 seconds.",
+                        (
+                            "Dry run lockout test active. Preparing Windows screen lock."
+                            if dry_sting_audible
+                            else (
+                                "Dry run lockout test started. Penalty box briefing active. "
+                                "Windows will lock in 10 seconds."
+                            )
+                        ),
                         force=True,
                         voice_override=sel_voice_id,
                         interrupt=True,
@@ -60540,37 +62623,44 @@ def show_preflight_window(
                 if past_stop:
                     warn_card = tk.Frame(
                         c_dlg,
-                        bg="#3b1d0c",
+                        bg="#1f1710",
                         bd=0,
                         highlightthickness=1,
-                        highlightbackground="#f59e0b",
-                        padx=14,
-                        pady=10,
+                        highlightbackground="#b45309",
                     )
                     warn_card.pack(fill="x", pady=(0, 14))
+                    NeonBarCanvas(
+                        warn_card, core_color="#f59e0b", card_bg="#1f1710", glow_on=True
+                    ).pack(side="left", fill="y")
+                    wc_body = tk.Frame(warn_card, bg="#1f1710", padx=16, pady=12)
+                    wc_body.pack(side="left", fill="both", expand=True)
                     tk.Label(
-                        warn_card,
+                        wc_body,
                         text=(
                             f"Full-day Net PnL ({format_dollar(rest_net)}) is already at or past "
                             f"your {rest_tier_s} stop ({format_dollar(rest_stop_pnl)})."
                         ),
-                        font=("Arial", 9, "bold"),
-                        fg="#fef3c7",
-                        bg="#3b1d0c",
+                        font=("Arial", 10, "bold"),
+                        fg="#fbbf24",
+                        bg="#1f1710",
                         anchor="w",
                     ).pack(fill="x")
-                    tk.Label(
-                        warn_card,
-                        text=(
-                            "• To keep trading with the full-day view, click Keep Current View and raise your Daily Stop below full-day Net PnL first (if not committed).\n"
-                            "• Or click Restore & Call It a Day to restore your true daily PnL and enable Done for Today (no surprise workstation lockout)."
-                        ),
-                        font=("Arial", 9, "bold"),
-                        fg="#fde68a",
-                        bg="#3b1d0c",
-                        justify="left",
-                        anchor="w",
-                    ).pack(fill="x", pady=(4, 0))
+                    for _ri, _rl in enumerate(
+                        (
+                            "• To keep trading with the full-day view, click Keep Current View and raise your Daily Stop below full-day Net PnL first (if not committed).",
+                            "• Or click Restore & Call It a Day to restore your true daily PnL and enable Done for Today (no surprise workstation lockout).",
+                        )
+                    ):
+                        tk.Label(
+                            wc_body,
+                            text=_rl,
+                            font=("Arial", 10, "bold"),
+                            fg="#f1f5f9",
+                            bg="#1f1710",
+                            justify="left",
+                            wraplength=680,
+                            anchor="w",
+                        ).pack(fill="x", pady=(6, 0) if _ri == 0 else (4, 0))
                 else:
                     msg_box = tk.Frame(c_dlg, bg="#0d1117")
                     msg_box.pack(fill="x", pady=(0, 14))
@@ -60942,6 +63032,219 @@ def show_preflight_window(
             "When you close a winning trade (100% flat) that unlocks a higher profit ratchet tier\n"
             "(Extended-Hours Profit Lock or RTH Tier 2 / 3 / 4), plays a pleasant 4-note ascending chime\n"
             "and glows the HUD status bar emerald green for 3 seconds."
+        )
+
+        r_sting = tk.Frame(sec2, bg="#131922")
+        r_sting.pack(fill="x", pady=(4, 0))
+        cb_lockout_sting = make_glass_checkbutton(
+            r_sting,
+            text='Lockout Video Sting ("Bouncer" Clip — Optional Easter Egg)',
+            variable=var_lockout_sting,
+            font=("Arial", 10, "bold"),
+            fg="#dce4ee",
+            bg="#131922",
+            anchor="w",
+        )
+        cb_lockout_sting.pack(side="left", padx=(0, 12))
+        _prefs_modal_refs["cb_lockout_sting"] = cb_lockout_sting
+
+        def _format_sting_hint_text():
+            r_cnt = len(get_verified_lockout_sting_clips())
+            t_cnt = len(LOCKOUT_STING_CLIPS)
+            if _sting_download_in_flight:
+                d_cnt = int(_sting_download_progress.get("done", r_cnt))
+                return (
+                    f"└─ Caching bouncer clips in background ({d_cnt}/{t_cnt})..."
+                )
+            if r_cnt >= t_cnt:
+                return (
+                    f"└─ Optional gag clip docked 14px above Penalty Box once flat "
+                    f"(OFF by default · {r_cnt}/{t_cnt} clips ready)."
+                )
+            if r_cnt > 0:
+                return (
+                    f"└─ Optional gag clip docked 14px above Penalty Box once flat "
+                    f"(OFF by default · {r_cnt}/{t_cnt} clips cached)."
+                )
+            if _sting_download_progress.get("failed"):
+                return (
+                    "└─ Offline / clips not yet cached — guardrails & Penalty Box work 100% normally."
+                )
+            return (
+                "└─ Optional gag clip docked 14px above Penalty Box once flat "
+                "(OFF by default · downloads only if enabled)."
+            )
+
+        btn_preview_sting = make_stadium_button(
+            r_sting,
+            text="▶ Preview Clip",
+            font=("Arial", 9, "bold"),
+            fill_color="#141820",
+            fill_top_color="#1c212b",
+            border_color="#2e3746",
+            hover_fill="#181e28",
+            hover_fill_top="#232a36",
+            hover_border="#38bdf8",
+            fg="#dce4ee",
+            canvas_bg="#131922",
+            width=136,
+            height=25,
+            pad_x=14,
+            reserve_texts=("▶ Preview Clip", "⏳ Caching (8/8)", "🔒 10s"),
+            auto_width=False,
+        )
+        btn_preview_sting.pack(side="left")
+        _prefs_modal_refs["btn_preview_sting"] = btn_preview_sting
+
+        lbl_sting_hint = tk.Label(
+            sec2,
+            text=_format_sting_hint_text(),
+            font=("Arial", 8),
+            fg="#8b9bb0",
+            bg="#131922",
+            anchor="w",
+        )
+        lbl_sting_hint.pack(fill="x", padx=(22, 0), pady=(0, 3))
+        _prefs_modal_refs["lbl_sting_hint"] = lbl_sting_hint
+
+        def _refresh_sting_ui_labels():
+            try:
+                if lbl_sting_hint.winfo_exists():
+                    lbl_sting_hint.config(text=_format_sting_hint_text())
+                _sync_prefs_modal_state()
+            except Exception:
+                pass
+
+        def _launch_sting_preview_now():
+            if (
+                dry_run_lock_active
+                or cooldown_active
+                or _prefs_cleaned["done"]
+                or not dlg.winfo_exists()
+            ):
+                return
+            ready_c = get_verified_lockout_sting_clips()
+            if not ready_c:
+                _start_sting_cache_from_prefs(play_when_ready=True)
+                return
+            try:
+                dlg.update_idletasks()
+                dx, dy = int(dlg.winfo_rootx()), int(dlg.winfo_rooty())
+                dw, dh = int(dlg.winfo_width()), int(dlg.winfo_height())
+                wa_l, wa_t, wa_r, wa_b = get_monitor_work_area(widget=dlg)
+            except Exception:
+                dx, dy, dw, dh = 240, 180, 680, 680
+                wa_l, wa_t, wa_r, wa_b = 0, 0, 1920, 1032
+            picked = pick_next_lockout_sting_clip(ready_c)
+            if picked is None:
+                return
+            is_wide_pv = _LOCKOUT_STING_ASPECT_RATIOS.get(picked[0], (1, 1))[0] != _LOCKOUT_STING_ASPECT_RATIOS.get(picked[0], (1, 1))[1]
+            base_pv_h = 288 if is_wide_pv else 320
+            gap = LOCKOUT_STING_MARQUEE_GAP_PX
+            pw_cand, ph_cand = compute_sting_box_dims(picked[0], base_pv_h, max_w=512)
+            right_avail = (wa_r - 8) - (dx + dw + gap)
+            left_avail = (dx - gap) - (wa_l + 8)
+            best_side_w = max(right_avail, left_avail)
+            if (dy - gap - ph_cand) >= (wa_t + 6):
+                pw, ph = pw_cand, ph_cand
+                px = max(wa_l + 6, min(wa_r - pw - 6, dx + ((dw - pw) // 2)))
+                py = dy - gap - ph
+            elif best_side_w >= 280:
+                pw, ph = compute_sting_box_dims(
+                    picked[0], base_pv_h, max_w=min(512, best_side_w)
+                )
+                if right_avail >= pw:
+                    px = dx + dw + gap
+                else:
+                    px = dx - gap - pw
+                py = max(wa_t + 8, min(wa_b - ph - 8, dy + ((dh - ph) // 2)))
+            else:
+                pw, ph = pw_cand, ph_cand
+                px = max(wa_l + 8, wa_r - pw - 24)
+                py = max(wa_t + 24, dy + 16)
+            pv_vol = _clamp_alarm_volume_pct(var_alarm_volume.get())
+            pv_gain = 0.0 if pv_vol <= 0 else float(_alarm_volume_gain(pv_vol))
+            launch_lockout_sting_async(
+                phys_x=px,
+                phys_y=py,
+                phys_sz=ph,
+                phys_w=pw,
+                phys_h=ph,
+                volume_gain=pv_gain,
+                mode="preview",
+                rim_hex="#38bdf8",
+                ref_hwnd=_get_toplevel_root_hwnd(dlg),
+                clip_choice=picked,
+            )
+
+        def _start_sting_cache_from_prefs(play_when_ready=False):
+            if len(get_verified_lockout_sting_clips()) >= len(LOCKOUT_STING_CLIPS):
+                _refresh_sting_ui_labels()
+                if play_when_ready:
+                    _launch_sting_preview_now()
+                return
+
+            def _on_prog(_d, _t):
+                if _prefs_cleaned["done"]:
+                    return
+                try:
+                    dlg.after(0, _refresh_sting_ui_labels)
+                except Exception:
+                    pass
+
+            def _on_done(ok_dl, _cnt_dl):
+                if _prefs_cleaned["done"]:
+                    return
+
+                def _ui_after_dl():
+                    if _prefs_cleaned["done"] or not dlg.winfo_exists():
+                        return
+                    _refresh_sting_ui_labels()
+                    if ok_dl and play_when_ready:
+                        _launch_sting_preview_now()
+
+                try:
+                    dlg.after(0, _ui_after_dl)
+                except Exception:
+                    pass
+
+            started_dl = ensure_lockout_sting_clips_async(
+                on_progress=_on_prog, on_complete=_on_done
+            )
+            _refresh_sting_ui_labels()
+            if not started_dl and play_when_ready and get_verified_lockout_sting_clips():
+                _launch_sting_preview_now()
+
+        btn_preview_sting.config(command=_launch_sting_preview_now)
+
+        def _on_sting_var_trace(*_):
+            if _prefs_trace_state.get("suppress_user_toggle", False):
+                return
+            if bool(var_lockout_sting.get()):
+                _start_sting_cache_from_prefs(play_when_ready=False)
+            else:
+                stop_active_lockout_sting(mode_filter="preview")
+                _refresh_sting_ui_labels()
+
+        trace_sting_id = var_lockout_sting.trace_add("write", _on_sting_var_trace)
+
+        sting_tip = (
+            'Lockout Video Sting ("Bouncer" Clip — Optional Easter Egg, Default OFF):\n'
+            "• Zero Download Unless Enabled: Stays completely OFF and downloads 0 video files\n"
+            "  onto your PC unless you check this box or click '▶ Preview Clip'.\n"
+            "• Post-Execution Only: Plays 1 of 8 lockout clips (shuffle bag, zero back-to-back repeats)\n"
+            "  docked 14px above the Penalty Box card ONLY after open orders are canceled and 0 shares\n"
+            "  are confirmed flat by your broker API.\n"
+            "• Respects Volume & Silent Mode: Scales with Master Alarm Volume (plays silently when\n"
+            "  Silent Mode or 0% Volume is active; '▶ Preview Clip' plays at your slider level — click\n"
+            "  the clip or press Esc to close)."
+        )
+        attach_tooltip(cb_lockout_sting, sting_tip)
+        attach_tooltip(lbl_sting_hint, sting_tip)
+        attach_tooltip(
+            btn_preview_sting,
+            "Preview the next shuffled lockout gag clip at your current Master Alarm Volume\n"
+            "(docks clear of this window so you can click repeatedly to cycle all 8 clips; click the video or press Esc to close).",
         )
 
         r_test_audio = tk.Frame(sec2, bg="#131922")
@@ -62365,6 +64668,7 @@ def show_preflight_window(
         def _cleanup_prefs_modal(restore_invalid_poll=True):
             if _prefs_cleaned["done"]:
                 return
+            stop_active_lockout_sting(mode_filter="preview")
             _stop_prefs_pulse(from_destroy=_prefs_from_destroy["flag"])
             _prefs_cleaned["done"] = True
             mob_d = _prefs_modal_refs.get("mobile_dlg")
@@ -62391,6 +64695,7 @@ def show_preflight_window(
                 (var_tts_voice, trace_v_id),
                 (var_audio_test, trace_a_id),
                 (var_alarm_volume, trace_vol_id),
+                (var_lockout_sting, trace_sting_id),
             ):
                 try:
                     _var_obj.trace_remove("write", _tid)
@@ -62484,6 +64789,8 @@ def show_preflight_window(
         dlg.bind("<Escape>", _on_cancel_prefs)
         dlg.bind("<Return>", _on_apply_prefs)
         _sync_prefs_modal_state()
+        if _sting_download_in_flight:
+            _start_sting_cache_from_prefs(play_when_ready=False)
         center_dialog_over_parent(dlg, parent=pf)
         dlg.grab_set()
         dlg.focus_set()
@@ -62773,26 +65080,28 @@ def show_preflight_window(
             badge_txt = "RULEBOOK COMMITTED · LOCKED IN"
             badge_fg = "#bae6fd"
             badge_bg = "#162231"
-            wb_bg = "#112233"
-            wb_rim = "#38bdf8"
+            wb_bg = "#101e2e"
+            wb_rim = "#0284c7"
+            wb_bar_col = "#38bdf8"
             wb_title = "🔒  COMMITTED SESSION — PROTECTED UNTIL 00:00 MIDNIGHT ET"
-            wb_title_fg = "#e0f2fe"
+            wb_title_fg = "#7dd3fc"
             wb_sub = (
                 "You committed your rules earlier so this moment wouldn't be a decision.\n"
                 "Locked until 00:00 Midnight ET — nothing left to do today but log off."
             )
-            wb_sub_fg = "#bae6fd"
+            wb_sub_fg = "#f1f5f9"
             bar_col = "#10b981"
         elif mode == "unlock":
             hdr_txt = "🔓  UNLOCK 'DONE FOR TODAY' & STEP BACK IN?"
             hdr_fg = "#fbbf24"
             badge_txt = f"CURRENT NET PnL: {format_dollar(net_now)}"
             badge_fg = "#fde68a"
-            badge_bg = "#33220c"
-            wb_bg = "#3b1d0c"
-            wb_rim = "#f59e0b"
-            wb_title = "⏸  QUICK CHECK — YOU CALLED IT FOR A REASON"
-            wb_title_fg = "#fef3c7"
+            badge_bg = "#3b2106"
+            wb_bg = "#1f1710"
+            wb_rim = "#b45309"
+            wb_bar_col = "#f59e0b"
+            wb_title = "⚠️  QUICK CHECK — YOU CALLED IT FOR A REASON"
+            wb_title_fg = "#fbbf24"
             if float(net_now or 0.0) >= 0.0:
                 wb_sub = (
                     f"You called it at {format_dollar(net_now)}. If there's a specific setup on your plan, go take it.\n"
@@ -62803,7 +65112,7 @@ def show_preflight_window(
                     f"You stopped at {format_dollar(net_now)} for a reason. If you've got a planned setup, unlock.\n"
                     "If the goal is to win it back, leave it locked — that's exactly what it's for."
                 )
-            wb_sub_fg = "#fde68a"
+            wb_sub_fg = "#f1f5f9"
             bar_col = "#f59e0b"
         else:
             hdr_txt = "🔒  LOCK IN YOUR SESSION ('DONE FOR TODAY')?"
@@ -62812,24 +65121,26 @@ def show_preflight_window(
             badge_fg = "#6ee7b7" if net_now >= 0 else "#fca5a5"
             badge_bg = "#112a20" if net_now >= 0 else "#311820"
             if float(net_now or 0.0) >= 0.0:
-                wb_bg = "#0c291e"
-                wb_rim = "#10b981"
+                wb_bg = "#0c2219"
+                wb_rim = "#059669"
+                wb_bar_col = "#10b981"
                 wb_title = "🔒  WALK AWAY GREEN — CANCELS ORDERS, FLATTENS & LOCKS IN YOUR DAY"
-                wb_title_fg = "#d1fae5"
-                wb_sub_fg = "#6ee7b7"
+                wb_title_fg = "#6ee7b7"
+                wb_sub_fg = "#f1f5f9"
             else:
-                wb_bg = "#3b1d0c"
-                wb_rim = "#f59e0b"
+                wb_bg = "#1f1710"
+                wb_rim = "#b45309"
+                wb_bar_col = "#f59e0b"
                 wb_title = "⚡  CANCELS WORKING ORDERS, FLATTENS EQUITIES & LOCKS IN YOUR DAY"
-                wb_title_fg = "#fef3c7"
-                wb_sub_fg = "#fde68a"
+                wb_title_fg = "#fbbf24"
+                wb_sub_fg = "#f1f5f9"
             wb_sub = (
                 "Confirming cancels working daytrade orders, flattens open tracked equities (plus options during\n"
                 "9:30–4:00 ET if Options Auto-Flatten is armed), and auto-flattens new entries until Midnight ET."
             )
             bar_col = "#10b981"
 
-        tk.Label(
+        _make_emoji_header_label(
             hdr_row,
             text=hdr_txt,
             font=("Arial", 12, "bold"),
@@ -62843,6 +65154,8 @@ def show_preflight_window(
             font=("Arial", 8, "bold"),
             fg=badge_fg,
             bg=badge_bg,
+            highlightthickness=1,
+            highlightbackground="#92400e" if mode == "unlock" else badge_bg,
             padx=8,
             pady=3,
         ).pack(side="right", padx=(12, 0))
@@ -62853,27 +65166,31 @@ def show_preflight_window(
             bd=0,
             highlightthickness=1,
             highlightbackground=wb_rim,
-            padx=14,
-            pady=10,
         )
         warn_banner.pack(fill="x", pady=(0, 10))
-        tk.Label(
-            warn_banner,
+        NeonBarCanvas(
+            warn_banner, core_color=wb_bar_col, card_bg=wb_bg, glow_on=True
+        ).pack(side="left", fill="y")
+        wb_body = tk.Frame(warn_banner, bg=wb_bg, padx=16, pady=12)
+        wb_body.pack(side="left", fill="both", expand=True)
+        _make_emoji_header_label(
+            wb_body,
             text=wb_title,
             font=("Arial", 10, "bold"),
             fg=wb_title_fg,
             bg=wb_bg,
             anchor="w",
         ).pack(fill="x")
-        tk.Label(
-            warn_banner,
-            text=wb_sub,
-            font=("Arial", 9, "bold"),
-            fg=wb_sub_fg,
-            bg=wb_bg,
-            anchor="w",
-            justify="left",
-        ).pack(fill="x", pady=(3, 0))
+        for _wsi, _wsl in enumerate(str(wb_sub).splitlines()):
+            tk.Label(
+                wb_body,
+                text=_wsl,
+                font=("Arial", 10, "bold"),
+                fg=wb_sub_fg,
+                bg=wb_bg,
+                anchor="w",
+                justify="left",
+            ).pack(fill="x", pady=(6, 0) if _wsi == 0 else (4, 0))
 
         card_outer = tk.Frame(
             dlg,
@@ -65860,6 +68177,7 @@ def show_preflight_window(
         var_reanchor,
         var_voice_cues,
         var_upside_chime,
+        var_lockout_sting,
         var_ignore_preexisting,
         var_reset925,
         var_kill_tos,
@@ -65920,10 +68238,19 @@ def show_preflight_window(
         _wk_tr.trace_add("write", _refresh_weekly_limit_pill)
     refresh_smart_dimming()
 
+    def _is_open_daytrade_now():
+        return bool(
+            parent is not None
+            and not current_is_flat
+            and not is_demo_mode_active()
+            and str(var_broker.get() or "").upper() != "DEMO"
+        )
+
     _pf_streak_prev_locked = {
         "val": is_tilt_streak_tamper_locked(),
         "in_trade": is_in_trade_tamper_locked(),
         "only_in_trade": is_only_in_trade_locked(),
+        "open_trade": _is_open_daytrade_now(),
     }
 
     def _tick_preflight_streak():
@@ -65937,39 +68264,39 @@ def show_preflight_window(
             now_locked = is_tilt_streak_tamper_locked()
             now_in_trade = is_in_trade_tamper_locked()
             now_only_in_trade = is_only_in_trade_locked()
+            now_open_trade = _is_open_daytrade_now()
             if (
                 now_locked != _pf_streak_prev_locked["val"]
                 or now_in_trade != _pf_streak_prev_locked["in_trade"]
                 or now_only_in_trade != _pf_streak_prev_locked["only_in_trade"]
+                or now_open_trade != _pf_streak_prev_locked["open_trade"]
             ):
                 was_only_in_trade = _pf_streak_prev_locked["only_in_trade"]
+                was_open_trade = _pf_streak_prev_locked["open_trade"]
                 _pf_streak_prev_locked["val"] = now_locked
                 _pf_streak_prev_locked["in_trade"] = now_in_trade
                 _pf_streak_prev_locked["only_in_trade"] = now_only_in_trade
+                _pf_streak_prev_locked["open_trade"] = now_open_trade
                 refresh_smart_dimming()
                 _refresh_ignored_positions_pill()
                 _render_card3_telemetry_live(force=True)
-                if was_only_in_trade and not now_only_in_trade:
-                    log_event(
-                        "SESSION",
-                        "Settings auto-unlocked: active daytrade closed flat while Settings window was open.",
-                    )
-                elif not was_only_in_trade and now_only_in_trade:
-                    log_event(
-                        "SESSION",
-                        "Settings auto-locked: new daytrade opened while Settings window was open.",
-                    )
-                if default_status_lbl is not None and (was_only_in_trade != now_only_in_trade):
-                    if now_only_in_trade:
-                        default_status_lbl.config(
-                            text="🔒 In Trade: Risk & Rulebook cards (1, 2, 4, 5) are locked. HUD Columns, Logs & Audio remain editable.",
-                            fg="#fbbf24",
-                        )
-                    elif was_only_in_trade and not now_only_in_trade:
-                        default_status_lbl.config(
-                            text="✓ Position closed (100% flat) — Risk & Rulebook settings unlocked.",
-                            fg="#58d68d",
-                        )
+                tr_log, tr_txt, tr_fg = _resolve_preflight_in_trade_transition(
+                    was_only_in_trade=was_only_in_trade,
+                    now_only_in_trade=now_only_in_trade,
+                    was_open_trade=was_open_trade,
+                    now_open_trade=now_open_trade,
+                    comm_now=is_committed_for_today(),
+                    now_tilt_locked=now_locked,
+                    has_active_notice=(_pf_sched_state.get("notice") is not None),
+                )
+                if tr_log:
+                    log_event("SESSION", tr_log)
+                if (
+                    default_status_lbl is not None
+                    and tr_txt
+                    and tr_fg
+                ):
+                    default_status_lbl.config(text=tr_txt, fg=tr_fg)
             else:
                 _refresh_c1_tamper_badge()
                 _refresh_ignored_positions_pill()
@@ -68599,6 +70926,7 @@ def show_preflight_window(
                         return
                     if active_adapter is not ad or get_adapter_epoch() != _bg_sync_epoch:
                         return
+                    _perm_probe_state["bg_sync_pending"] = False
                     if resolved_acct_id:
                         ad.account_id = resolved_acct_id
                     if verified_accts and ad.accounts:
@@ -68647,6 +70975,7 @@ def show_preflight_window(
                         refresh_baseline_preview(force_restore=True)
                         return
                     if not _pf_initial_shown.get("needs_bg_sync"):
+                        _trigger_trade_perm_probe(force_recheck=False)
                         return
                     if snap is None or snap[0] is None or snap[0] <= 0:
                         _fail_ui = _resolve_failed_bg_sync_ui_state(
@@ -68661,6 +70990,7 @@ def show_preflight_window(
                         if _fail_ui["eq_str"]:
                             _card3_base_cache["eq_str"] = _fail_ui["eq_str"]
                             _render_card3_telemetry_live(force=True)
+                        _trigger_trade_perm_probe(force_recheck=False)
                         return
                     _pf_initial_shown["needs_bg_sync"] = False
                     eq_now, is_fl_now, live_opnl, live_pos_now, _ = snap
@@ -68751,6 +71081,7 @@ def show_preflight_window(
                 try:
                     pf.after(0, _finish_bg_sync_on_ui)
                 except Exception:
+                    _perm_probe_state["bg_sync_pending"] = False
                     if launched["status"] and verified_accts:
                         bg_p_fb = pf_timer_state.pop("bg_auth_pending", None)
                         if isinstance(bg_p_fb, tuple):
@@ -68882,6 +71213,7 @@ def show_preflight_window(
                                         _initial_positions_verified = False
                                         active_adapter = ad_res
                                         config["active_broker"] = boot_rc_b
+                                        _reset_perm_probe_state(clear_blocked_broker=None)
                                         populate_account_dropdown()
                                         refresh_baseline_preview(force_restore=True)
                                     _sync_broker_acct_pills()

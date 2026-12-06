@@ -35,6 +35,7 @@ PnL_Enforcer_Beta_Logs/
 external_patches/
 
 # Local Workspace, Screenshots, Mockups & Archive Files (Prevent accidental git add .)
+assets/lockout_videos/
 *.code-workspace
 .vscode/
 .idea/
