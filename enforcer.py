@@ -5,7 +5,7 @@ Not financial advice; no guarantee of loss prevention; not affiliated with Schwa
 See LICENSE.txt for full terms, limitation of liability, and indemnification.
 """
 
-APP_VERSION = "0.9.99"
+APP_VERSION = "0.9.100"
 
 import os
 import io
@@ -3609,7 +3609,8 @@ DEFAULT_CONFIG = {
     "whats_new_ack_version": "",
     "auto_share_sanitized_logs": False,
     "show_debug_console": False,
-    "check_updates_on_startup": True,
+    "check_updates_on_startup": False,
+    "check_updates_opt_in_v1": False,
     "start_with_windows": False,
     "desktop_tidy_dismissed": False,
     # Opt-in: auto-fill Schwab redirect URL from clipboard on login window focus (default: False = manual paste only)
@@ -4204,6 +4205,7 @@ _restored_has_open_pos_snapshot = True
 _reconciled_through_epoch = 0.0
 _reconciled_order_qty = {}
 _off_session_peak_reconstructed = False
+_reconstructed_window_peak_eq = None
 _off_session_reconciled = False
 _off_session_pending_boundary = None
 SCHWAB_ORDERS_58D_READ_TIMEOUT_SEC = 12.0
@@ -4327,6 +4329,19 @@ _SCHWAB_STRICT_TERMINAL_STATUSES = frozenset(
     {"FILLED", "CANCELED", "CANCELLED", "EXPIRED", "REJECTED"}
 )
 _SCHWAB_REPLACE_HAZARD_STATUSES = frozenset({"REPLACED", "PENDING_REPLACE"})
+
+
+def _get_poll_rate_limit_until(ad):
+    """Returns the effective poll-level rate-limit deadline for `data_loop()`,
+    combining shared `_rate_limit_until` with Webull's isolated
+    `_bal_rate_limit_until` while leaving `_reserve_pos_slot()` and
+    flatten position queries strictly gated by `_rate_limit_until` alone."""
+    if ad is None:
+        return 0.0
+    return max(
+        float(getattr(ad, "_rate_limit_until", 0.0) or 0.0),
+        float(getattr(ad, "_bal_rate_limit_until", 0.0) or 0.0),
+    )
 
 
 def _is_schwab_cancel_memo_warm_blocked(ad):
@@ -4701,7 +4716,7 @@ def _bump_adapter_epoch():
     global _feed_wake_resync_until_fresh, _last_live_hud_snapshot
     global _pending_postlaunch_auth, pending_baseline_revert, pending_baseline_revert_done_today
     global _manual_reanchor_pending, _pending_flat_recap, _presync_rearm_token
-    global _pre_lock_verify_state
+    global _pre_lock_verify_state, _reconstructed_window_peak_eq
     with _postlaunch_auth_lock:
         _pending_postlaunch_auth = None
     pending_baseline_revert = None
@@ -4710,6 +4725,7 @@ def _bump_adapter_epoch():
     _pending_flat_recap = None
     _presync_rearm_token = None
     _pre_lock_verify_state = None
+    _reconstructed_window_peak_eq = None
     _reset_session_pacing_runtime_state(arm_launch_seed=False)
     with _adapter_epoch_lock:
         _adapter_epoch += 1
@@ -5296,6 +5312,147 @@ def _get_effective_rth_tier_stops(t1_max, t2_on, t2_max, t3_on, t3_max):
     return base_t1_stop, eff_t2, eff_t3
 
 
+def _get_rulebook_window_tag(dt_et=None):
+    """Classifies an Eastern timestamp into `'PRE_MARKET'`, `'RTH'`, or
+    `'AFTER_HOURS'`, honoring NYSE early-close days via `get_rth_close_time`."""
+    if dt_et is None:
+        if is_after_hours():
+            return "AFTER_HOURS"
+        if is_rth():
+            return "RTH"
+        return "PRE_MARKET"
+    if dt_et.time() >= get_rth_close_time(dt_et):
+        return "AFTER_HOURS"
+    if dt_et.time() >= dt_time(9, 30):
+        return "RTH"
+    return "PRE_MARKET"
+
+
+def _is_pending_rulebook_boundary_reset(cfg=None, rth_mode=None, now_et=None):
+    """Returns True when `reset_at_925` is enabled and the live session has
+    crossed `9:30 AM ET` (`has_reset_at_open == False`) or `4:00 PM / 1:00 PM ET`
+    (`has_reset_at_close == False`) while `data_loop()` has not yet applied the
+    transition (e.g., during Pre-Flight preview or `save_and_launch`)."""
+    c = cfg if isinstance(cfg, dict) else config
+    if not bool(c.get("reset_at_925", True)):
+        return False
+    win_now = _get_rulebook_window_tag(now_et)
+    live_is_rth = win_now == "RTH"
+    if rth_mode is not None and bool(rth_mode) != live_is_rth:
+        return False
+    if win_now == "RTH" and not has_reset_at_open:
+        return True
+    if win_now == "AFTER_HOURS" and not has_reset_at_close:
+        return True
+    return False
+
+
+def _get_stashed_reconstructed_window_peak_eq(
+    s_key=None, today_str=None, win_tag=None
+):
+    """Returns a valid stashed post-boundary reconstructed flat peak equity
+    recorded by `_reconcile_off_session_activity()`, or None if absent/stale."""
+    st = _reconstructed_window_peak_eq
+    if not (isinstance(st, tuple) and len(st) == 4):
+        return None
+    st_date, st_skey, st_win, st_peak = st
+    exp_date = str(
+        today_str
+        if today_str is not None
+        else (active_session_date or get_today_str())
+    )[:10]
+    exp_win = str(win_tag or _get_rulebook_window_tag())
+    if str(st_date)[:10] != exp_date or str(st_win) != exp_win:
+        return None
+    if s_key and st_skey and str(st_skey) != str(s_key):
+        return None
+    try:
+        val = float(st_peak)
+        return val if val > 0.0 else None
+    except Exception:
+        return None
+
+
+def _serialize_stashed_reconstructed_window_peak(s_key=None, today_str=None):
+    """Serializes a pending reconstructed window peak for `account_sessions[s_key]`
+    so Pre-Flight reopen, account switch, or re-auth never drops an earned HWM
+    after `_reconciled_through_epoch` has already been saved to disk."""
+    st = _reconstructed_window_peak_eq
+    if not (isinstance(st, tuple) and len(st) == 4):
+        return None
+    st_date, st_skey, st_win, st_peak = st
+    exp_date = str(
+        today_str
+        if today_str is not None
+        else (active_session_date or get_today_str())
+    )[:10]
+    if str(st_date)[:10] != exp_date:
+        return None
+    if s_key and st_skey and str(st_skey) != str(s_key):
+        return None
+    win_s = str(st_win or "")
+    still_pending = (
+        (win_s == "RTH" and not has_reset_at_open)
+        or (win_s == "AFTER_HOURS" and not has_reset_at_close)
+    )
+    if not still_pending:
+        return None
+    try:
+        val = _round_cents(float(st_peak))
+        return [exp_date, win_s, val] if val > 0.0 else None
+    except Exception:
+        return None
+
+
+def _get_effective_rulebook_hwm_equity(
+    cfg=None,
+    rth_mode=None,
+    start_eq=None,
+    hwm_eq=None,
+    last_flat_eq=None,
+    s_key=None,
+    now_et=None,
+):
+    """Returns the effective Rulebook HWM equity without mutating globals:
+    when `hwm_eq` is omitted and a `reset_at_925` boundary transition is still
+    pending, previews the exact post-boundary HWM (`max(start, last_flat,
+    stashed_window_peak)`) that `data_loop()` Poll #1 will commit."""
+    c = cfg if isinstance(cfg, dict) else config
+    raw_start = start_equity if start_eq is None else start_eq
+    if raw_start is None:
+        if hwm_eq is not None:
+            return float(hwm_eq)
+        return float(max_equity) if max_equity is not None else None
+    eff_start = float(raw_start)
+    if hwm_eq is not None:
+        return float(hwm_eq)
+    win_now = _get_rulebook_window_tag(now_et)
+    day_now = now_et.strftime("%Y-%m-%d") if now_et is not None else None
+    if _is_pending_rulebook_boundary_reset(
+        c, rth_mode=rth_mode, now_et=now_et
+    ):
+        lf = last_flat_equity if last_flat_eq is None else last_flat_eq
+        base_hwm = max(eff_start, float(lf) if lf is not None else eff_start)
+        st_pk = _get_stashed_reconstructed_window_peak_eq(
+            s_key=s_key,
+            today_str=day_now,
+            win_tag=win_now,
+        )
+        return max(base_hwm, st_pk) if st_pk is not None else base_hwm
+    cur_max = float(max_equity if max_equity is not None else eff_start)
+    if (win_now == "RTH" and not has_reset_at_open) or (
+        win_now == "AFTER_HOURS" and not has_reset_at_close
+    ):
+        st_pk_nr = _get_stashed_reconstructed_window_peak_eq(
+            s_key=s_key,
+            today_str=day_now,
+            win_tag=win_now,
+        )
+        if st_pk_nr is not None and st_pk_nr > cur_max:
+            return st_pk_nr
+    return cur_max
+
+
 def describe_active_floor(
     cfg=None,
     rth_mode=None,
@@ -5379,10 +5536,12 @@ def describe_active_floor(
             "Card 5 'Starting Max Loss ($)'",
         )
 
-    eff_hwm = (
-        (max_equity if max_equity is not None else eff_start)
-        if hwm_eq is None
-        else float(hwm_eq)
+    eff_hwm = _get_effective_rulebook_hwm_equity(
+        cfg=c,
+        rth_mode=rth_mode,
+        start_eq=eff_start,
+        hwm_eq=hwm_eq,
+        s_key=s_key,
     )
     max_realized_profit = round(eff_hwm - eff_start, 2)
     if not rth_now:
@@ -12698,7 +12857,7 @@ def restore_account_session(broker_name, account_id, log_restore=False):
     global _restored_session_saved_epoch, _restored_session_was_flat
     global _restored_open_positions_at_save, _restored_has_open_pos_snapshot
     global _reconciled_through_epoch, _reconciled_order_qty
-    global _off_session_peak_reconstructed
+    global _off_session_peak_reconstructed, _reconstructed_window_peak_eq
     global _off_session_reconciled, _off_session_pending_boundary, _cold_launch_ignored_qty_mutated
     global _last_live_hud_snapshot
     global recent_loss_timestamps, ignored_positions, pending_halt_breach
@@ -12733,6 +12892,7 @@ def restore_account_session(broker_name, account_id, log_restore=False):
     _reconciled_through_epoch = 0.0
     _reconciled_order_qty.clear()
     _off_session_peak_reconstructed = False
+    _reconstructed_window_peak_eq = None
     _off_session_reconciled = False
     _off_session_pending_boundary = None
     _cold_launch_ignored_qty_mutated = False
@@ -12848,6 +13008,27 @@ def restore_account_session(broker_name, account_id, log_restore=False):
             has_reset_at_close = bool(
                 s_data.get("has_reset_at_close", False)
             )
+            raw_prwp = s_data.get("pending_reconstructed_window_peak")
+            if (
+                isinstance(raw_prwp, (list, tuple))
+                and len(raw_prwp) == 3
+                and str(raw_prwp[0])[:10] == today_str
+            ):
+                prwp_win = str(raw_prwp[1] or "")
+                try:
+                    prwp_val = _round_cents(float(raw_prwp[2]))
+                except Exception:
+                    prwp_val = 0.0
+                if prwp_val > 0.0 and (
+                    (prwp_win == "RTH" and not has_reset_at_open)
+                    or (prwp_win == "AFTER_HOURS" and not has_reset_at_close)
+                ):
+                    _reconstructed_window_peak_eq = (
+                        today_str,
+                        s_key,
+                        prwp_win,
+                        prwp_val,
+                    )
             is_locked_down = bool(
                 s_data.get("is_locked_down", False)
                 and s_data.get("breach_date") == today_str
@@ -13198,6 +13379,13 @@ def load_config(log_restore=False):
                 saved_profiles = saved.pop("rule_profiles", {})
                 saved.pop("lock_weekly_until_monday", None)
                 config.update(saved)
+                if config.get("check_updates_opt_in_v1") is not True:
+                    config["check_updates_opt_in_v1"] = False
+                    config["check_updates_on_startup"] = False
+                else:
+                    config["check_updates_on_startup"] = bool(
+                        config.get("check_updates_on_startup", False)
+                    )
                 if str(config.get("active_broker", "")).upper() not in (
                     "SCHWAB",
                     "WEBULL",
@@ -13245,6 +13433,7 @@ def load_config(log_restore=False):
                         _pruned_legacy_vcnt = True
                     saved_user_defs.pop("share_anonymous_version_count", None)
                     saved_user_defs.pop("version_count_default_off_migrated", None)
+                    saved_user_defs.pop("check_updates_on_startup", None)
                     if "alarm_volume_pct" in saved_user_defs:
                         saved_user_defs["alarm_volume_pct"] = (
                             _clamp_alarm_volume_pct(
@@ -13502,6 +13691,7 @@ def save_config(
             cfg_copy["user_defaults"].pop("share_anonymous_version_count", None)
             cfg_copy["user_defaults"].pop("version_count_default_off_migrated", None)
             cfg_copy["user_defaults"].pop("lock_weekly_until_monday", None)
+            cfg_copy["user_defaults"].pop("check_updates_on_startup", None)
         config = cfg_copy
         _config_load_corrupt = False
         bak_path = CONFIG_PATH + ".bak"
@@ -13739,6 +13929,9 @@ def save_session_state(
             "pnl_curve": _export_pnl_curve_for_session(s_key, today_str),
             "reconciled_through_epoch": eff_rec_ep,
             "reconciled_order_qty": roq_clean,
+            "pending_reconstructed_window_peak": _serialize_stashed_reconstructed_window_peak(
+                s_key, today_str
+            ),
             "snapshot_epoch": disk_snap_ep,
             "last_saved_epoch": now_ep,
         }
@@ -19398,12 +19591,18 @@ class WebullAdapter:
         self._last_pending_cancel_cids = set()
         self._market_data_unsubscribed_until = 0.0
         self._preferred_wb_history_ep = None
+        self._demoted_wb_history_eps = set()
+        self._orders_rate_limit_until = 0.0
         self.last_coverage_lookup_failed = False
         self._last_cov_saw_dead_pend = False
         self.last_positions_fetch_ok = False
         self._pending_flatten_cids = {}
         self._logged_short_sign_syms = set()
         self._rate_limit_until = 0.0
+        self._bal_rate_limit_until = 0.0
+        self._last_bal_call_ts = 0.0
+        self._prev_bal_call_ts = 0.0
+        self._last_good_balance_anchor = {}
         self._last_429_log_ts = 0.0
         self._fast_auth_deferred = False
         self._token_hard_expired = False
@@ -19659,6 +19858,10 @@ class WebullAdapter:
             self._market_data_unsubscribed_until = 0.0
         if not hasattr(self, "_preferred_wb_history_ep"):
             self._preferred_wb_history_ep = None
+        if not isinstance(getattr(self, "_demoted_wb_history_eps", None), set):
+            self._demoted_wb_history_eps = set()
+        if not hasattr(self, "_orders_rate_limit_until"):
+            self._orders_rate_limit_until = 0.0
         if not hasattr(self, "_verify_active_until"):
             self._verify_active_until = 0.0
         if not hasattr(self, "last_cancel_sweep_incomplete"):
@@ -19674,9 +19877,11 @@ class WebullAdapter:
 
     def invalidate_cached_snapshots(self):
         self._ensure_orders_cache_infra()
+        self._ensure_pos_bucket_attrs()
         with self._cache_lock:
             self._snapshot_gen += 1
             self._last_good_snapshot.clear()
+            self._last_good_balance_anchor.clear()
             self._last_open_eq.clear()
             self._last_open_opt.clear()
             self._filled_since_cache.clear()
@@ -19684,12 +19889,21 @@ class WebullAdapter:
             self._raw_orders_window_cache.clear()
             self._orders_window_fail_ts.clear()
             self._last_orders_cooldown_skipped.clear()
+            self._demoted_wb_history_eps.clear()
 
     def _ensure_pos_bucket_attrs(self):
         if not hasattr(self, "_pos_pace_lock") or self._pos_pace_lock is None:
             self._pos_pace_lock = threading.Lock()
         if not hasattr(self, "_rate_limit_until"):
             self._rate_limit_until = 0.0
+        if not hasattr(self, "_bal_rate_limit_until"):
+            self._bal_rate_limit_until = 0.0
+        if not hasattr(self, "_last_bal_call_ts"):
+            self._last_bal_call_ts = 0.0
+        if not hasattr(self, "_prev_bal_call_ts"):
+            self._prev_bal_call_ts = 0.0
+        if not isinstance(getattr(self, "_last_good_balance_anchor", None), dict):
+            self._last_good_balance_anchor = {}
         if not hasattr(self, "_last_pos_call_ts"):
             self._last_pos_call_ts = 0.0
         if not hasattr(self, "_last_dl_pos_call_ts"):
@@ -20186,6 +20400,14 @@ class WebullAdapter:
                 f"timeout=({WEBULL_CONNECT_TIMEOUT_SEC:.1f}s, {WEBULL_READ_TIMEOUT_SEC:.1f}s)).",
             )
         self.trade_client = TradeClient(self.api_client)
+        self._ensure_orders_cache_infra()
+        self._ensure_pos_bucket_attrs()
+        with self._cache_lock:
+            self._demoted_wb_history_eps.clear()
+            self._last_good_balance_anchor.clear()
+        self._preferred_wb_history_ep = None
+        self._orders_rate_limit_until = 0.0
+        self._bal_rate_limit_until = 0.0
         try:
             from webull.data.data_client import DataClient
             self.data_client = DataClient(self.api_client)
@@ -20237,6 +20459,9 @@ class WebullAdapter:
                 self._flush_wb_http_session()
                 self._attach_wb_get_keepalive_pool(self.api_client)
                 self._market_data_unsubscribed_until = 0.0
+                self._ensure_orders_cache_infra()
+                with self._cache_lock:
+                    self._demoted_wb_history_eps.clear()
                 if not self.api_client.get_token():
                     tok_file = os.path.join(USER_HOME, "conf", "token.txt")
                     saved_tok = _validate_webull_token_file(tok_file)
@@ -20288,11 +20513,17 @@ class WebullAdapter:
                 self.data_client = None
             _silence_webull_sdk_loggers()
             self._ensure_orders_cache_infra()
+            self._ensure_pos_bucket_attrs()
             with self._cache_lock:
                 self._snapshot_gen += 1
                 self._raw_orders_window_cache.clear()
                 self._filled_since_cache.clear()
                 self._filled_today_cache.clear()
+                self._demoted_wb_history_eps.clear()
+                self._last_good_balance_anchor.clear()
+            self._preferred_wb_history_ep = None
+            self._orders_rate_limit_until = 0.0
+            self._bal_rate_limit_until = 0.0
             self._trade_perm_cache.pop(self.account_id, None)
             self._market_data_unsubscribed_until = 0.0
             return True
@@ -20307,9 +20538,15 @@ class WebullAdapter:
 
     def _call_get_balance(self, acct_id=None):
         target_id = acct_id or self.account_id
-        if hasattr(self.trade_client, "account_v2"):
-            return self.trade_client.account_v2.get_account_balance(target_id)
-        return self.trade_client.get_account_balance(target_id)
+        self._prev_bal_call_ts = float(
+            getattr(self, "_last_bal_call_ts", 0.0) or 0.0
+        )
+        try:
+            if hasattr(self.trade_client, "account_v2"):
+                return self.trade_client.account_v2.get_account_balance(target_id)
+            return self.trade_client.get_account_balance(target_id)
+        finally:
+            self._last_bal_call_ts = time.time()
 
     def _call_get_positions(self, acct_id=None):
         target_id = acct_id or self.account_id
@@ -21336,6 +21573,10 @@ class WebullAdapter:
             )
         if hit is not None:
             return hit
+        if time.time() < float(
+            getattr(self, "_orders_rate_limit_until", 0.0) or 0.0
+        ):
+            return None
         if _is_wb_fail_cooldown_active(fail_m_pre, now_mono_pre):
             return None
 
@@ -21379,6 +21620,10 @@ class WebullAdapter:
                 )
             if hit2 is not None:
                 return hit2
+            if time.time() < float(
+                getattr(self, "_orders_rate_limit_until", 0.0) or 0.0
+            ):
+                return None
             if _is_wb_fail_cooldown_active(fail_m2, time.monotonic()):
                 return None
             if not tc_before or not acct_before:
@@ -21468,8 +21713,10 @@ class WebullAdapter:
                         low_msg,
                     )
                 ):
-                    self._rate_limit_until = max(
-                        float(getattr(self, "_rate_limit_until", 0.0) or 0.0),
+                    self._orders_rate_limit_until = max(
+                        float(
+                            getattr(self, "_orders_rate_limit_until", 0.0) or 0.0
+                        ),
                         time.time() + 2.5,
                     )
                     return True
@@ -21530,19 +21777,50 @@ class WebullAdapter:
                 except TypeError:
                     return ep_fn(account_id=acct_before, page_size=100)
 
-            cand_eps = ["v3_get", "v3_list", "v2_get", "v1_today"]
-            pref_ep = getattr(self, "_preferred_wb_history_ep", None)
-            if pref_ep in cand_eps:
+            base_eps = ["v3_list", "v3_get", "v2_get", "v1_today"]
+            avail_eps = []
+            for ep_c in base_eps:
+                if ep_c == "v3_list" and hasattr(tc_before, "order_v3") and hasattr(
+                    tc_before.order_v3, "list_order_history"
+                ):
+                    avail_eps.append(ep_c)
+                elif ep_c == "v3_get" and hasattr(tc_before, "order_v3") and hasattr(
+                    tc_before.order_v3, "get_order_history"
+                ):
+                    avail_eps.append(ep_c)
+                elif ep_c == "v2_get" and hasattr(tc_before, "order_v2") and hasattr(
+                    tc_before.order_v2, "get_order_history"
+                ):
+                    avail_eps.append(ep_c)
+                elif ep_c == "v1_today" and hasattr(tc_before, "order") and hasattr(
+                    tc_before.order, "list_today_orders"
+                ):
+                    avail_eps.append(ep_c)
+            with self._cache_lock:
+                if avail_eps and all(
+                    e_a in self._demoted_wb_history_eps for e_a in avail_eps
+                ):
+                    self._demoted_wb_history_eps.clear()
+                demoted_snap = set(self._demoted_wb_history_eps)
+                pref_ep = getattr(self, "_preferred_wb_history_ep", None)
+            cand_eps = [
+                e_a for e_a in avail_eps if e_a not in demoted_snap
+            ]
+            if pref_ep in cand_eps and pref_ep != "v1_today":
                 cand_eps = [pref_ep] + [e_n for e_n in cand_eps if e_n != pref_ep]
 
+            v3_list_dispatched = False
             for ep_name in cand_eps:
                 if time.monotonic() >= cascade_deadline:
                     break
+                if ep_name == "v3_get" and v3_list_dispatched:
+                    continue
                 ep_orders = []
                 ep_seen = set()
                 ep_complete = False
                 ep_code = None
                 ep_exc = None
+                ep_err_body = ""
                 ep_t0 = time.monotonic()
                 try:
                     if ep_name == "v3_get":
@@ -21576,6 +21854,9 @@ class WebullAdapter:
                             )
                             if st_h != 200:
                                 ep_code = st_h
+                                ep_err_body = str(
+                                    getattr(res_h, "text", "") or ""
+                                )[:240]
                                 break
                             b_items, _ = _extract_wb_items(res_h.json())
                             if not b_items:
@@ -21603,6 +21884,7 @@ class WebullAdapter:
                         pg_key = None
                         seen_pg = set()
                         for _ in range(10):
+                            v3_list_dispatched = True
                             if pg_key:
                                 if pg_key in seen_pg:
                                     ep_complete = True
@@ -21622,6 +21904,9 @@ class WebullAdapter:
                             )
                             if st_lh != 200:
                                 ep_code = st_lh
+                                ep_err_body = str(
+                                    getattr(res_lh, "text", "") or ""
+                                )[:240]
                                 break
                             b_items, next_pg = _extract_wb_items(res_lh.json())
                             if not b_items:
@@ -21636,10 +21921,21 @@ class WebullAdapter:
                                 if isinstance(it_x, dict)
                             ]
                             parsed_eps = [ev for ev in item_eps if ev > 0.0]
-                            all_older = bool(
-                                parsed_eps and max(parsed_eps) < cutoff_recent_ep
+                            is_desc_page = bool(
+                                len(parsed_eps) >= 2
+                                and parsed_eps[0] > parsed_eps[-1]
                             )
-                            if n_added <= 0 or not next_pg or all_older:
+                            reached_cutoff = bool(
+                                parsed_eps
+                                and (
+                                    max(parsed_eps) < cutoff_recent_ep
+                                    or (
+                                        is_desc_page
+                                        and parsed_eps[-1] < cutoff_recent_ep
+                                    )
+                                )
+                            )
+                            if n_added <= 0 or not next_pg or reached_cutoff:
                                 ep_complete = True
                                 break
                             pg_key = str(next_pg)
@@ -21682,6 +21978,9 @@ class WebullAdapter:
                             )
                             if st_v2 != 200:
                                 ep_code = st_v2
+                                ep_err_body = str(
+                                    getattr(res_v2, "text", "") or ""
+                                )[:240]
                                 break
                             b_items, _ = _extract_wb_items(res_v2.json())
                             if not b_items:
@@ -21725,6 +22024,9 @@ class WebullAdapter:
                             )
                             if st_td != 200:
                                 ep_code = st_td
+                                ep_err_body = str(
+                                    getattr(res_td, "text", "") or ""
+                                )[:240]
                                 break
                             b_items, _ = _extract_wb_items(res_td.json())
                             if not b_items:
@@ -21746,11 +22048,39 @@ class WebullAdapter:
                     wb_raw_orders = ep_orders
                     wb_seen_ids = ep_seen
                     wb_fetch_ok = True
-                    self._preferred_wb_history_ep = ep_name
+                    if ep_name != "v1_today":
+                        with self._cache_lock:
+                            if (
+                                self._snapshot_gen == gen_before
+                                and self.trade_client is tc_before
+                            ):
+                                self._preferred_wb_history_ep = ep_name
                     break
 
                 last_fail_code = ep_code
                 last_fail_exc = ep_exc
+                st_ep_fail = _extract_sdk_http_status(
+                    code_v=ep_code, exc_v=ep_exc
+                )
+                err_ep_u = f"{ep_exc or ''} {ep_err_body} {ep_code or ''}".upper()
+                if st_ep_fail == 417 or (
+                    st_ep_fail == 400
+                    and any(
+                        tok in err_ep_u
+                        for tok in ("PARAM", "INVALID", "UNSUPPORTED", "NOT_FOUND")
+                    )
+                ):
+                    with self._cache_lock:
+                        if (
+                            self._snapshot_gen == gen_before
+                            and self.trade_client is tc_before
+                        ):
+                            self._demoted_wb_history_eps.add(ep_name)
+                            if (
+                                getattr(self, "_preferred_wb_history_ep", None)
+                                == ep_name
+                            ):
+                                self._preferred_wb_history_ep = None
                 ep_fail_trail.append(
                     _format_safe_sdk_order_err(
                         exc_v=ep_exc, code_v=ep_code, ep_name=ep_name
@@ -23438,10 +23768,16 @@ class WebullAdapter:
         """Returns (adj_eq, is_flat, open_pnl, pos_details, has_options)
         for Webull accounts."""
         self.last_snapshot_was_cached = False
+        self._ensure_pos_bucket_attrs()
         snap_gen_at_start = self._snapshot_gen
         start_acct_id = self.account_id
         now_ts = time.time()
-        if now_ts < self._rate_limit_until:
+        bal_rl_until = float(
+            getattr(self, "_bal_rate_limit_until", 0.0) or 0.0
+        )
+        if now_ts < self._rate_limit_until or (
+            not pace_as_verify and now_ts < bal_rl_until
+        ):
             with self._cache_lock:
                 cached_snap = (
                     self._last_good_snapshot.get(start_acct_id)
@@ -23455,7 +23791,6 @@ class WebullAdapter:
             return None, True, 0.0, {}, False
 
         if not pace_as_verify:
-            self._ensure_pos_bucket_attrs()
             if _manual_flatten_in_flight or now_ts < float(
                 getattr(self, "_verify_active_until", 0.0) or 0.0
             ):
@@ -23469,7 +23804,91 @@ class WebullAdapter:
                     self.last_snapshot_was_cached = True
                     return cached_snap[1]
 
-        in_pos_call = False
+        call_stage = "init"
+        pos_parsed = False
+        total_open_pnl = 0.0
+        total_pos_mkt_val = 0.0
+        total_raw_pos_mkt_val = 0.0
+        pos_details = {}
+        open_eq_cache = []
+        open_opt_cache = []
+        has_options = False
+        raw_qty_avg_map = {}
+
+        def _try_verify_balance_429_synthesis():
+            if (
+                not pace_as_verify
+                or not pos_parsed
+                or self.account_id != start_acct_id
+                or broker_reconfig_in_progress
+            ):
+                return None
+            now_syn = time.time()
+            with self._cache_lock:
+                anc = self._last_good_balance_anchor.get(start_acct_id)
+                cur_gen_s = self._snapshot_gen
+            if (
+                not isinstance(anc, dict)
+                or cur_gen_s != snap_gen_at_start
+                or anc.get("snap_gen") != snap_gen_at_start
+                or not (0.0 <= (now_syn - float(anc.get("ts", 0.0))) <= 3.0)
+                or not bool(anc.get("exact_mkt_delta_ok", False))
+                or anc.get("unrounded_adj_eq") is None
+                or not raw_qty_avg_map
+                or raw_qty_avg_map != anc.get("qty_avg_map")
+            ):
+                return None
+            delta_mv = total_pos_mkt_val - float(anc.get("total_pos_mkt_val", 0.0))
+            synth_adj_eq = float(anc["unrounded_adj_eq"]) + delta_mv
+            synth_true_eq = (
+                float(anc["unrounded_true_live_eq"]) + delta_mv
+                if anc.get("unrounded_true_live_eq") is not None
+                else synth_adj_eq
+            )
+            (
+                adj_eq_s,
+                is_flat_s,
+                tot_open_s,
+                filt_pos_s,
+                has_opt_s,
+                filt_eq_s,
+                filt_opt_s,
+            ) = _apply_ignored_positions_to_snapshot(
+                synth_adj_eq, pos_details, open_eq_cache, open_opt_cache
+            )
+            with self._cache_lock:
+                if (
+                    self._snapshot_gen != snap_gen_at_start
+                    or self.account_id != start_acct_id
+                    or broker_reconfig_in_progress
+                ):
+                    return None
+                self._last_open_eq[start_acct_id] = (now_syn, filt_eq_s)
+                self._last_open_opt[start_acct_id] = (now_syn, filt_opt_s)
+            self.last_positions_fetch_ok = True
+            self.last_snapshot_was_cached = False
+            self.last_error = ""
+            self._last_raw_pos_details[start_acct_id] = json.loads(
+                json.dumps(pos_details)
+            )
+            if hasattr(self, "_last_snapshot_epoch") and isinstance(
+                self._last_snapshot_epoch, dict
+            ):
+                self._last_snapshot_epoch[start_acct_id] = now_syn
+            self._prev_pos_qty_map[start_acct_id] = {
+                s_k.replace(" (OPT)", ""): d_v["qty"]
+                for s_k, d_v in pos_details.items()
+            }
+            self._last_unrounded_true_live_eq[start_acct_id] = synth_true_eq
+            self._last_raw_adj_eq[start_acct_id] = _round_cents(synth_adj_eq)
+            log_event(
+                "PERF",
+                f"Webull anti-wick verify synthesized equity from fresh positions "
+                f"during balance 429 ({len(raw_qty_avg_map)} open sym(s), "
+                f"anchor_age={max(0.0, now_syn - float(anc.get('ts', now_syn))):.2f}s).",
+            )
+            return (adj_eq_s, is_flat_s, tot_open_s, filt_pos_s, has_opt_s)
+
         try:
             if pace_as_verify:
                 self._reserve_pos_slot(
@@ -23477,9 +23896,9 @@ class WebullAdapter:
                 )
             else:
                 self._reserve_pos_slot(own_gap=2.10, owner="dl")
-            in_pos_call = True
+            call_stage = "positions"
             p_res = self._call_get_positions(acct_id=start_acct_id)
-            in_pos_call = False
+            call_stage = "parse_positions"
             if self.account_id != start_acct_id or broker_reconfig_in_progress:
                 return None, True, 0.0, {}, False
             if p_res.status_code == 429:
@@ -23518,97 +23937,6 @@ class WebullAdapter:
                 p_json if isinstance(p_json, list)
                 else p_json.get("data", p_json.get("positions", []))
             )
-
-            b_res = self._call_get_balance(acct_id=start_acct_id)
-            if self.account_id != start_acct_id or broker_reconfig_in_progress:
-                return None, True, 0.0, {}, False
-            if b_res.status_code == 429:
-                self._rate_limit_until = max(
-                    self._rate_limit_until, time.time() + 2.5
-                )
-                if (time.time() - self._last_429_log_ts) >= 30.0:
-                    self._last_429_log_ts = time.time()
-                    log_event(
-                        "WARN",
-                        "Webull balance rate limit (HTTP 429) — backing off 2.5s and holding last snapshot."
-                    )
-                with self._cache_lock:
-                    cached_snap = (
-                        self._last_good_snapshot.get(start_acct_id)
-                        if self._snapshot_gen == snap_gen_at_start
-                        else None
-                    )
-                if cached_snap and (time.time() - cached_snap[0]) <= 15.0:
-                    self.last_snapshot_was_cached = True
-                    return cached_snap[1]
-                self.last_error = "HTTP 429"
-                return None, True, 0.0, {}, False
-            if b_res.status_code != 200:
-                self.last_error = (
-                    f"HTTP {b_res.status_code}: {getattr(b_res, 'text', '')[:80]}"
-                )
-                log_event(
-                    "ERROR",
-                    f"Webull get_account_balance HTTP {b_res.status_code}"
-                )
-                return None, True, 0.0, {}, False
-
-            b_json = b_res.json()
-            b_data = (
-                b_json.get("data", b_json)
-                if isinstance(b_json, dict) else {}
-            )
-
-            raw_eq, cash_bal, bal_mkt_val = (
-                self._extract_webull_equity_and_cash(b_data)
-            )
-            wb_pos_dep = 0.0
-            for dep_k in (
-                "pending_deposit",
-                "incoming_funds",
-                "unsettled_deposit",
-                "cash_receipts",
-            ):
-                try:
-                    dv = b_data.get(dep_k)
-                    if dv is not None and dv != "":
-                        fval = float(dv)
-                        if fval > wb_pos_dep:
-                            wb_pos_dep = fval
-                except Exception:
-                    pass
-            wb_neg_cf = 0.0
-            try:
-                cr_raw = b_data.get("cash_receipts")
-                if cr_raw is not None and cr_raw != "":
-                    cr_val = float(cr_raw)
-                    if cr_val < 0.0:
-                        wb_neg_cf = cr_val
-            except Exception:
-                pass
-            wb_dep = round(wb_pos_dep + wb_neg_cf, 2)
-            self._last_intraday_cash_flow[start_acct_id] = wb_dep
-            raw_eq_true = raw_eq
-            raw_eq = (
-                (raw_eq_true - get_unanchored_cash_flow(wb_dep))
-                if raw_eq_true is not None
-                else None
-            )
-            if start_acct_id not in self._logged_accounts:
-                self._logged_accounts.add(start_acct_id)
-                log_event(
-                    "SESSION",
-                    f"Webull Balance Parsed -> TotalAccountValue=${_round_cents(raw_eq or 0.0):,.2f} "
-                    f"(Cash=${cash_bal if cash_bal is not None else 0.0:,.2f})"
-                )
-
-            total_open_pnl = 0.0
-            total_pos_mkt_val = 0.0
-            total_raw_pos_mkt_val = 0.0
-            pos_details = {}
-            open_eq_cache = []
-            open_opt_cache = []
-            has_options = False
 
             for p in pos_list:
                 itype = str(
@@ -23752,6 +24080,128 @@ class WebullAdapter:
             open_opt_cache.sort(
                 key=lambda item: (0 if item[1] < 0 else 1, str(item[0]))
             )
+            raw_qty_avg_map = {
+                t_k: (d_v["qty"], d_v["avg"])
+                for t_k, d_v in pos_details.items()
+            }
+            pos_parsed = True
+
+            if pace_as_verify and time.time() < float(
+                getattr(self, "_bal_rate_limit_until", 0.0) or 0.0
+            ):
+                syn_res = _try_verify_balance_429_synthesis()
+                if syn_res is not None:
+                    return syn_res
+                with self._cache_lock:
+                    cached_snap = (
+                        self._last_good_snapshot.get(start_acct_id)
+                        if self._snapshot_gen == snap_gen_at_start
+                        else None
+                    )
+                if cached_snap and (time.time() - cached_snap[0]) <= 15.0:
+                    self.last_snapshot_was_cached = True
+                    return cached_snap[1]
+                self.last_error = "HTTP 429"
+                return None, True, 0.0, {}, False
+
+            call_stage = "balance"
+            b_res = self._call_get_balance(acct_id=start_acct_id)
+            call_stage = "parse_balance"
+            if self.account_id != start_acct_id or broker_reconfig_in_progress:
+                return None, True, 0.0, {}, False
+            if b_res.status_code == 429:
+                now_b429 = time.time()
+                self._bal_rate_limit_until = max(
+                    float(getattr(self, "_bal_rate_limit_until", 0.0) or 0.0),
+                    now_b429 + 2.5,
+                )
+                prev_b_ts = float(
+                    getattr(self, "_prev_bal_call_ts", 0.0) or 0.0
+                )
+                bal_dt_sfx = (
+                    f" (bal_dt={max(0.0, now_b429 - prev_b_ts):.2f}s)"
+                    if prev_b_ts > 0.0
+                    else ""
+                )
+                if (now_b429 - self._last_429_log_ts) >= 30.0:
+                    self._last_429_log_ts = now_b429
+                    log_event(
+                        "WARN",
+                        f"Webull balance rate limit (HTTP 429){bal_dt_sfx} — backing off 2.5s and holding last snapshot.",
+                    )
+                syn_res = _try_verify_balance_429_synthesis()
+                if syn_res is not None:
+                    return syn_res
+                with self._cache_lock:
+                    cached_snap = (
+                        self._last_good_snapshot.get(start_acct_id)
+                        if self._snapshot_gen == snap_gen_at_start
+                        else None
+                    )
+                if cached_snap and (time.time() - cached_snap[0]) <= 15.0:
+                    self.last_snapshot_was_cached = True
+                    return cached_snap[1]
+                self.last_error = "HTTP 429"
+                return None, True, 0.0, {}, False
+            if b_res.status_code != 200:
+                self.last_error = (
+                    f"HTTP {b_res.status_code}: {getattr(b_res, 'text', '')[:80]}"
+                )
+                log_event(
+                    "ERROR",
+                    f"Webull get_account_balance HTTP {b_res.status_code}"
+                )
+                return None, True, 0.0, {}, False
+
+            b_json = b_res.json()
+            b_data = (
+                b_json.get("data", b_json)
+                if isinstance(b_json, dict) else {}
+            )
+
+            raw_eq, cash_bal, bal_mkt_val = (
+                self._extract_webull_equity_and_cash(b_data)
+            )
+            wb_pos_dep = 0.0
+            for dep_k in (
+                "pending_deposit",
+                "incoming_funds",
+                "unsettled_deposit",
+                "cash_receipts",
+            ):
+                try:
+                    dv = b_data.get(dep_k)
+                    if dv is not None and dv != "":
+                        fval = float(dv)
+                        if fval > wb_pos_dep:
+                            wb_pos_dep = fval
+                except Exception:
+                    pass
+            wb_neg_cf = 0.0
+            try:
+                cr_raw = b_data.get("cash_receipts")
+                if cr_raw is not None and cr_raw != "":
+                    cr_val = float(cr_raw)
+                    if cr_val < 0.0:
+                        wb_neg_cf = cr_val
+            except Exception:
+                pass
+            wb_dep = round(wb_pos_dep + wb_neg_cf, 2)
+            self._last_intraday_cash_flow[start_acct_id] = wb_dep
+            raw_eq_true = raw_eq
+            raw_eq = (
+                (raw_eq_true - get_unanchored_cash_flow(wb_dep))
+                if raw_eq_true is not None
+                else None
+            )
+            if start_acct_id not in self._logged_accounts:
+                self._logged_accounts.add(start_acct_id)
+                log_event(
+                    "SESSION",
+                    f"Webull Balance Parsed -> TotalAccountValue=${_round_cents(raw_eq or 0.0):,.2f} "
+                    f"(Cash=${cash_bal if cash_bal is not None else 0.0:,.2f})"
+                )
+
             if self.account_id != start_acct_id or broker_reconfig_in_progress:
                 return None, True, 0.0, {}, False
             self._prune_pending_flatten_cids(
@@ -23820,6 +24270,10 @@ class WebullAdapter:
                 else:
                     true_live_eq = float(raw_eq_true or 0.0)
 
+            exact_mkt_delta_ok = bool(
+                (cash_bal is not None and cash_bal > 0)
+                or (unrounded_raw_adj_eq is not None)
+            )
             flat_tol = (
                 0.01 if (used_webull_raw_adj and len(pos_details) > 0) else 0.0
             )
@@ -23846,31 +24300,70 @@ class WebullAdapter:
                 filt_pos,
                 has_opt
             )
+            now_good_ts = time.time()
             with self._cache_lock:
                 if self._snapshot_gen == snap_gen_at_start:
                     self._last_open_eq[start_acct_id] = (now_snap_t, filt_eq)
                     self._last_open_opt[start_acct_id] = (now_snap_t, filt_opt)
                     self._last_good_snapshot[start_acct_id] = (
-                        time.time(), res_tuple
+                        now_good_ts, res_tuple
                     )
+                    self._last_good_balance_anchor[start_acct_id] = {
+                        "ts": now_good_ts,
+                        "snap_gen": snap_gen_at_start,
+                        "qty_avg_map": dict(raw_qty_avg_map),
+                        "unrounded_adj_eq": float(unrounded_adj_eq),
+                        "unrounded_true_live_eq": float(true_live_eq),
+                        "total_pos_mkt_val": float(total_pos_mkt_val),
+                        "exact_mkt_delta_ok": exact_mkt_delta_ok,
+                    }
             return res_tuple
         except Exception as e:
             err_s = str(e)
             if "429" in err_s or "too many requests" in err_s.lower():
-                if in_pos_call:
+                now_ex429 = time.time()
+                if call_stage == "positions":
                     c10_ex, c60_ex = self._record_pos_429_and_stats()
-                    stats_ex_sfx = f" (pos_calls_10s={c10_ex}, pos_calls_60s={c60_ex})"
+                    if (now_ex429 - self._last_429_log_ts) >= 30.0:
+                        self._last_429_log_ts = now_ex429
+                        log_event(
+                            "WARN",
+                            f"Webull rate limit (HTTP 429) — backing off 2.5s and holding last snapshot (pos_calls_10s={c10_ex}, pos_calls_60s={c60_ex})."
+                        )
+                elif call_stage == "balance":
+                    self._bal_rate_limit_until = max(
+                        float(
+                            getattr(self, "_bal_rate_limit_until", 0.0) or 0.0
+                        ),
+                        now_ex429 + 2.5,
+                    )
+                    prev_b_ex = float(
+                        getattr(self, "_prev_bal_call_ts", 0.0) or 0.0
+                    )
+                    bal_ex_sfx = (
+                        f" (bal_dt={max(0.0, now_ex429 - prev_b_ex):.2f}s)"
+                        if prev_b_ex > 0.0
+                        else ""
+                    )
+                    if (now_ex429 - self._last_429_log_ts) >= 30.0:
+                        self._last_429_log_ts = now_ex429
+                        log_event(
+                            "WARN",
+                            f"Webull balance rate limit (HTTP 429){bal_ex_sfx} — backing off 2.5s and holding last snapshot."
+                        )
+                    syn_ex = _try_verify_balance_429_synthesis()
+                    if syn_ex is not None:
+                        return syn_ex
                 else:
                     self._rate_limit_until = max(
-                        self._rate_limit_until, time.time() + 2.5
+                        self._rate_limit_until, now_ex429 + 2.5
                     )
-                    stats_ex_sfx = ""
-                if (time.time() - self._last_429_log_ts) >= 30.0:
-                    self._last_429_log_ts = time.time()
-                    log_event(
-                        "WARN",
-                        f"Webull rate limit (HTTP 429) — backing off 2.5s and holding last snapshot{stats_ex_sfx}."
-                    )
+                    if (now_ex429 - self._last_429_log_ts) >= 30.0:
+                        self._last_429_log_ts = now_ex429
+                        log_event(
+                            "WARN",
+                            "Webull rate limit (HTTP 429) — backing off 2.5s and holding last snapshot."
+                        )
                 with self._cache_lock:
                     cached_snap = (
                         self._last_good_snapshot.get(start_acct_id)
@@ -23880,6 +24373,8 @@ class WebullAdapter:
                 if cached_snap and (time.time() - cached_snap[0]) <= 15.0:
                     self.last_snapshot_was_cached = True
                     return cached_snap[1]
+                self.last_error = "HTTP 429"
+                return None, True, 0.0, {}, False
             self.last_error = err_s
             log_event("ERROR", f"Webull account fetch exception: {e}")
             return None, True, 0.0, {}, False
@@ -24698,8 +25193,8 @@ def show_liability_waiver():
     tk.Label(
         w,
         text=(
-            "Privacy & Updates: Every auto-flatten, OS lock, and log-sharing toggle starts OFF by default. "
-            "After accepting, Enforcer checks GitHub for updates on startup (toggle anytime in Preferences & Audio)."
+            "Privacy & Updates: Every auto-flatten, OS lock, startup update check, and log-sharing toggle starts OFF by default "
+            "(manage anytime in Preferences & Audio)."
         ),
         font=("Arial", 9, "bold"),
         fg="#94a3b8",
@@ -24718,6 +25213,26 @@ def show_liability_waiver():
         font=("Arial", 10, "bold"),
         fg="#58d68d",
         bg="#0d1117",
+    ).pack(anchor="w", pady=(0, 6))
+
+    var_opt_in_updates = tk.BooleanVar(
+        value=bool(
+            (config.get("check_updates_opt_in_v1") is True)
+            and config.get("check_updates_on_startup", False)
+        )
+    )
+    make_glass_checkbutton(
+        w,
+        text=(
+            "Optional: Check GitHub for new PnL Enforcer updates on startup "
+            "(never installs without showing the Changelog and asking first)"
+        ),
+        variable=var_opt_in_updates,
+        font=("Arial", 9, "bold"),
+        fg="#94a3b8",
+        bg="#0d1117",
+        accent_hex="#0284c7",
+        check_hex="#38bdf8",
     ).pack(anchor="w", pady=(0, 14))
 
     btn_row = tk.Frame(w, bg="#0d1117")
@@ -24736,6 +25251,8 @@ def show_liability_waiver():
         config["waiver_accepted_version"] = WAIVER_VERSION
         config["waiver_accepted_at"] = accepted_ts
         config["waiver_sha256"] = expected_sha
+        config["check_updates_on_startup"] = bool(var_opt_in_updates.get())
+        config["check_updates_opt_in_v1"] = True
         save_config(config)
         log_event(
             "WAIVER",
@@ -34179,15 +34696,28 @@ def _enter_halt_breach_watch(
         "last_reprice_ts": now_hb_init,
         "last_remind_ts": now_hb_init,
         "last_unauth_voice_ts": 0.0,
+        "in_hysteresis_band": False,
+        "last_hyst_remind_ts": now_hb_init,
+        "last_recross_alarm_ts": 0.0,
     }
     syms_label = ", ".join(watched.keys()) if watched else "OPEN SHARES"
     lock_en_hb, lock_m_hb, _ = _get_halt_breach_lockout_info(pending_halt_breach)
     if eff_manual_opt:
+        if eff_type == "OPEN_PNL" and not prev_saw_inc:
+            rec_th_init = _compute_open_pnl_recovery_threshold(
+                abs(float(config.get("open_max_loss", 500.0)))
+            )
+            watch_exit_clause = (
+                f"monitoring until closed flat or recovered to >= "
+                f"{format_dollar(rec_th_init)}"
+            )
+        else:
+            watch_exit_clause = "monitoring until closed flat"
         log_event(
             "GUARDRAIL",
             f"Entering Manual-Options Breach Watch ({eff_type}): "
             f"{watched or 'unverified open options'}. Options Auto-Flatten is OFF/closed; "
-            f"monitoring until closed flat or recovered above stop threshold "
+            f"{watch_exit_clause} "
             f"(OS Lock {'ON: ' + str(lock_m_hb) + 'm' if lock_en_hb else 'OFF'} / App Kill deferred).",
         )
     else:
@@ -34612,6 +35142,10 @@ def _handle_pending_halt_breach(
         hb["manual_options_only"] = False
 
     recovered_now = False
+    in_open_hysteresis_band = False
+    eff_rec_open_pnl = None
+    rec_thresh = None
+    recrossed_stop_now = False
     if (
         hb.get("type") == "OPEN_PNL"
         and bool(hb.get("manual_options_only", False))
@@ -34651,6 +35185,21 @@ def _handle_pending_halt_breach(
         )
         rec_thresh = _compute_open_pnl_recovery_threshold(open_max)
         recovered_now = bool(eff_rec_open_pnl >= rec_thresh)
+        if not recovered_now:
+            was_in_hyst = bool(hb.get("in_hysteresis_band", False))
+            in_open_hysteresis_band = bool(
+                (not bool(hb.get("saw_increase", False)))
+                and float(eff_rec_open_pnl) > -float(open_max)
+            )
+            hb["in_hysteresis_band"] = in_open_hysteresis_band
+            if (
+                was_in_hyst
+                and not in_open_hysteresis_band
+                and float(eff_rec_open_pnl) <= -float(open_max)
+            ):
+                recrossed_stop_now = True
+        else:
+            hb["in_hysteresis_band"] = False
         if recovered_now and not bool(hb.get("saw_increase", False)):
             pending_halt_breach = None
             _purge_manual_options_deferred_alarms()
@@ -34675,6 +35224,8 @@ def _handle_pending_halt_breach(
                 except Exception:
                     pass
             return True
+    else:
+        hb["in_hysteresis_band"] = False
 
     unauth_flattenable = any(
         (not str(s_u).endswith(" (OPT)")) or opt_armed_now
@@ -34758,25 +35309,69 @@ def _handle_pending_halt_breach(
             and bool(hb.get("manual_options_only", False))
             and recovered_now
         )
-        if (
-            not alarm_active
-            and not cooldown_active
-            and not hb.get("halted_with_working_exit", False)
-            and not suppress_recovered_rem
-            and (now_hb - float(hb.get("last_remind_ts", 0.0))) >= remind_iv
-        ):
-            hb["last_remind_ts"] = now_hb
-            syms_lbl = (
-                ", ".join(new_watched.keys())
-                if new_watched
-                else "OPEN POSITIONS"
+        syms_lbl = (
+            ", ".join(new_watched.keys())
+            if new_watched
+            else "OPEN POSITIONS"
+        )
+        if in_open_hysteresis_band:
+            if (
+                not alarm_active
+                and not cooldown_active
+                and sess_open_hb
+                and (
+                    now_hb
+                    - float(
+                        hb.get("last_hyst_remind_ts", hb.get("started_ts", 0.0))
+                    )
+                )
+                >= 60.0
+            ):
+                hb["last_hyst_remind_ts"] = now_hb
+                hb["last_remind_ts"] = now_hb
+                log_event(
+                    "GUARDRAIL",
+                    f"Manual-options Open PnL watch latched in recovery buffer "
+                    f"({syms_lbl}: Open/Wave {format_dollar(eff_rec_open_pnl)} > "
+                    f"-${open_max:,.0f}; close flat or recover to >= "
+                    f"{format_dollar(rec_thresh)}).",
+                )
+                if not _settings_suppresses_alarms():
+                    play_startup_grace_chime()
+                    speak_async(
+                        f"Options stop watch still latched at "
+                        f"{format_dollar(eff_rec_open_pnl)}. "
+                        f"Close flat or recover above {format_dollar(rec_thresh)}."
+                    )
+        else:
+            recross_due = bool(
+                recrossed_stop_now
+                and (
+                    now_hb - float(hb.get("last_recross_alarm_ts", 0.0))
+                )
+                >= 10.0
             )
-            rem_msg = (
-                _format_manual_options_alarm_reason(hb_reason)
-                if has_opt_flag
-                else f"{hb_reason} (UNFILLED: {syms_lbl})"
-            )
-            trigger_alarm(rem_msg, mute_btn, ctx, force_repeat=True)
+            if (
+                not alarm_active
+                and not cooldown_active
+                and not hb.get("halted_with_working_exit", False)
+                and not suppress_recovered_rem
+                and (
+                    recross_due
+                    or (now_hb - float(hb.get("last_remind_ts", 0.0)))
+                    >= remind_iv
+                )
+            ):
+                hb["last_remind_ts"] = now_hb
+                hb["last_hyst_remind_ts"] = now_hb
+                if recross_due:
+                    hb["last_recross_alarm_ts"] = now_hb
+                rem_msg = (
+                    _format_manual_options_alarm_reason(hb_reason)
+                    if has_opt_flag
+                    else f"{hb_reason} (UNFILLED: {syms_lbl})"
+                )
+                trigger_alarm(rem_msg, mute_btn, ctx, force_repeat=True)
 
         if (
             sess_open_hb
@@ -36457,9 +37052,11 @@ def _reconcile_off_session_activity(
         (SESSION HIGH), `daily_min_equity` (SESSION LOW), and `[OFF_SESSION]`
         audit log lines; falls back cleanly to single net-delta reconciliation
         if prices or starting inventory are unavailable.
-      - Zero immediate penalty: never advances Rulebook `max_equity` to an
-        intermediate off-session peak that already pulled back, and never feeds
-        off-session losses into `recent_loss_timestamps`."""
+      - Reconstructed same-window `all_flat_after` checkpoints (passing the
+        <= $1.00 residual accuracy gate) ratchet Rulebook `max_equity` (or stash
+        a pending post-boundary peak for `data_loop()` Poll #1's 9:30/4:00 reset)
+        so closing the app cannot dodge an earned profit-lock tier, while
+        off-session losses still never enter `recent_loss_timestamps`."""
     global last_flat_equity, max_equity, daily_max_equity, daily_min_equity
     global prev_flat_realized_pnl, settled_realized_pnl
     global win_trades, loss_trades, recent_loss_timestamps
@@ -36468,6 +37065,7 @@ def _reconcile_off_session_activity(
     global _reconciled_through_epoch, _reconciled_order_qty
     global _restored_session_was_flat, _restored_open_positions_at_save
     global _restored_has_open_pos_snapshot, _off_session_peak_reconstructed
+    global _reconstructed_window_peak_eq
     global last_breach_trigger_net_pnl, _breach_pin_rt_pending
     global seg_flat_realized_high_pnl, _pending_seg_flat_high_cand
 
@@ -36672,6 +37270,12 @@ def _reconcile_off_session_activity(
             else 0.0
         )
 
+        last_ok_recon_meta = {
+            "fee_res": 0.0,
+            "strict_neg_tol": 0.0,
+            "open_partial_realized": 0.0,
+        }
+
         def _try_reconstruct(
             cand_fills, raw_list_ref, strict_36h_fees=False
         ):
@@ -36826,16 +37430,16 @@ def _reconcile_off_session_activity(
                 + 0.01 * c_tot_eq
                 + 0.75 * c_tot_opt,
             )
+            strict_neg_tol = round(
+                0.06
+                + (0.000035 * c_sell_notional)
+                + (0.00025 * c_sold_eq_shares)
+                + (0.80 * c_tot_opt),
+                2,
+            )
             if strict_36h_fees:
                 if fee_res > 0.02:
                     return False, [], {}, f"strict_pos_fee({fee_res:+.2f})"
-                strict_neg_tol = round(
-                    0.06
-                    + (0.000035 * c_sell_notional)
-                    + (0.00025 * c_sold_eq_shares)
-                    + (0.80 * c_tot_opt),
-                    2,
-                )
                 eff_strict_cap = min(max_fee_tol, strict_neg_tol)
                 if abs(fee_res) > eff_strict_cap:
                     return (
@@ -36931,6 +37535,11 @@ def _reconcile_off_session_activity(
                     rem_c = 0
                 for idx_rt, rt in enumerate(c_rts):
                     rt["pnl"] = round((orig_c[idx_rt] + alloc_c[idx_rt]) / 100.0, 2)
+            last_ok_recon_meta["fee_res"] = float(fee_res)
+            last_ok_recon_meta["strict_neg_tol"] = float(strict_neg_tol)
+            last_ok_recon_meta["open_partial_realized"] = float(
+                open_partial_realized
+            )
             return True, c_rts, c_ledger, "ok"
 
         def _attempt_reconstruct_with_trim(
@@ -37284,6 +37893,17 @@ def _reconcile_off_session_activity(
             l_added = 0
             rec_today_et = str(active_session_date or get_today_str())[:10]
             off_curve_checkpoints = []
+            cur_win_tag = _get_rulebook_window_tag()
+            reset_925_on = bool(config.get("reset_at_925", True))
+            cur_rec_skey = (
+                get_session_key(active_adapter.name, active_adapter.account_id)
+                if (
+                    active_adapter is not None
+                    and getattr(active_adapter, "account_id", None)
+                )
+                else ""
+            )
+            window_flat_peak_eq = None
             for rt_idx, rt in enumerate(completed_rts):
                 d_pnl = _round_cents(float(rt["pnl"]))
                 running_flat_eq = _round_cents(running_flat_eq + d_pnl)
@@ -37307,16 +37927,24 @@ def _reconcile_off_session_activity(
                         and abs(d_pnl) >= min_loss_mag
                     ):
                         last_qual_loss_idx = rt_idx
-                if rt["all_flat_after"]:
-                    if daily_max_equity is None or running_flat_eq > daily_max_equity:
-                        daily_max_equity = running_flat_eq
-                    if daily_min_equity is None or running_flat_eq < daily_min_equity:
-                        daily_min_equity = running_flat_eq
                 et_dt = _utc_to_eastern_naive(
                     datetime.fromtimestamp(
                         float(rt["close_epoch"]), tz=timezone.utc
                     )
                 )
+                if rt["all_flat_after"]:
+                    if daily_max_equity is None or running_flat_eq > daily_max_equity:
+                        daily_max_equity = running_flat_eq
+                    if daily_min_equity is None or running_flat_eq < daily_min_equity:
+                        daily_min_equity = running_flat_eq
+                    if et_dt.strftime("%Y-%m-%d") == rec_today_et:
+                        rt_win_tag = _get_rulebook_window_tag(et_dt)
+                        if (not reset_925_on) or (rt_win_tag == cur_win_tag):
+                            window_flat_peak_eq = (
+                                running_flat_eq
+                                if window_flat_peak_eq is None
+                                else max(window_flat_peak_eq, running_flat_eq)
+                            )
                 et_str = et_dt.strftime("%H:%M:%S ET")
                 masked_oids = [
                     _mask_last4(oid_s)
@@ -37355,6 +37983,71 @@ def _reconcile_off_session_activity(
                         f" | TiltStreak reset to 0/{req_losses} "
                         f"by off-session qualifying win ({format_dollar(last_qual_win_pnl)})"
                     )
+            off_hwm_ratchet_note = ""
+            win_fee_res = float(last_ok_recon_meta.get("fee_res", 0.0))
+            win_strict_neg_tol = float(
+                last_ok_recon_meta.get("strict_neg_tol", 0.0)
+            )
+            win_open_part_real = float(
+                last_ok_recon_meta.get("open_partial_realized", 0.0)
+            )
+            excess_over_strict_fees = (
+                win_fee_res
+                if win_fee_res > 0.0
+                else max(0.0, abs(win_fee_res) - win_strict_neg_tol)
+            )
+            unallocated_ckpt_err = abs(
+                (running_flat_eq + win_open_part_real) - settled_flat_eq_now
+            )
+            hwm_resid_err = _round_cents(
+                max(excess_over_strict_fees, unallocated_ckpt_err)
+            )
+            resid_ok_for_hwm = bool(hwm_resid_err <= 1.00)
+            if window_flat_peak_eq is not None and not resid_ok_for_hwm:
+                log_event(
+                    "WARN",
+                    f"Skipped off-session RulebookHWM ratchet: reconstructed equity "
+                    f"residual (${hwm_resid_err:.2f}) exceeded $1.00 gate.",
+                )
+            elif window_flat_peak_eq is not None and resid_ok_for_hwm:
+                if _is_pending_rulebook_boundary_reset(config):
+                    prev_st_pk = _get_stashed_reconstructed_window_peak_eq(
+                        s_key=cur_rec_skey,
+                        today_str=rec_today_et,
+                        win_tag=cur_win_tag,
+                    )
+                    new_st_pk = (
+                        max(float(window_flat_peak_eq), prev_st_pk)
+                        if prev_st_pk is not None
+                        else float(window_flat_peak_eq)
+                    )
+                    _reconstructed_window_peak_eq = (
+                        rec_today_et,
+                        cur_rec_skey,
+                        cur_win_tag,
+                        float(new_st_pk),
+                    )
+                    base_post_bnd = max(
+                        float(start_equity), float(settled_flat_eq_now)
+                    )
+                    if new_st_pk > base_post_bnd + 0.005:
+                        off_hwm_ratchet_note = (
+                            f" | Pending {cur_win_tag} RulebookHWM peak reconstructed at "
+                            f"{format_dollar(new_st_pk - float(start_equity))}"
+                        )
+                else:
+                    old_max_eq = (
+                        float(max_equity)
+                        if max_equity is not None
+                        else float(start_equity)
+                    )
+                    if float(window_flat_peak_eq) > old_max_eq + 0.005:
+                        max_equity = float(window_flat_peak_eq)
+                        off_hwm_ratchet_note = (
+                            f" | RulebookHWM ratcheted to "
+                            f"{format_dollar(max_equity - float(start_equity))} "
+                            f"from off-session flat peak"
+                        )
             if (
                 daily_max_equity is not None
                 and daily_max_equity > max(pre_high_eq, settled_flat_eq_now) + 0.01
@@ -37398,7 +38091,8 @@ def _reconcile_off_session_activity(
                     f"Reconciled {len(completed_rts)} off-session round-trip trade(s) "
                     f"(+{w_added}W / +{l_added}L, NetDelta: {format_dollar(actual_off_delta)} -> "
                     f"{format_trades_wl_inline(win_trades, loss_trades)}; "
-                    f"Session High/Low reflect flat checkpoints){off_streak_reset_note}.",
+                    f"Session High/Low reflect flat checkpoints)"
+                    f"{off_streak_reset_note}{off_hwm_ratchet_note}.",
                 )
         elif is_fl_now and abs(actual_off_delta) >= 1.00:
             closing_confirmed = False
@@ -40671,7 +41365,7 @@ def _apply_pending_baseline_revert(
     global flat_desync_streak, in_trade_desync_streak, pending_scale_out_tol
     global current_upside_tier, first_poll_of_launch, _baseline_archive, _manual_reanchor_pending
     global pending_baseline_revert, pending_baseline_revert_done_today
-    global _off_session_pending_boundary
+    global _off_session_pending_boundary, _reconstructed_window_peak_eq
     global seg_flat_realized_high_pnl, _pending_seg_flat_high_cand, _pre_rezero_seg_snap
 
     req_s_key = pending_baseline_revert
@@ -40721,10 +41415,42 @@ def _apply_pending_baseline_revert(
     )
     expected_eq = _round_cents(float(current_eq) + merged["eq_offset"])
     expected_net = round(expected_eq - merged["start_equity"], 2)
+    win_rev_now = _get_rulebook_window_tag()
+    pend_bnd_rev = bool(
+        bool(config.get("reset_at_925", True))
+        and (
+            (win_rev_now == "RTH" and not merged["has_reset_at_open"])
+            or (
+                win_rev_now == "AFTER_HOURS"
+                and not merged["has_reset_at_close"]
+            )
+        )
+    )
+    st_prev_rev = _get_stashed_reconstructed_window_peak_eq(
+        s_key=live_s_key, today_str=today_now, win_tag=win_rev_now
+    )
+    shifted_st_rev = (
+        _round_cents(float(st_prev_rev) + merged["eq_offset"])
+        if st_prev_rev is not None
+        else None
+    )
+    rev_check_hwm = (
+        max(
+            merged["start_equity"],
+            merged["last_flat_equity"],
+            shifted_st_rev,
+        )
+        if (pend_bnd_rev and shifted_st_rev is not None)
+        else (
+            max(merged["max_equity"], shifted_st_rev)
+            if shifted_st_rev is not None
+            else merged["max_equity"]
+        )
+    )
     _, restored_stop_pnl, _, _, _, _ = describe_active_floor(
         config,
         start_eq=merged["start_equity"],
-        hwm_eq=merged["max_equity"],
+        hwm_eq=rev_check_hwm,
         s_key=live_s_key,
         exclude_seg_ids=arch.get("covered_seg_ids"),
     )
@@ -40789,6 +41515,26 @@ def _apply_pending_baseline_revert(
     start_equity = merged["start_equity"]
     _last_logged_unanchored_cash_flow = 0.0
     max_equity = merged["max_equity"]
+    if shifted_st_rev is not None and (
+        (win_rev_now == "RTH" and not merged["has_reset_at_open"])
+        or (
+            win_rev_now == "AFTER_HOURS"
+            and not merged["has_reset_at_close"]
+        )
+    ):
+        if pend_bnd_rev:
+            _reconstructed_window_peak_eq = (
+                today_now,
+                live_s_key,
+                win_rev_now,
+                shifted_st_rev,
+            )
+        else:
+            if shifted_st_rev > float(max_equity or start_equity):
+                max_equity = float(shifted_st_rev)
+            _reconstructed_window_peak_eq = None
+    else:
+        _reconstructed_window_peak_eq = None
     daily_max_equity = merged["daily_max_equity"]
     daily_min_equity = merged["daily_min_equity"]
     last_flat_equity = merged["last_flat_equity"]
@@ -41154,6 +41900,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
     global _launch_fee_drift_checked, _launch_live_sync_deferred, _off_session_reconciled
     global _off_session_pending_boundary
     global _reconciled_through_epoch, _reconciled_order_qty, _off_session_peak_reconstructed
+    global _reconstructed_window_peak_eq
     global _last_live_hud_snapshot, _pending_flat_recap
     global _manual_flatten_pause_warned
     global active_seg_id, seg_flat_realized_high_pnl, _pending_seg_flat_high_cand
@@ -41434,6 +42181,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     _reconciled_order_qty.clear()
                     _reconciled_through_epoch = time.time()
                     _off_session_peak_reconstructed = False
+                    _reconstructed_window_peak_eq = None
                     prev_pos_snapshot = {}
                     _reset_open_wave_state(cold_launch=True)
                     first_poll_of_launch = True
@@ -41510,9 +42258,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     or start_equity <= 0.0
                     or max_equity is None
                 ):
-                    rl_until_anc = float(
-                        getattr(poll_ad, "_rate_limit_until", 0.0) or 0.0
-                    )
+                    rl_until_anc = _get_poll_rate_limit_until(poll_ad)
                     hold_s = max(
                         0.25, min(5.0, rl_until_anc - time.time() + 0.05)
                     )
@@ -41814,6 +42560,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     _reconciled_order_qty.clear()
                     _reconciled_through_epoch = time.time()
                     _off_session_peak_reconstructed = False
+                    _reconstructed_window_peak_eq = None
                     prev_pos_snapshot = {}
                     _reset_open_wave_state(cold_launch=True)
                     first_poll_of_launch = True
@@ -42000,18 +42747,42 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     pending_scale_out_tol = 0.0
                     if reset_925:
                         old_hwm = max_equity - start_equity
-                        max_equity = max(start_equity, last_flat_equity)
+                        st_pk_930 = _get_stashed_reconstructed_window_peak_eq(
+                            s_key=s_k_930,
+                            today_str=today_now,
+                            win_tag="RTH",
+                        )
+                        _reconstructed_window_peak_eq = None
+                        base_930_hwm = max(start_equity, last_flat_equity)
+                        max_equity = (
+                            max(base_930_hwm, st_pk_930)
+                            if st_pk_930 is not None
+                            else base_930_hwm
+                        )
                         new_hwm = max_equity - start_equity
+                        st_930_note = (
+                            " [reconstructed RTH off-session peak applied]"
+                            if (
+                                st_pk_930 is not None
+                                and st_pk_930 > base_930_hwm + 0.005
+                            )
+                            else ""
+                        )
                         arch_925 = _get_valid_baseline_archive(
                             s_key=s_k_930,
                             today_str=today_now,
                         )
                         if arch_925 is not None:
                             off_925 = float(arch_925.get("active_shift", 0.0) or 0.0)
-                            arch_925["rb_reset_s0"] = max(
+                            s0_cands_925 = [
                                 float(arch_925["orig_start_equity"]),
                                 _round_cents(float(last_flat_equity) + off_925),
-                            )
+                            ]
+                            if st_pk_930 is not None:
+                                s0_cands_925.append(
+                                    _round_cents(float(st_pk_930) + off_925)
+                                )
+                            arch_925["rb_reset_s0"] = max(s0_cands_925)
                             arch_925["rb_reset_seg_max"] = float(max_equity)
                         wk_930 = get_live_weekly_status_snapshot(
                             cfg=config,
@@ -42052,9 +42823,21 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             f"9:30 AM RTH Transition: Rulebook HWM recalibrated "
                             f"from {format_dollar(old_hwm)} to "
                             f"{format_dollar(new_hwm)} (Session High preserved at "
-                            f"{format_dollar(daily_max_equity - start_equity)})."
+                            f"{format_dollar(daily_max_equity - start_equity)}){st_930_note}."
                         )
                     else:
+                        st_pk_930_nr = _get_stashed_reconstructed_window_peak_eq(
+                            s_key=s_k_930,
+                            today_str=today_now,
+                            win_tag="RTH",
+                        )
+                        _reconstructed_window_peak_eq = None
+                        st_930_nr_note = ""
+                        if st_pk_930_nr is not None and st_pk_930_nr > (
+                            float(max_equity or start_equity) + 0.005
+                        ):
+                            max_equity = float(st_pk_930_nr)
+                            st_930_nr_note = " [reconstructed RTH off-session peak applied]"
                         save_session_state(
                             expected_epoch=poll_epoch, adapter_override=poll_ad
                         )
@@ -42069,8 +42852,8 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         )
                         log_event(
                             "SESSION",
-                            "9:30 AM RTH Transition: Switched from Extended-Hours "
-                            "Rulebook to RTH Rulebook."
+                            f"9:30 AM RTH Transition: Switched from Extended-Hours "
+                            f"Rulebook to RTH Rulebook{st_930_nr_note}."
                         )
 
                 if is_after_hours() and not has_reset_at_close:
@@ -42103,18 +42886,42 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     )
                     if reset_925:
                         old_hwm = max_equity - start_equity
-                        max_equity = max(start_equity, last_flat_equity)
+                        st_pk_400 = _get_stashed_reconstructed_window_peak_eq(
+                            s_key=s_k_400,
+                            today_str=today_now,
+                            win_tag="AFTER_HOURS",
+                        )
+                        _reconstructed_window_peak_eq = None
+                        base_400_hwm = max(start_equity, last_flat_equity)
+                        max_equity = (
+                            max(base_400_hwm, st_pk_400)
+                            if st_pk_400 is not None
+                            else base_400_hwm
+                        )
                         new_hwm = max_equity - start_equity
+                        st_400_note = (
+                            " [reconstructed After-Hours off-session peak applied]"
+                            if (
+                                st_pk_400 is not None
+                                and st_pk_400 > base_400_hwm + 0.005
+                            )
+                            else ""
+                        )
                         arch_400 = _get_valid_baseline_archive(
                             s_key=s_k_400,
                             today_str=today_now,
                         )
                         if arch_400 is not None:
                             off_400 = float(arch_400.get("active_shift", 0.0) or 0.0)
-                            arch_400["rb_reset_s0"] = max(
+                            s0_cands_400 = [
                                 float(arch_400["orig_start_equity"]),
                                 _round_cents(float(last_flat_equity) + off_400),
-                            )
+                            ]
+                            if st_pk_400 is not None:
+                                s0_cands_400.append(
+                                    _round_cents(float(st_pk_400) + off_400)
+                                )
+                            arch_400["rb_reset_s0"] = max(s0_cands_400)
                             arch_400["rb_reset_seg_max"] = float(max_equity)
                         wk_400 = get_live_weekly_status_snapshot(
                             cfg=config,
@@ -42155,9 +42962,23 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             f"{_eh_trans_lbl}: Rulebook HWM "
                             f"recalibrated from {format_dollar(old_hwm)} to "
                             f"{format_dollar(new_hwm)} (Session High preserved at "
-                            f"{format_dollar(daily_max_equity - start_equity)})."
+                            f"{format_dollar(daily_max_equity - start_equity)}){st_400_note}."
                         )
                     else:
+                        st_pk_400_nr = _get_stashed_reconstructed_window_peak_eq(
+                            s_key=s_k_400,
+                            today_str=today_now,
+                            win_tag="AFTER_HOURS",
+                        )
+                        _reconstructed_window_peak_eq = None
+                        st_400_nr_note = ""
+                        if st_pk_400_nr is not None and st_pk_400_nr > (
+                            float(max_equity or start_equity) + 0.005
+                        ):
+                            max_equity = float(st_pk_400_nr)
+                            st_400_nr_note = (
+                                " [reconstructed After-Hours off-session peak applied]"
+                            )
                         save_session_state(
                             expected_epoch=poll_epoch, adapter_override=poll_ad
                         )
@@ -42173,7 +42994,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         log_event(
                             "SESSION",
                             f"{_eh_trans_lbl}: Switched from RTH "
-                            "Rulebook to Extended-Hours Rulebook."
+                            f"Rulebook to Extended-Hours Rulebook{st_400_nr_note}."
                         )
 
                 pre_poll_hwm_profit = round(max_equity - start_equity, 2)
@@ -43571,9 +44392,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     "429" in err_lower or "too many requests" in err_lower
                 )
                 now_rl = time.time()
-                rl_until = float(
-                    getattr(poll_ad, "_rate_limit_until", 0.0) or 0.0
-                )
+                rl_until = _get_poll_rate_limit_until(poll_ad)
                 hold_429_active = False
                 if is_rate_limited and rl_until > (now_rl - 0.5):
                     if rate_limit_hold_since <= 0.0:
@@ -43869,11 +44688,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
             broker_name=(getattr(poll_ad, "name", "") if poll_ad is not None else ""),
             fresh_healthy_poll=fresh_healthy_poll,
             snap_was_cached=snap_was_cached,
-            rate_limit_until=(
-                float(getattr(poll_ad, "_rate_limit_until", 0.0) or 0.0)
-                if poll_ad is not None
-                else 0.0
-            ),
+            rate_limit_until=_get_poll_rate_limit_until(poll_ad),
         )
         sleep_deadline = time.monotonic() + rem_sleep
         rem_budget = rem_sleep
@@ -44762,11 +45577,29 @@ def evaluate_lockout_quit_check(
             rth_q = bool(
                 dt_time(9, 30) <= dt_et.time() < get_rth_close_time(dt_et)
             )
+            eff_quit_hwm = (
+                _get_effective_rulebook_hwm_equity(
+                    cfg=c,
+                    rth_mode=rth_q,
+                    start_eq=act_start_eq,
+                    hwm_eq=None,
+                    last_flat_eq=act_last_flat_eq,
+                    s_key=act_s_key or None,
+                    now_et=dt_et,
+                )
+                if (
+                    act_start_eq is not None
+                    and _is_pending_rulebook_boundary_reset(
+                        c, rth_mode=rth_q, now_et=dt_et
+                    )
+                )
+                else act_max_eq
+            )
             if _is_unlatched_off_session_daily_breach(
                 c,
                 start_eq=act_start_eq,
                 last_flat_eq=act_last_flat_eq,
-                hwm_eq=act_max_eq,
+                hwm_eq=eff_quit_hwm,
                 s_key=act_s_key or None,
                 rth_mode=rth_q,
                 reanchor_pending=act_reanchor,
@@ -45869,6 +46702,7 @@ def show_preflight_window(
         "lbl_silent_badge": None,
         "refresh_vol_slider_fn": None,
         "btn_test_audio": None,
+        "btn_chk_upd_now": None,
         "btn_done": None,
         "cb_win_boot": None,
         "lbl_win_boot_warn": None,
@@ -46462,7 +47296,7 @@ def show_preflight_window(
             config.get("show_debug_console", False)
             or ("--console" in sys.argv)
         ),
-        "updates": bool(config.get("check_updates_on_startup", True)),
+        "updates": bool(config.get("check_updates_on_startup", False)),
         "mute": bool(config.get("mute_all_audio", False)),
         "start_win": _init_win_boot,
         "win_disabled": _init_win_boot_dis,
@@ -46582,10 +47416,16 @@ def show_preflight_window(
 
     def _on_toggle_check_updates(*_):
         upd_now = bool(var_check_updates_on_startup.get())
-        if upd_now == _prefs_trace_state["updates"]:
+        if _prefs_trace_state.get("suppress_user_toggle"):
+            _prefs_trace_state["updates"] = upd_now
+            return
+        if upd_now == _prefs_trace_state["updates"] and (
+            config.get("check_updates_opt_in_v1") is True
+        ):
             return
         _prefs_trace_state["updates"] = upd_now
         config["check_updates_on_startup"] = upd_now
+        config["check_updates_opt_in_v1"] = True
         save_config(config)
 
     var_check_updates_on_startup.trace_add("write", _on_toggle_check_updates)
@@ -51478,6 +52318,7 @@ def show_preflight_window(
                 parent_pf=pf,
                 from_live_hud=(parent is not None),
                 cancel_pf_fn=_cancel_pf_timers,
+                on_busy_change=_sync_prefs_modal_state,
             ),
         )
         if parent is None and is_running_directly_on_desktop(SCRIPT_DIR):
@@ -53789,14 +54630,6 @@ def show_preflight_window(
             )
             if bool(var_debug_console.get()) != target_dbg:
                 var_debug_console.set(target_dbg)
-            target_upd = bool(
-                src.get(
-                    "check_updates_on_startup",
-                    DEFAULT_CONFIG["check_updates_on_startup"],
-                )
-            )
-            if bool(var_check_updates_on_startup.get()) != target_upd:
-                var_check_updates_on_startup.set(target_upd)
             target_mute = bool(
                 src.get(
                     "mute_all_audio",
@@ -53991,9 +54824,6 @@ def show_preflight_window(
                 ),
                 "auto_share_sanitized_logs": bool(var_auto_share_logs.get()),
                 "show_debug_console": bool(var_debug_console.get()),
-                "check_updates_on_startup": bool(
-                    var_check_updates_on_startup.get()
-                ),
                 "mute_all_audio": bool(var_mute_all_audio.get()),
                 "alarm_volume_pct": _clamp_alarm_volume_pct(
                     var_alarm_volume.get()
@@ -54050,7 +54880,7 @@ def show_preflight_window(
         global daily_breach_settings_prompted, breach_visual_sim_active
         global consecutive_loop_exceptions
         global _pacing_window_end_swept_key, _pacing_prev_gates_clear
-        global pending_weekly_carry_entry, _pre_rezero_seg_snap
+        global pending_weekly_carry_entry, _pre_rezero_seg_snap, _reconstructed_window_peak_eq
 
         _release_stale_pf_grab()
         if dry_run_lock_active or (
@@ -54145,6 +54975,8 @@ def show_preflight_window(
                 new_cfg["check_updates_on_startup"] = bool(
                     var_check_updates_on_startup.get()
                 )
+                if new_cfg["check_updates_on_startup"]:
+                    new_cfg["check_updates_opt_in_v1"] = True
                 new_cfg["start_with_windows"] = bool(
                     var_start_with_windows.get()
                 )
@@ -54418,6 +55250,8 @@ def show_preflight_window(
             new_cfg["check_updates_on_startup"] = bool(
                 var_check_updates_on_startup.get()
             )
+            if new_cfg["check_updates_on_startup"]:
+                new_cfg["check_updates_opt_in_v1"] = True
             new_cfg["start_with_windows"] = bool(
                 var_start_with_windows.get()
             )
@@ -54862,6 +55696,7 @@ def show_preflight_window(
                 _breach_pin_rt_pending = False
                 _breach_pin_retired = False
                 _lock_from_presync_save = False
+                _reconstructed_window_peak_eq = None
                 _launch_grace_syms.clear()
                 breach_visual_sim_active = False
                 daily_breach_settings_prompted = False
@@ -54973,6 +55808,11 @@ def show_preflight_window(
                         str(rk): round(float(rv), 6)
                         for rk, rv in list(_reconciled_order_qty.items())[-500:]
                     }
+                    s_entry["pending_reconstructed_window_peak"] = (
+                        _serialize_stashed_reconstructed_window_peak(
+                            s_key, get_today_str()
+                        )
+                    )
                 new_cfg["saved_win_trades"] = win_trades
                 new_cfg["saved_loss_trades"] = loss_trades
                 ref_eq = (
@@ -61612,6 +62452,19 @@ def show_preflight_window(
                     btn_ta.config(text="🔊 Test", state="normal")
             except Exception:
                 pass
+        btn_cu = _prefs_modal_refs.get("btn_chk_upd_now")
+        if btn_cu is not None:
+            try:
+                if dry_run_lock_active or cooldown_active:
+                    btn_cu.config(text="🔒 10s", state="disabled")
+                elif _is_git_repo_checkout():
+                    btn_cu.config(text="↻ Check for Updates Now", state="disabled")
+                elif _is_manual_update_check_busy():
+                    btn_cu.config(text="⏳ Checking...", state="disabled")
+                else:
+                    btn_cu.config(text="↻ Check for Updates Now", state="normal")
+            except Exception:
+                pass
         btn_dn = _prefs_modal_refs.get("btn_done")
         if btn_dn is not None:
             try:
@@ -62176,7 +63029,7 @@ def show_preflight_window(
                 pass
         apply_dark_title_bar(dlg)
         dlg.title("PnL Enforcer — Preferences & Audio")
-        dlg.config(bg="#0d1117", padx=20, pady=12)
+        dlg.config(bg="#0d1117", padx=20, pady=10)
         dlg.resizable(False, False)
         dlg.attributes("-topmost", True)
         dlg.transient(pf)
@@ -62189,7 +63042,7 @@ def show_preflight_window(
             fg="#5dade2",
             bg="#0d1117",
             anchor="w",
-        ).pack(fill="x", pady=(0, 6))
+        ).pack(fill="x", pady=(0, 5))
 
         def _make_prefs_section(sec_title, bar_col):
             outer = tk.Frame(
@@ -62199,11 +63052,11 @@ def show_preflight_window(
                 highlightthickness=1,
                 highlightbackground="#243040",
             )
-            outer.pack(fill="x", pady=(0, 8))
+            outer.pack(fill="x", pady=(0, 6))
             NeonBarCanvas(
                 outer, core_color=bar_col, card_bg="#131922", glow_on=True
             ).pack(side="left", fill="y")
-            body = tk.Frame(outer, bg="#131922", padx=14, pady=8)
+            body = tk.Frame(outer, bg="#131922", padx=14, pady=6)
             body.pack(side="left", fill="both", expand=True)
             hdr_r = tk.Frame(body, bg="#131922")
             hdr_r.pack(fill="x", pady=(0, 4))
@@ -64170,24 +65023,79 @@ def show_preflight_window(
             "• Your preference is saved automatically across restarts."
         )
 
+        r_upd_chk = tk.Frame(sec3, bg="#131922")
+        r_upd_chk.pack(fill="x", pady=(6, 0))
         cb_chk_upd = make_glass_checkbutton(
-            r_dbg_con,
+            r_upd_chk,
             text="Check for Updates on Startup",
             variable=var_check_updates_on_startup,
             font=("Arial", 10, "bold"),
             fg="#94a3b8",
             bg="#131922",
-            anchor="e",
+            anchor="w",
         )
-        cb_chk_upd.pack(side="right", padx=(24, 0))
+        cb_chk_upd.pack(side="left")
         attach_tooltip(
             cb_chk_upd,
-            "Check for Updates on Startup (Enabled by Default):\n"
+            "Check for Updates on Startup (OFF by Default — Opt-In):\n"
+            "• Off unless you explicitly check this box (or opt in on first launch) — zero automatic\n"
+            "  GitHub/Gist update checks run without your consent.\n"
             "• When checked, PnL Enforcer checks GitHub in the background at launch and pops up\n"
             "  the Update Available + Changelog screen if a newer version exists (never installing\n"
             "  without your confirmation).\n"
-            "• Uncheck if you prefer to disable automatic update checks on startup and review/download\n"
-            "  updates manually via 'Inspect Source ↗'."
+            "• Leave unchecked to stay 100% manual — use '↻ Check for Updates Now' right beside this\n"
+            "  toggle whenever you want to check on demand.\n"
+            "• Kept separate from 'Restore Defaults' and 'Undo Edits' so risk preset resets never\n"
+            "  change your startup update preference."
+        )
+
+        btn_chk_upd_now = make_stadium_button(
+            r_upd_chk,
+            text="↻ Check for Updates Now",
+            font=("Arial", 9, "bold"),
+            fill_color="#141820",
+            fill_top_color="#1c212b",
+            border_color="#2e3746",
+            hover_fill="#181e28",
+            hover_fill_top="#232a36",
+            hover_border="#38bdf8",
+            fg="#7dd3fc",
+            hover_fg="#ffffff",
+            canvas_bg="#131922",
+            width=192,
+            height=28,
+            auto_width=False,
+            command=lambda: check_for_updates_manual(
+                parent_pf=dlg,
+                from_live_hud=(parent is not None),
+                cancel_pf_fn=_cancel_pf_timers,
+                extra_close_win=pf,
+                on_busy_change=_sync_prefs_modal_state,
+            ),
+        )
+        btn_chk_upd_now.pack(side="right")
+        _prefs_modal_refs["btn_chk_upd_now"] = btn_chk_upd_now
+        attach_tooltip(
+            btn_chk_upd_now,
+            lambda: (
+                "Check for Updates Now (Disabled in Git Repo Checkout):\n"
+                "• In-app file updates are disabled inside a developer .git working tree so local\n"
+                "  branch edits are never overwritten.\n"
+                "• Use 'git pull' to update your repo, or test from a standalone folder without .git."
+                if _is_git_repo_checkout()
+                else (
+                    "Checking GitHub / Gist for updates in the background..."
+                    if _is_manual_update_check_busy()
+                    else (
+                        "Check for Updates Now (On-Demand Manual Check):\n"
+                        "• Checks your active release channel on GitHub / Gist right now off the UI thread.\n"
+                        "• Previews the Changelog before installing anything (and lets you re-install a\n"
+                        "  version previously skipped after rollback).\n"
+                        "• Blocked automatically while the live HUD is running, while a position is open,\n"
+                        "  or during lockouts."
+                    )
+                )
+            ),
         )
 
         _wb_dlg_st = read_windows_startup_status()
@@ -64393,15 +65301,23 @@ def show_preflight_window(
                 cancel_pf_fn=_cancel_pf_timers,
                 extra_close_win=pf,
                 on_swapped_in_place=_refresh_release_channel_row,
+                on_busy_change=_sync_prefs_modal_state,
             )
         )
         _refresh_release_channel_row()
         attach_tooltip(
             btn_switch_channel,
-            "Release Channel Switcher (Stable main <-> Experimental beta):\n"
-            "• Preview the target channel's Changelog and GitHub diff before anything is modified.\n"
-            "• Blocked automatically while the HUD is running, while a position is open, or during lockouts.\n"
-            "• Keeps 100% of your saved settings, API keys, and today's session baseline intact.",
+            lambda: (
+                (
+                    "Disabled in Git Repo Checkout (.git folder present — use 'git checkout' to switch branches).\n\n"
+                    if _is_git_repo_checkout()
+                    else ""
+                )
+                + "Release Channel Switcher (Stable main <-> Experimental beta):\n"
+                "• Preview the target channel's Changelog and GitHub diff before anything is modified.\n"
+                "• Blocked automatically while the HUD is running, while a position is open, or during lockouts.\n"
+                "• Keeps 100% of your saved settings, API keys, and today's session baseline intact."
+            ),
         )
 
         lbl_poll_err = tk.Label(
@@ -70705,6 +71621,7 @@ def show_preflight_window(
                     not pf_timer_state.get("closing")
                     and pf.winfo_exists()
                     and pf.grab_current() is None
+                    and not _startup_update_opt_in_dialog_open
                 ):
                     pf.attributes("-topmost", False)
                     pf.attributes("-topmost", True)
@@ -70720,7 +71637,26 @@ def show_preflight_window(
     if parent is None:
         _clear_boot_pending_marker()
         if _IS_MAIN_PROCESS:
-            start_background_update_check(pf, cancel_pf_fn=_cancel_pf_timers)
+            def _sync_opt_in_choice_to_pf_var(val_b):
+                _prefs_trace_state["updates"] = bool(val_b)
+                _prefs_trace_state["suppress_user_toggle"] = True
+                try:
+                    if bool(var_check_updates_on_startup.get()) != bool(val_b):
+                        var_check_updates_on_startup.set(bool(val_b))
+                finally:
+                    _prefs_trace_state["suppress_user_toggle"] = False
+
+            if config.get("check_updates_opt_in_v1") is True:
+                start_background_update_check(pf, cancel_pf_fn=_cancel_pf_timers)
+            else:
+                maybe_prompt_existing_user_update_opt_in(
+                    pf,
+                    cancel_pf_fn=_cancel_pf_timers,
+                    on_sync_ui_var=_sync_opt_in_choice_to_pf_var,
+                    is_closing_fn=lambda: bool(
+                        pf_timer_state.get("closing") or launched["status"]
+                    ),
+                )
 
         if _pf_initial_shown.get("needs_bg_sync") or getattr(
             active_adapter, "_fast_auth_deferred", False
@@ -71261,6 +72197,36 @@ def show_preflight_window(
     elif parent is None and _should_auto_offer_desktop_tidy(
         eff_startup_boot=eff_startup_boot
     ):
+        def _try_auto_open_layout_tour():
+            try:
+                if (
+                    pf_timer_state.get("closing")
+                    or launched["status"]
+                    or not pf.winfo_exists()
+                ):
+                    return
+                if (
+                    pf.grab_current() is not None
+                    or _startup_update_opt_in_dialog_open
+                ):
+                    pf.after(300, _try_auto_open_layout_tour)
+                    return
+                if should_auto_open_layout_tour(
+                    config,
+                    parent_present=(parent is not None),
+                    eff_startup_boot=eff_startup_boot,
+                    in_trade_or_committed=is_in_trade_tamper_locked(),
+                    lockout_active=bool(
+                        cooldown_active
+                        or dry_run_lock_active
+                        or is_locked_down
+                    ),
+                    is_main_process=_IS_MAIN_PROCESS,
+                ):
+                    show_layout_tour_dialog()
+            except Exception:
+                pass
+
         def _auto_offer_desktop_tidy():
             try:
                 if (
@@ -71269,7 +72235,10 @@ def show_preflight_window(
                     or not pf.winfo_exists()
                 ):
                     return
-                if pf.grab_current() is not None:
+                if (
+                    pf.grab_current() is not None
+                    or _startup_update_opt_in_dialog_open
+                ):
                     pf.after(300, _auto_offer_desktop_tidy)
                     return
                 if not _should_auto_offer_desktop_tidy(
@@ -71297,29 +72266,7 @@ def show_preflight_window(
                         is_main_process=_IS_MAIN_PROCESS,
                     )
                 ):
-                    pf.after(
-                        150,
-                        lambda: (
-                            show_layout_tour_dialog()
-                            if (
-                                pf.winfo_exists()
-                                and pf.grab_current() is None
-                                and should_auto_open_layout_tour(
-                                    config,
-                                    parent_present=(parent is not None),
-                                    eff_startup_boot=eff_startup_boot,
-                                    in_trade_or_committed=is_in_trade_tamper_locked(),
-                                    lockout_active=bool(
-                                        cooldown_active
-                                        or dry_run_lock_active
-                                        or is_locked_down
-                                    ),
-                                    is_main_process=_IS_MAIN_PROCESS,
-                                )
-                            )
-                            else None
-                        ),
-                    )
+                    pf.after(150, _try_auto_open_layout_tour)
             except SystemExit:
                 raise
             except Exception:
@@ -71336,29 +72283,37 @@ def show_preflight_window(
         ),
         is_main_process=_IS_MAIN_PROCESS,
     ):
-        pf.after(
-            180,
-            lambda: (
-                show_layout_tour_dialog()
+        def _try_auto_open_layout_tour_direct():
+            try:
                 if (
-                    pf.winfo_exists()
-                    and pf.grab_current() is None
-                    and should_auto_open_layout_tour(
-                        config,
-                        parent_present=(parent is not None),
-                        eff_startup_boot=eff_startup_boot,
-                        in_trade_or_committed=is_in_trade_tamper_locked(),
-                        lockout_active=bool(
-                            cooldown_active
-                            or dry_run_lock_active
-                            or is_locked_down
-                        ),
-                        is_main_process=_IS_MAIN_PROCESS,
-                    )
-                )
-                else None
-            ),
-        )
+                    pf_timer_state.get("closing")
+                    or launched["status"]
+                    or not pf.winfo_exists()
+                ):
+                    return
+                if (
+                    pf.grab_current() is not None
+                    or _startup_update_opt_in_dialog_open
+                ):
+                    pf.after(300, _try_auto_open_layout_tour_direct)
+                    return
+                if should_auto_open_layout_tour(
+                    config,
+                    parent_present=(parent is not None),
+                    eff_startup_boot=eff_startup_boot,
+                    in_trade_or_committed=is_in_trade_tamper_locked(),
+                    lockout_active=bool(
+                        cooldown_active
+                        or dry_run_lock_active
+                        or is_locked_down
+                    ),
+                    is_main_process=_IS_MAIN_PROCESS,
+                ):
+                    show_layout_tour_dialog()
+            except Exception:
+                pass
+
+        pf.after(180, _try_auto_open_layout_tour_direct)
 
     if parent is None:
         pf.mainloop()
@@ -73098,8 +74053,16 @@ def _seed_hud_columns_from_known_state():
         rth_s = is_rth()
         st_f = float(start_equity)
         lf_f = float(last_flat_equity)
-        hwm_f = float(max_equity) if max_equity is not None else st_f
-        dmax_f = float(daily_max_equity) if daily_max_equity is not None else max(st_f, hwm_f)
+        raw_hwm_f = float(max_equity) if max_equity is not None else st_f
+        eff_hwm_s = _get_effective_rulebook_hwm_equity(
+            config, rth_mode=rth_s, start_eq=st_f, last_flat_eq=lf_f
+        )
+        hwm_f = float(eff_hwm_s) if eff_hwm_s is not None else raw_hwm_f
+        dmax_f = (
+            float(daily_max_equity)
+            if daily_max_equity is not None
+            else max(st_f, raw_hwm_f)
+        )
         fl_eq_s, st_pnl_s, _, _, _, _ = describe_active_floor(config, rth_mode=rth_s)
         base_leash_s = abs(
             float(
@@ -73926,7 +74889,7 @@ def reset_demo_sandbox_state(on_done=None):
     global current_is_flat, prev_pos_snapshot, _active_penalty_box_overlay
     global flat_desync_streak, in_trade_desync_streak, pending_scale_out_tol
     global first_poll_of_launch, _launch_live_sync_deferred, _launch_grace_pending, _launch_grace_syms
-    global _off_session_peak_reconstructed
+    global _off_session_peak_reconstructed, _reconstructed_window_peak_eq
     global current_upside_tier, _cooldown_seq_id
     global daily_breach_settings_prompted
     global active_seg_id, seg_flat_realized_high_pnl, net_at_rth_open, net_at_rth_close
@@ -73966,6 +74929,7 @@ def reset_demo_sandbox_state(on_done=None):
         _launch_grace_pending = False
         _reset_session_pacing_runtime_state(arm_launch_seed=False)
         _off_session_peak_reconstructed = False
+        _reconstructed_window_peak_eq = None
         current_upside_tier = compute_upside_tier(is_rth(), 0.0, config)
         start_equity = 25000.0
         last_flat_equity = 25000.0
@@ -77333,6 +78297,12 @@ def show_update_available_dialog(
         txt_box.see("1.0")
         txt_box.config(state="disabled")
 
+        prev_grab_win = None
+        if not is_standalone:
+            try:
+                prev_grab_win = parent.grab_current()
+            except Exception:
+                prev_grab_win = None
         win.protocol("WM_DELETE_WINDOW", on_skip)
         center_dialog_over_parent(win, parent=parent, width=w, height=h)
         if not is_standalone:
@@ -77346,6 +78316,16 @@ def show_update_available_dialog(
             win.mainloop()
         else:
             parent.wait_window(win)
+            if prev_grab_win is not None:
+                try:
+                    if prev_grab_win.winfo_exists():
+                        if not decision["install"]:
+                            prev_grab_win.lift()
+                        prev_grab_win.grab_set()
+                        if not decision["install"]:
+                            prev_grab_win.focus_set()
+                except Exception:
+                    pass
         return decision["install"]
     except Exception:
         if (
@@ -79628,7 +80608,7 @@ def _ensure_single_instance_or_exit():
 
 
 def _fetch_available_update_payload(
-    skip_if_recent=False, channel=None, allow_downgrade=False
+    skip_if_recent=False, channel=None, allow_downgrade=False, status_out=None
 ):
     """Checks GitHub / Gist for a newer APP_VERSION (or target release channel
     payload when `channel`/`allow_downgrade` are specified) off the UI thread.
@@ -79641,6 +80621,8 @@ def _fetch_available_update_payload(
                 with open(UPDATE_CHECK_STAMP_PATH, "r", encoding="utf-8") as sf:
                     last_chk = float(sf.read().strip() or "0")
                 if (now_ts - last_chk) < 25.0:
+                    if isinstance(status_out, dict):
+                        status_out["status"] = "throttled"
                     return None
             except Exception:
                 pass
@@ -79727,15 +80709,22 @@ def _fetch_available_update_payload(
 
         if best_ver is None:
             print(f"Version check: v{APP_VERSION} (Offline / skipped)")
+            if isinstance(status_out, dict):
+                status_out["status"] = "unreachable"
             return None
 
         if (not allow_downgrade) and _parse_version_tuple(
             best_ver
         ) <= _parse_version_tuple(APP_VERSION):
             print(f"Version check: v{APP_VERSION} (Up to date)")
+            if isinstance(status_out, dict):
+                status_out["status"] = "up_to_date"
+                status_out["remote_version"] = str(best_ver)
             return None
 
         if not best_bytes:
+            if isinstance(status_out, dict):
+                status_out["status"] = "unreachable"
             return None
 
         if not allow_downgrade:
@@ -79748,9 +80737,14 @@ def _fetch_available_update_payload(
         cl_text = (
             cl_bytes.decode("utf-8", errors="replace") if cl_bytes else ""
         )
+        if isinstance(status_out, dict):
+            status_out["status"] = "update_available"
+            status_out["remote_version"] = str(best_ver)
         return (best_ver, best_bytes, cl_bytes, cl_text, ts)
     except Exception:
         print(f"Version check: v{APP_VERSION} (Offline / skipped)")
+        if isinstance(status_out, dict):
+            status_out["status"] = "unreachable"
         return None
 
 
@@ -80296,18 +81290,41 @@ def show_channel_switch_preview_dialog(
     return decision["switch"]
 
 
+_manual_update_chk_busy = False
+_manual_update_chk_started_mono = 0.0
+_MANUAL_UPDATE_BUSY_STALE_SEC = 90.0
+
+
+def _is_manual_update_check_busy():
+    global _manual_update_chk_busy
+    if not _manual_update_chk_busy:
+        return False
+    if (
+        time.monotonic() - float(_manual_update_chk_started_mono or 0.0)
+    ) > _MANUAL_UPDATE_BUSY_STALE_SEC:
+        _manual_update_chk_busy = False
+        return False
+    return True
+
+
+def _set_manual_update_check_busy(flag_b):
+    global _manual_update_chk_busy, _manual_update_chk_started_mono
+    _manual_update_chk_busy = bool(flag_b)
+    _manual_update_chk_started_mono = time.monotonic() if flag_b else 0.0
+
+
 def prompt_release_channel_switch(
     parent_pf=None,
     from_live_hud=False,
     cancel_pf_fn=None,
     extra_close_win=None,
     on_swapped_in_place=None,
+    on_busy_change=None,
 ):
     """Full 3-checkpoint guarded workflow to preview and switch between
     Stable (main) and Experimental (beta) release channels."""
-    global _manual_update_chk_busy
     hide_all_tooltips()
-    if _manual_update_chk_busy or _desktop_tidy_in_progress:
+    if _is_manual_update_check_busy() or _desktop_tidy_in_progress:
         return False
     if _is_git_repo_checkout():
         messagebox.showinfo(
@@ -80335,15 +81352,19 @@ def prompt_release_channel_switch(
         return False
 
     target_ch = "main" if _is_beta_channel_build() else "beta"
-    _manual_update_chk_busy = True
+    _set_manual_update_check_busy(True)
     if parent_pf is not None:
         try:
             parent_pf.config(cursor="watch")
         except Exception:
             pass
+    if callable(on_busy_change):
+        try:
+            on_busy_change()
+        except Exception:
+            pass
 
     def _bg_fetch():
-        global _manual_update_chk_busy
         payload = _fetch_available_update_payload(
             skip_if_recent=False, channel=target_ch, allow_downgrade=True
         )
@@ -80354,8 +81375,12 @@ def prompt_release_channel_switch(
             )
 
         def _finish_on_ui():
-            global _manual_update_chk_busy
-            _manual_update_chk_busy = False
+            _set_manual_update_check_busy(False)
+            if callable(on_busy_change):
+                try:
+                    on_busy_change()
+                except Exception:
+                    pass
             if parent_pf is not None:
                 try:
                     if not parent_pf.winfo_exists():
@@ -80465,13 +81490,16 @@ def prompt_release_channel_switch(
             _release_single_instance_mutex()
             _spawn_updated_enforcer(target_py)
 
-        if parent_pf is not None:
+        sched_win = extra_close_win if (extra_close_win is not None) else parent_pf
+        for _sw in (sched_win, parent_pf):
+            if _sw is None:
+                continue
             try:
-                parent_pf.after(10, _finish_on_ui)
+                _sw.after(10, _finish_on_ui)
                 return
             except Exception:
                 pass
-        _manual_update_chk_busy = False
+        _set_manual_update_check_busy(False)
 
     threading.Thread(target=_bg_fetch, daemon=True).start()
     return True
@@ -80593,28 +81621,33 @@ def _is_update_version_skipped(cand_ver):
     return _parse_version_tuple(cand_ver) == _parse_version_tuple(skipped_v)
 
 
+def _is_startup_update_check_consented(cfg_dict):
+    """True ONLY when Liability Waiver is accepted, the explicit v1 opt-in
+    marker was stamped by a user decision, and check_updates_on_startup is True."""
+    return bool(
+        isinstance(cfg_dict, dict)
+        and (cfg_dict.get("waiver_accepted") is True)
+        and (cfg_dict.get("check_updates_opt_in_v1") is True)
+        and (cfg_dict.get("check_updates_on_startup") is True)
+    )
+
+
 def _peek_saved_check_updates_pref():
     """Reads check_updates_on_startup ONLY after the Liability Waiver has been
-    accepted. Returns False when CONFIG_PATH is missing, unreadable, or before
-    waiver consent so brand-new installs and code grabbers never make unprompted
-    pre-waiver update calls."""
+    accepted AND explicit v1 opt-in consent was recorded. Returns False when
+    CONFIG_PATH is missing, unreadable, pre-waiver, or un-migrated so fresh
+    installs and unconsented configs never make automatic update calls."""
     try:
         if (
             _config_loaded_once
             and (not _config_load_corrupt)
             and isinstance(config, dict)
         ):
-            if not bool(config.get("waiver_accepted", False)):
-                return False
-            return bool(config.get("check_updates_on_startup", True))
+            return _is_startup_update_check_consented(config)
         if os.path.isfile(CONFIG_PATH):
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            if not isinstance(data, dict) or not bool(
-                data.get("waiver_accepted", False)
-            ):
-                return False
-            return bool(data.get("check_updates_on_startup", True))
+            return _is_startup_update_check_consented(data)
     except Exception:
         return False
     return False
@@ -80655,18 +81688,37 @@ def check_for_updates_cli(restart_on_update=False, skip_if_recent=False):
         print(f"Version check: v{APP_VERSION} (Offline / skipped)")
 
 
-_manual_update_chk_busy = False
-
-
-def check_for_updates_manual(parent_pf=None, from_live_hud=False, cancel_pf_fn=None):
-    """Manual on-demand update check from Logs ▾ -> Check for Updates Now...
+def check_for_updates_manual(
+    parent_pf=None,
+    from_live_hud=False,
+    cancel_pf_fn=None,
+    extra_close_win=None,
+    on_busy_change=None,
+):
+    """Manual on-demand update check from Preferences & Audio or Logs ▾ -> Check for Updates Now...
     Runs the network fetch off the UI thread, ignores skipped_update_version so
     users who rolled back can manually re-apply an update whenever ready, and
-    enforces the same flat/unlocked guardrails."""
-    global _manual_update_chk_busy
+    enforces the same 3-checkpoint flat/unlocked/git/single-instance guardrails."""
     hide_all_tooltips()
-    if _manual_update_chk_busy or _desktop_tidy_in_progress:
+    if _is_manual_update_check_busy() or _desktop_tidy_in_progress:
         return False
+    if _is_git_repo_checkout():
+        messagebox.showinfo(
+            "Developer Git Checkout",
+            "You are running inside a Git clone (.git folder present).\n\n"
+            "In-app file updates are disabled here so local branch edits are never overwritten. "
+            "Use 'git pull' to update.",
+            parent=parent_pf,
+        )
+        return False
+    if _is_another_instance_running():
+        messagebox.showwarning(
+            "Another Instance Running",
+            "Close any second running instance of PnL Enforcer before checking for or installing updates.",
+            parent=parent_pf,
+        )
+        return False
+    # Checkpoint 1: On click
     ok_sw, _sw_code, sw_msg = _check_version_switch_guardrails(
         from_live_hud=from_live_hud, action_label="In-app update", log_block=True
     )
@@ -80674,20 +81726,31 @@ def check_for_updates_manual(parent_pf=None, from_live_hud=False, cancel_pf_fn=N
         messagebox.showwarning("Update Check Locked", sw_msg, parent=parent_pf)
         return False
 
-    _manual_update_chk_busy = True
+    _set_manual_update_check_busy(True)
     if parent_pf is not None:
         try:
             parent_pf.config(cursor="watch")
         except Exception:
             pass
+    if callable(on_busy_change):
+        try:
+            on_busy_change()
+        except Exception:
+            pass
 
     def _bg_fetch():
-        global _manual_update_chk_busy
-        payload = _fetch_available_update_payload(skip_if_recent=False)
+        st_info = {}
+        payload = _fetch_available_update_payload(
+            skip_if_recent=False, status_out=st_info
+        )
 
         def _finish_on_ui():
-            global _manual_update_chk_busy
-            _manual_update_chk_busy = False
+            _set_manual_update_check_busy(False)
+            if callable(on_busy_change):
+                try:
+                    on_busy_change()
+                except Exception:
+                    pass
             if parent_pf is not None:
                 try:
                     if not parent_pf.winfo_exists():
@@ -80696,14 +81759,22 @@ def check_for_updates_manual(parent_pf=None, from_live_hud=False, cancel_pf_fn=N
                 except Exception:
                     return
             if payload is None:
-                messagebox.showinfo(
-                    "PnL Enforcer — Up to Date",
-                    f"You are running the latest available version on this channel (v{APP_VERSION}), "
-                    "or GitHub is currently unreachable.",
-                    parent=parent_pf,
-                )
+                if st_info.get("status") == "up_to_date":
+                    messagebox.showinfo(
+                        "PnL Enforcer — Up to Date",
+                        f"You're up to date! Running the latest version on this channel (v{APP_VERSION}).",
+                        parent=parent_pf,
+                    )
+                else:
+                    messagebox.showwarning(
+                        "Update Check Unavailable",
+                        f"Could not reach GitHub / Gist right now to check for updates (currently running v{APP_VERSION}).\n\n"
+                        "Please check your internet connection and try again.",
+                        parent=parent_pf,
+                    )
                 return
             best_ver, best_bytes, cl_bytes, cl_text, ts = payload
+            # Checkpoint 2: After fetch
             ok_re, _re_c, re_msg = _check_version_switch_guardrails(
                 from_live_hud=from_live_hud,
                 action_label="In-app update",
@@ -80714,43 +81785,160 @@ def check_for_updates_manual(parent_pf=None, from_live_hud=False, cancel_pf_fn=N
                     "Update Check Locked", re_msg, parent=parent_pf
                 )
                 return
-            if show_update_available_dialog(
+            if not show_update_available_dialog(
                 APP_VERSION, best_ver, cl_text, parent=parent_pf
             ):
-                try:
-                    target_py = _install_update_payload(
-                        best_ver, best_bytes, cl_bytes, ts
-                    )
-                except Exception as exc:
-                    messagebox.showerror(
-                        "Update Install Failed",
-                        f"Could not install v{best_ver}: {exc}",
-                        parent=parent_pf,
-                    )
-                    return
-                if callable(cancel_pf_fn):
-                    try:
-                        cancel_pf_fn()
-                    except Exception:
-                        pass
-                if parent_pf is not None:
-                    try:
-                        parent_pf.destroy()
-                    except Exception:
-                        pass
-                _release_single_instance_mutex()
-                _spawn_updated_enforcer(target_py)
-
-        if parent_pf is not None:
+                return
+            if _desktop_tidy_in_progress or _is_another_instance_running():
+                return
+            # Checkpoint 3: After modal confirm, immediately before first disk write
+            ok_fin, _fin_c, fin_msg = _check_version_switch_guardrails(
+                from_live_hud=from_live_hud,
+                action_label="In-app update",
+                log_block=True,
+            )
+            if not ok_fin:
+                messagebox.showwarning(
+                    "Update Check Locked", fin_msg, parent=parent_pf
+                )
+                return
             try:
-                parent_pf.after(10, _finish_on_ui)
+                target_py = _install_update_payload(
+                    best_ver, best_bytes, cl_bytes, ts
+                )
+            except Exception as exc:
+                messagebox.showerror(
+                    "Update Install Failed",
+                    f"Could not install v{best_ver}: {exc}",
+                    parent=parent_pf,
+                )
+                return
+            if callable(cancel_pf_fn):
+                try:
+                    cancel_pf_fn()
+                except Exception:
+                    pass
+            for w_obj in (parent_pf, extra_close_win):
+                if w_obj is not None:
+                    try:
+                        if w_obj.winfo_exists():
+                            w_obj.destroy()
+                    except Exception:
+                        pass
+            _release_single_instance_mutex()
+            _spawn_updated_enforcer(target_py)
+
+        sched_win = extra_close_win if (extra_close_win is not None) else parent_pf
+        for _sw in (sched_win, parent_pf):
+            if _sw is None:
+                continue
+            try:
+                _sw.after(10, _finish_on_ui)
                 return
             except Exception:
                 pass
-        _manual_update_chk_busy = False
+        _set_manual_update_check_busy(False)
 
     threading.Thread(target=_bg_fetch, daemon=True).start()
     return True
+
+
+_startup_update_opt_in_prompt_scheduled = False
+_startup_update_opt_in_dialog_open = False
+
+
+def maybe_prompt_existing_user_update_opt_in(
+    parent_pf,
+    cancel_pf_fn=None,
+    on_sync_ui_var=None,
+    is_closing_fn=None,
+):
+    """One-time explicit opt-in prompt for existing upgraded installs whose
+    config predates `check_updates_opt_in_v1`. Makes zero network calls unless
+    the user explicitly chooses Yes, and defers cleanly around active modal
+    grabs or lockout timers."""
+    global _startup_update_opt_in_prompt_scheduled
+    if parent_pf is None:
+        return False
+    if _is_git_repo_checkout():
+        return False
+    if (
+        not isinstance(config, dict)
+        or (config.get("waiver_accepted") is not True)
+        or (config.get("check_updates_opt_in_v1") is True)
+    ):
+        return False
+    if _startup_update_opt_in_prompt_scheduled:
+        return False
+    _startup_update_opt_in_prompt_scheduled = True
+
+    def _try_prompt():
+        global _startup_update_opt_in_prompt_scheduled, _startup_update_opt_in_dialog_open
+        try:
+            if (callable(is_closing_fn) and is_closing_fn()) or (
+                not parent_pf.winfo_exists()
+            ):
+                _startup_update_opt_in_prompt_scheduled = False
+                return
+            if (
+                (not isinstance(config, dict))
+                or (config.get("check_updates_opt_in_v1") is True)
+                or _is_git_repo_checkout()
+                or (config.get("waiver_accepted") is not True)
+            ):
+                _startup_update_opt_in_prompt_scheduled = False
+                return
+            if (
+                parent_pf.grab_current() is not None
+                or _startup_update_opt_in_dialog_open
+                or _desktop_tidy_in_progress
+                or globals().get("dry_run_lock_active", False)
+                or globals().get("cooldown_active", False)
+                or float(config.get("active_cooldown_end_epoch", 0.0) or 0.0)
+                > time.time()
+            ):
+                parent_pf.after(400, _try_prompt)
+                return
+            hide_all_tooltips()
+            _startup_update_opt_in_dialog_open = True
+            try:
+                ans = messagebox.askyesno(
+                    "PnL Enforcer — Startup Update Checks (Opt-In)",
+                    "Automatic startup update checks are now strictly opt-in (OFF unless you choose Yes).\n\n"
+                    "Would you like PnL Enforcer to check GitHub for new updates when Pre-Flight opens?\n\n"
+                    "• Updates never install automatically — you always preview the Changelog and confirm first.\n"
+                    "• You can change this anytime or click '↻ Check for Updates Now' in ⚙ Preferences & Audio.",
+                    parent=parent_pf,
+                )
+            finally:
+                _startup_update_opt_in_dialog_open = False
+            ans_yes = bool(ans)
+            config["check_updates_on_startup"] = ans_yes
+            config["check_updates_opt_in_v1"] = True
+            save_config(config)
+            _startup_update_opt_in_prompt_scheduled = False
+            if callable(on_sync_ui_var):
+                try:
+                    on_sync_ui_var(ans_yes)
+                except Exception:
+                    pass
+            if (
+                ans_yes
+                and parent_pf.winfo_exists()
+                and not (callable(is_closing_fn) and is_closing_fn())
+            ):
+                start_background_update_check(
+                    parent_pf, cancel_pf_fn=cancel_pf_fn
+                )
+        except Exception:
+            _startup_update_opt_in_prompt_scheduled = False
+
+    try:
+        parent_pf.after(250, _try_prompt)
+        return True
+    except Exception:
+        _startup_update_opt_in_prompt_scheduled = False
+        return False
 
 
 def start_background_update_check(parent_pf, cancel_pf_fn=None):
@@ -80778,7 +81966,10 @@ def start_background_update_check(parent_pf, cancel_pf_fn=None):
             try:
                 if not parent_pf.winfo_exists() or _desktop_tidy_in_progress:
                     return
-                if parent_pf.grab_current() is not None:
+                if (
+                    parent_pf.grab_current() is not None
+                    or _startup_update_opt_in_dialog_open
+                ):
                     parent_pf.after(300, _prompt_on_ui)
                     return
                 ok_sw, _sw_c, _sw_m = _check_version_switch_guardrails(
