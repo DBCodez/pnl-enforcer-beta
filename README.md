@@ -1,10 +1,22 @@
-# PnL Enforcer (Closed Beta) — Schwab & Webull Edition
+# PnL Enforcer (Beta) — Schwab & Webull Edition
 
 An external, real-time PnL circuit breaker and discipline enforcer for **Charles Schwab (Thinkorswim)** and **Webull** traders on Windows 10/11.
 
 *Built by a trader who needed it. PnL Enforcer runs outside your trading platform and holds you to the limits you set with a clear head — especially on the days you'd rather it didn't.*
 
-📸 **[View App Screenshots (HUD & Pre-Flight Rulebook UI)](https://imgur.com/a/REID2kV)**
+## Screenshots
+
+### Pre-Flight & Risk Rulebook
+![Pre-Flight & Risk Rulebook](docs/screenshots/preflight-rulebook.png)
+
+### Always-On-Top Floating HUD (Armed & In-Trade)
+![Always-On-Top Floating HUD](docs/screenshots/live-hud-states.png)
+
+### Plain-English Flight Plan Preview
+![Plain-English Flight Plan Preview](docs/screenshots/flight-plan-preview.png)
+
+### $25,000 Demo Simulator Sandbox (No API Keys Needed)
+![Demo Simulator Sandbox](docs/screenshots/demo-simulator.png)
 
 ---
 

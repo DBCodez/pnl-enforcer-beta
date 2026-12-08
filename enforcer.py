@@ -1,11 +1,11 @@
 """
-PnL Enforcer (Closed Beta) — Dual-Broker Edition (Charles Schwab & Webull)
+PnL Enforcer (Beta) — Dual-Broker Edition (Charles Schwab & Webull)
 MIT License & Trading Risk Disclaimer — Provided "AS IS" without warranty of any kind.
 Not financial advice; no guarantee of loss prevention; not affiliated with Schwab or Webull.
 See LICENSE.txt for full terms, limitation of liability, and indemnification.
 """
 
-APP_VERSION = "0.9.100"
+APP_VERSION = "0.9.101"
 
 import os
 import io

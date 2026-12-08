@@ -4,6 +4,17 @@ All notable updates, guardrail improvements, and broker adapter fixes are docume
 
 ---
 
+## [v0.9.101] — 2026-12-08
+### ⚡ Quick Summary
+- **Public `(Beta)` Title & Inline GitHub README Screenshots:** Removed `"Closed"` from the public Beta title (`PnL Enforcer (Beta)`) and replaced the external Imgur link in `README.md` with four dark-mode-framed, privacy-masked inline screenshots (`Pre-Flight & Risk Rulebook`, `Always-On-Top Floating HUD`, `Plain-English Flight Plan Preview`, and `$25,000 Demo Simulator Sandbox`).
+
+### 🔍 Detailed Breakdown
+- **Documentation & Branding (`README.md`, `enforcer.py`, `.gitignore`, `docs/screenshots/*.png`):**
+  - Added four metadata-stripped, 1056px-wide dark-mode showcase PNGs under `docs/screenshots/` (`preflight-rulebook.png`, `live-hud-states.png`, `flight-plan-preview.png`, `demo-simulator.png`) and allowlisted `!docs/screenshots/*.png` in `.gitignore` while keeping loose workspace image files ignored.
+  - Updated `README.md` to embed the inline `## Screenshots` gallery and renamed `(Closed Beta)` to `(Beta)` across `README.md` and the `enforcer.py` module header.
+
+---
+
 ## [v0.9.100] — 2026-12-07
 ### ⚡ Quick Summary
 - **Webull `v3_list`-First Order History, Balance `429` Verify Synthesis & Rate-Limit Bucket Isolation:** Fixed the production Webull `order_history` failure loop (`v3_get HTTP 417 OPENAPI_PARAM_ERR > v3_list HTTP 429 TOO_MANY_REQUESTS`) by promoting active `order_v3.list_order_history` ahead of deprecated `get_order_history`, skipping same-path double-taps, demoting deterministic `417`/`400` parameter-error endpoints, stopping descending pagination immediately at the lookback cutoff, isolating order-history `429`s (`_orders_rate_limit_until`) and balance `429`s (`_bal_rate_limit_until`) so they never freeze position checks, and adding a strictly-gated verify-only equity synthesis fallback that eliminates `4.6s` anti-wick deferral delays when Webull rate-limits `/account/balance` right at a stop breach (while Schwab's single-call account fetch / account-wide 120/min shared backoff remains intentionally unchanged).

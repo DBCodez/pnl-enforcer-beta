@@ -43,6 +43,8 @@ assets/lockout_videos/
 *.jpg
 *.jpeg
 *.webp
+!docs/screenshots/
+!docs/screenshots/*.png
 *.gif
 *.bmp
 !enforcer.ico
