@@ -42,7 +42,7 @@ This software is **experimental beta software** provided strictly **"AS IS"** wi
 ---
 
 ## Step 1: Get Your Broker API Credentials (Schwab OR Webull)
-Your API credentials and tokens stay `100%` local on your computer inside `C:\Users\<YourUsername>\` (`enforcer_config.json` / `schwab_token.json`). Never share your Client ID / App Key or Secret with anyone.
+Your API credentials and tokens stay `100%` local on your computer inside `C:\Users\<YourUsername>\.pnl_enforcer\` (`enforcer_config.json`, `schwab_token.json`, `enforcer_daily_ledger.json`, and `logs\`). Never share your Client ID / App Key or Secret with anyone.
 
 ### Option A: If Your Broker is Charles Schwab (Thinkorswim)
 1. Go to [developer.schwab.com](https://developer.schwab.com/) and register a free **Individual Developer** account.
@@ -112,8 +112,8 @@ Your API credentials and tokens stay `100%` local on your computer inside `C:\Us
 
 ## Step 4: Report Bugs, Share Safe Logs & Roll Back Updates (`🐞 Report Bug` & `📜 Logs ▾`)
 Real session logs from fellow traders are what make edge-case fixes fast and rock-solid:
-* **Built-In Bug Report (`🐞 Report Bug`) & Safe Logs (`📜 Logs ▾`):** Submit a bug report in one click or enable **`Auto-Share Daily Safe Logs`** (`OFF` by default). Every shared log automatically scrubs total account balances (`$[REDACTED]`), Windows/external drive paths (`~` / `<APP_DIR>`), account digits (`[Acct-1]`), and full order IDs while preserving traded symbols, share/contract sizes, fill prices, timestamps, relative PnL ticks, guardrail events, and a pseudonymous 6-char Tester ID—with a **`🔍 Preview Safe Log`** button so you can inspect every line first. Your local `~/enforcer_daily_ledger.json` and API credentials are never attached to uploads, and Enforcer makes zero background version-counting pings.
-* **1-Click Version Rollback (`📜 Logs ▾ -> ↺ Revert to Previous Version...`):** Every update automatically backs up your prior working `enforcer.py` and `CHANGELOG.md` as `.prev`. If a new build ever acts up, click **`↺ Revert to Previous Version...`** (available when flat with no active session/weekly lock or streak; restores code files while keeping your `~/enforcer_config.json` settings, ledger, tokens, and session baselines intact).
+* **Built-In Bug Report (`🐞 Report Bug`) & Safe Logs (`📜 Logs ▾`):** Submit a bug report in one click or enable **`Auto-Share Daily Safe Logs`** (`OFF` by default). Every shared log automatically scrubs total account balances (`$[REDACTED]`), Windows/external drive paths (`~` / `<APP_DIR>`), account digits (`[Acct-1]`), and full order IDs while preserving traded symbols, share/contract sizes, fill prices, timestamps, relative PnL ticks, guardrail events, and a pseudonymous 6-char Tester ID—with a **`🔍 Preview Safe Log`** button so you can inspect every line first. Your local `~/.pnl_enforcer/enforcer_daily_ledger.json` and API credentials are never attached to uploads, and Enforcer makes zero background version-counting pings.
+* **1-Click Version Rollback (`📜 Logs ▾ -> ↺ Revert to Previous Version...`):** Every update automatically backs up your prior working `enforcer.py` and `CHANGELOG.md` as `.prev`. If a new build ever acts up, click **`↺ Revert to Previous Version...`** (available when flat with no active session/weekly lock or streak; restores code files while keeping your `~/.pnl_enforcer/enforcer_config.json` settings, ledger, tokens, and session baselines intact—and automatically restores files to legacy `~/` if reverting via the built-in rollback button to an older pre-`~/.pnl_enforcer/` release; manual file downgrades leave your data safely preserved inside `~/.pnl_enforcer/`).
 
 ---
 

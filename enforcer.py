@@ -5,11 +5,20 @@ Not financial advice; no guarantee of loss prevention; not affiliated with Schwa
 See LICENSE.txt for full terms, limitation of liability, and indemnification.
 """
 
-APP_VERSION = "0.9.101"
+APP_VERSION = "0.9.102"
 
 import os
 import io
 import sys
+import errno
+import inspect
+import contextlib
+if os.name == "nt":
+    import msvcrt
+    fcntl = None
+else:
+    msvcrt = None
+    import fcntl
 
 if __name__ == "__main__":
     try:
@@ -98,23 +107,223 @@ if _orig_tk_var_del is not None:
 # 1. DYNAMIC USER PATHS (NO HARDCODED KEYS)
 # ==========================================
 USER_HOME = os.path.expanduser("~")
+ENFORCER_DATA_DIR = os.path.join(USER_HOME, ".pnl_enforcer")
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ICON_PATH = os.path.join(SCRIPT_DIR, "enforcer.ico")
-# Keep working directory in USER_HOME so Webull SDK stores conf/token.txt
-# safely in C:\Users\<Username>\conf\ instead of inside the repo folder.
+# Keep working directory in USER_HOME (WebullAdapter explicitly sets token_dir
+# to ~/.pnl_enforcer/conf so credentials/tokens never land inside SCRIPT_DIR).
 try:
     os.chdir(USER_HOME)
 except Exception:
     pass
 
-# Set explicit Windows AppUserModelID and default Tkinter icon so the custom
-# .ico displays in all window titlebars and on the Windows Taskbar.
-try:
-    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-        "DBCodez.PnLEnforcer.Beta"
+# Set explicit Windows AppUserModelID early (before any tk.Tk() root) so
+# Windows Explorer decouples the Taskbar button from python.exe / pythonw.exe.
+APP_USER_MODEL_ID = "DBCodez.PnLEnforcer"
+if os.name == "nt":
+    try:
+        _sh32_aumid = ctypes.WinDLL("shell32")
+        _sh32_aumid.SetCurrentProcessExplicitAppUserModelID.argtypes = [
+            ctypes.c_wchar_p
+        ]
+        _sh32_aumid.SetCurrentProcessExplicitAppUserModelID.restype = (
+            ctypes.c_long
+        )
+        _sh32_aumid.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+    except Exception:
+        pass
+
+_WIN32_WM_GETICON = 0x007F
+_WIN32_WM_SETICON = 0x0080
+_WIN32_ICON_SMALL = 0
+_WIN32_ICON_BIG = 1
+_WIN32_IMAGE_ICON = 1
+_WIN32_LR_LOADFROMFILE = 0x0010
+_WIN32_SM_CXICON = 11
+_WIN32_SM_CYICON = 12
+_WIN32_SM_CXSMICON = 49
+_WIN32_SM_CYSMICON = 50
+_WIN32_GCLP_HICON = -14
+_WIN32_GCLP_HICONSM = -34
+
+_u32_icon = None
+_u32_icon_get_cls = None
+_u32_icon_set_cls = None
+if os.name == "nt":
+    try:
+        _u32_icon = ctypes.WinDLL("user32")
+        _u32_icon.GetSystemMetrics.argtypes = [ctypes.c_int]
+        _u32_icon.GetSystemMetrics.restype = ctypes.c_int
+        _u32_icon.LoadImageW.argtypes = [
+            ctypes.c_ssize_t,
+            ctypes.c_wchar_p,
+            ctypes.c_uint,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+        ]
+        _u32_icon.LoadImageW.restype = ctypes.c_ssize_t
+        _u32_icon.GetParent.argtypes = [ctypes.c_ssize_t]
+        _u32_icon.GetParent.restype = ctypes.c_ssize_t
+        _u32_icon.IsWindow.argtypes = [ctypes.c_ssize_t]
+        _u32_icon.IsWindow.restype = ctypes.c_int
+        _u32_icon.SendNotifyMessageW.argtypes = [
+            ctypes.c_ssize_t,
+            ctypes.c_uint,
+            ctypes.c_size_t,
+            ctypes.c_ssize_t,
+        ]
+        _u32_icon.SendNotifyMessageW.restype = ctypes.c_int
+        _u32_icon.SendMessageW.argtypes = [
+            ctypes.c_ssize_t,
+            ctypes.c_uint,
+            ctypes.c_size_t,
+            ctypes.c_ssize_t,
+        ]
+        _u32_icon.SendMessageW.restype = ctypes.c_ssize_t
+        if hasattr(_u32_icon, "GetClassLongPtrW") and hasattr(
+            _u32_icon, "SetClassLongPtrW"
+        ):
+            _u32_icon_get_cls = _u32_icon.GetClassLongPtrW
+            _u32_icon_set_cls = _u32_icon.SetClassLongPtrW
+        else:
+            _u32_icon_get_cls = _u32_icon.GetClassLongW
+            _u32_icon_set_cls = _u32_icon.SetClassLongW
+        _u32_icon_get_cls.argtypes = [ctypes.c_ssize_t, ctypes.c_int]
+        _u32_icon_get_cls.restype = ctypes.c_ssize_t
+        _u32_icon_set_cls.argtypes = [
+            ctypes.c_ssize_t,
+            ctypes.c_int,
+            ctypes.c_ssize_t,
+        ]
+        _u32_icon_set_cls.restype = ctypes.c_ssize_t
+    except Exception:
+        _u32_icon = None
+        _u32_icon_get_cls = None
+        _u32_icon_set_cls = None
+
+_WIN32_APP_HICON_CACHE = {}
+_WIN32_APP_HICON_KEEPALIVE = []
+
+
+def _resolve_app_icon_path():
+    """Resolves `enforcer.ico` from `SCRIPT_DIR` first (honoring `ICON_PATH`),
+    then `~/.pnl_enforcer/enforcer.ico`, then legacy `~/enforcer.ico`."""
+    candidates = (
+        ICON_PATH,
+        os.path.join(SCRIPT_DIR, "enforcer.ico"),
+        os.path.join(ENFORCER_DATA_DIR, "enforcer.ico"),
+        os.path.join(USER_HOME, "enforcer.ico"),
     )
-except Exception:
-    pass
+    seen = set()
+    for cand in candidates:
+        if not cand:
+            continue
+        norm = os.path.normcase(os.path.abspath(str(cand)))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        try:
+            if os.path.isfile(cand):
+                return str(cand)
+        except Exception:
+            pass
+    return ""
+
+
+def _load_cached_win32_hicons(icon_path=None):
+    """Loads and caches `(hicon_big, hicon_small)` from `enforcer.ico` via
+    `LoadImageW` (`SM_CXICON` for Taskbar/Alt-Tab and `SM_CXSMICON` for small
+    icons), keeping loaded handles alive for the entire process lifetime."""
+    if _u32_icon is None:
+        return (0, 0)
+    resolved = str(icon_path) if icon_path else _resolve_app_icon_path()
+    if not resolved or not os.path.isfile(resolved):
+        return (0, 0)
+    key = os.path.normcase(os.path.abspath(resolved))
+    cached = _WIN32_APP_HICON_CACHE.get(key)
+    if cached is not None and (cached[0] or cached[1]):
+        return cached
+    try:
+        big_w = int(_u32_icon.GetSystemMetrics(_WIN32_SM_CXICON) or 32)
+        big_h = int(_u32_icon.GetSystemMetrics(_WIN32_SM_CYICON) or 32)
+        sm_w = int(_u32_icon.GetSystemMetrics(_WIN32_SM_CXSMICON) or 16)
+        sm_h = int(_u32_icon.GetSystemMetrics(_WIN32_SM_CYSMICON) or 16)
+        h_big = int(
+            _u32_icon.LoadImageW(
+                0,
+                resolved,
+                _WIN32_IMAGE_ICON,
+                big_w,
+                big_h,
+                _WIN32_LR_LOADFROMFILE,
+            )
+            or 0
+        )
+        h_sm = int(
+            _u32_icon.LoadImageW(
+                0,
+                resolved,
+                _WIN32_IMAGE_ICON,
+                sm_w,
+                sm_h,
+                _WIN32_LR_LOADFROMFILE,
+            )
+            or 0
+        )
+        if h_big or h_sm:
+            pair = (h_big, h_sm)
+            _WIN32_APP_HICON_CACHE[key] = pair
+            _WIN32_APP_HICON_KEEPALIVE.append(pair)
+            return pair
+    except Exception:
+        pass
+    return (0, 0)
+
+
+def _apply_win32_window_icon(win=None, hwnd=0):
+    """Attaches cached big (`SM_CXICON`) and small (`SM_CXSMICON`) `HICON`
+    handles from `enforcer.ico` directly onto a Tkinter window's top-level
+    Win32 wrapper HWND via `SendNotifyMessageW(WM_SETICON)` and
+    `SetClassLongPtrW(GCLP_HICON/GCLP_HICONSM)` (Python 3.15 GIL-safe:
+    `WM_SETICON` delegates to `DefWindowProcW` with zero Tcl/Python re-entry)."""
+    if _u32_icon is None:
+        return False
+    target_hwnd = int(hwnd or 0)
+    if not target_hwnd and win is not None:
+        try:
+            if not win.winfo_exists():
+                return False
+            wid = int(win.winfo_id() or 0)
+            if wid:
+                par = int(_u32_icon.GetParent(wid) or 0)
+                target_hwnd = par if (par and _u32_icon.IsWindow(par)) else wid
+        except Exception:
+            target_hwnd = 0
+    if not target_hwnd or not _u32_icon.IsWindow(target_hwnd):
+        return False
+    h_big, h_sm = _load_cached_win32_hicons()
+    if not h_big and not h_sm:
+        return False
+    applied = False
+    try:
+        if h_big:
+            _u32_icon.SendNotifyMessageW(
+                target_hwnd, _WIN32_WM_SETICON, _WIN32_ICON_BIG, h_big
+            )
+            if _u32_icon_set_cls is not None:
+                _u32_icon_set_cls(target_hwnd, _WIN32_GCLP_HICON, h_big)
+            applied = True
+        if h_sm:
+            _u32_icon.SendNotifyMessageW(
+                target_hwnd, _WIN32_WM_SETICON, _WIN32_ICON_SMALL, h_sm
+            )
+            if _u32_icon_set_cls is not None:
+                _u32_icon_set_cls(target_hwnd, _WIN32_GCLP_HICONSM, h_sm)
+            applied = True
+    except Exception:
+        pass
+    return applied
 
 def apply_dark_title_bar(win):
     """Applies native Windows 10/11 dark mode to a Tkinter window's title bar
@@ -183,9 +392,10 @@ def _wrapped_misc_destroy(self):
 def _icon_tk_init(self, *args, **kwargs):
     _orig_tk_init(self, *args, **kwargs)
     self._dark_title_after_id = None
-    if os.path.exists(ICON_PATH):
+    ico_p = _resolve_app_icon_path()
+    if ico_p:
         try:
-            self.iconbitmap(default=ICON_PATH)
+            self.iconbitmap(default=ico_p)
         except Exception:
             pass
     try:
@@ -2093,21 +2303,27 @@ def center_dialog_over_parent(
             try:
                 top = ref_parent.winfo_toplevel()
                 top.update_idletasks()
-                pw = int(top.winfo_width())
-                ph = int(top.winfo_height())
-                if pw > 60 and ph > 35:
+                top_st = str(top.state())
+                if (
+                    top_st not in ("withdrawn", "iconic")
+                    and top.winfo_ismapped()
+                    and not _is_hud_minimized(top)
+                ):
+                    pw = int(top.winfo_width())
+                    ph = int(top.winfo_height())
                     px = int(top.winfo_rootx())
                     py = int(top.winfo_rooty())
-                    cx = px + pw // 2
-                    cy = py + ph // 2
-                    m_left, m_top, m_right, m_bottom = get_monitor_work_area(
-                        cx, cy, widget=top
-                    )
-                    x = px + (pw - w) // 2
-                    y = py + (ph - h) // 2
-                    x = max(m_left + 12, min(x, m_right - w - 12))
-                    y = max(m_top + 12, min(y, m_bottom - h - 12))
-                    centered_on_parent = True
+                    if pw > 60 and ph > 35 and px > -30000 and py > -30000:
+                        cx = px + pw // 2
+                        cy = py + ph // 2
+                        m_left, m_top, m_right, m_bottom = get_monitor_work_area(
+                            cx, cy, widget=top
+                        )
+                        x = px + (pw - w) // 2
+                        y = py + (ph - h) // 2
+                        x = max(m_left + 12, min(x, m_right - w - 12))
+                        y = max(m_top + 12, min(y, m_bottom - h - 12))
+                        centered_on_parent = True
             except Exception:
                 centered_on_parent = False
 
@@ -3058,17 +3274,650 @@ def make_stadium_button(parent, text="", **kwargs):
         kwargs["text"] = text
     return GlassStadiumButton(parent, **kwargs)
 
-SCHWAB_TOKEN_PATH = os.path.join(USER_HOME, "schwab_token.json")
-CONFIG_PATH = os.path.join(USER_HOME, "enforcer_config.json")
-DAILY_LEDGER_PATH = os.path.join(USER_HOME, "enforcer_daily_ledger.json")
+_ACTIVE_DATA_LAYOUT = "canonical"
+_BOUND_USER_HOME = USER_HOME
+_PENDING_MIGRATION_LOG_NOTES = []
+_last_restored_prev_predates_data_dir = False
+
+
+def _build_enforcer_layout_paths(layout="canonical", user_home=None):
+    """Single source-of-truth path table for canonical (`~/.pnl_enforcer/`) vs.
+    legacy (`~/`) user files. Drives `_bind_data_layout()`, forward migration,
+    and reverse migration on rollback to a pre-layout `.prev` build."""
+    eff_home = os.path.abspath(user_home if user_home else USER_HOME)
+    data_dir = os.path.join(eff_home, ".pnl_enforcer")
+    is_can = str(layout or "canonical").strip().lower() != "legacy"
+    base_dir = data_dir if is_can else eff_home
+    arch_dir = (
+        os.path.join(data_dir, "logs")
+        if is_can
+        else os.path.join(eff_home, "enforcer_logs")
+    )
+    return {
+        "layout": ("canonical" if is_can else "legacy"),
+        "USER_HOME": eff_home,
+        "ENFORCER_DATA_DIR": data_dir,
+        "SCHWAB_TOKEN_PATH": os.path.join(base_dir, "schwab_token.json"),
+        "CONFIG_PATH": os.path.join(base_dir, "enforcer_config.json"),
+        "DAILY_LEDGER_PATH": os.path.join(base_dir, "enforcer_daily_ledger.json"),
+        "LOG_PATH": os.path.join(base_dir, "enforcer_log.txt"),
+        "SANITIZED_LOG_PATH": os.path.join(base_dir, "enforcer_log_sanitized.txt"),
+        "LOG_ARCHIVE_DIR": arch_dir,
+        "SANITIZED_ARCHIVE_DIR": os.path.join(arch_dir, "sanitized"),
+        "UPDATE_CHECK_STAMP_PATH": os.path.join(
+            base_dir, ".enforcer_update_check_ts"
+        ),
+        "WEBULL_TOKEN_DIR": os.path.join(base_dir, "conf"),
+        "STING_STATE_PATH": os.path.join(base_dir, "enforcer_sting_state.json"),
+        "USER_ICON_PATH": os.path.join(base_dir, "enforcer.ico"),
+    }
+
+
+def _detect_active_data_layout(user_home=None):
+    """Read-only layout detection (zero writes or `makedirs`):
+    - `'canonical'` if canonical `enforcer_config.json` exists (or canonical `.bak`
+      exists without a legacy `~/enforcer_config.json` primary);
+    - `'legacy'` if any legacy Enforcer state file/folder exists in `~/`;
+    - `'canonical'` otherwise (fresh install)."""
+    can_p = _build_enforcer_layout_paths("canonical", user_home=user_home)
+    if os.path.isfile(can_p["CONFIG_PATH"]):
+        return "canonical"
+    leg_p = _build_enforcer_layout_paths("legacy", user_home=user_home)
+    if os.path.isfile(can_p["CONFIG_PATH"] + ".bak") and not os.path.isfile(
+        leg_p["CONFIG_PATH"]
+    ):
+        return "canonical"
+    legacy_probes = (
+        leg_p["CONFIG_PATH"],
+        leg_p["CONFIG_PATH"] + ".bak",
+        leg_p["DAILY_LEDGER_PATH"],
+        leg_p["DAILY_LEDGER_PATH"] + ".bak",
+        leg_p["SCHWAB_TOKEN_PATH"],
+        leg_p["STING_STATE_PATH"],
+        leg_p["LOG_PATH"],
+        os.path.join(leg_p["WEBULL_TOKEN_DIR"], "token.txt"),
+    )
+    if any(os.path.isfile(p) for p in legacy_probes) or os.path.isdir(
+        leg_p["LOG_ARCHIVE_DIR"]
+    ):
+        return "legacy"
+    return "canonical"
+
+
+def _bind_data_layout(layout="canonical", user_home=None):
+    """Rebinds all Enforcer user-data path globals atomically from the single
+    layout table without creating directories or touching disk."""
+    global ENFORCER_DATA_DIR, SCHWAB_TOKEN_PATH, CONFIG_PATH, DAILY_LEDGER_PATH
+    global LOG_PATH, SANITIZED_LOG_PATH, LOG_ARCHIVE_DIR, SANITIZED_ARCHIVE_DIR
+    global UPDATE_CHECK_STAMP_PATH, WEBULL_TOKEN_DIR, STING_STATE_PATH
+    global _ACTIVE_DATA_LAYOUT, _BOUND_USER_HOME
+    p = _build_enforcer_layout_paths(layout, user_home=user_home)
+    _ACTIVE_DATA_LAYOUT = p["layout"]
+    _BOUND_USER_HOME = p["USER_HOME"]
+    ENFORCER_DATA_DIR = p["ENFORCER_DATA_DIR"]
+    SCHWAB_TOKEN_PATH = p["SCHWAB_TOKEN_PATH"]
+    CONFIG_PATH = p["CONFIG_PATH"]
+    DAILY_LEDGER_PATH = p["DAILY_LEDGER_PATH"]
+    LOG_PATH = p["LOG_PATH"]
+    SANITIZED_LOG_PATH = p["SANITIZED_LOG_PATH"]
+    LOG_ARCHIVE_DIR = p["LOG_ARCHIVE_DIR"]
+    SANITIZED_ARCHIVE_DIR = p["SANITIZED_ARCHIVE_DIR"]
+    UPDATE_CHECK_STAMP_PATH = p["UPDATE_CHECK_STAMP_PATH"]
+    WEBULL_TOKEN_DIR = p["WEBULL_TOKEN_DIR"]
+    STING_STATE_PATH = p["STING_STATE_PATH"]
+    return p
+
+
+def _rename_no_overwrite(src, dst, retries=4, retry_delay=0.05):
+    """Same-volume atomic move that strictly raises `FileExistsError` if `dst`
+    already exists (Windows `MoveFileW` via `os.rename`; POSIX `os.link` +
+    `os.unlink` for files, `os.rename` for directories) with brief Windows
+    `PermissionError` retry for exiting parent process handles."""
+    if os.path.exists(dst):
+        raise FileExistsError(f"Destination already exists: {dst}")
+    parent_d = os.path.dirname(os.path.abspath(dst))
+    if parent_d:
+        os.makedirs(parent_d, exist_ok=True)
+    max_att = max(1, int(retries))
+    for att in range(max_att):
+        if os.path.exists(dst):
+            raise FileExistsError(f"Destination already exists: {dst}")
+        try:
+            if os.name == "nt":
+                os.rename(src, dst)
+            else:
+                if os.path.isdir(src):
+                    if os.path.exists(dst):
+                        raise FileExistsError(f"Destination already exists: {dst}")
+                    os.rename(src, dst)
+                else:
+                    os.link(src, dst)
+                    try:
+                        os.unlink(src)
+                    except Exception:
+                        try:
+                            os.unlink(dst)
+                        except OSError:
+                            pass
+                        raise
+            return True
+        except FileExistsError:
+            raise
+        except PermissionError:
+            if os.path.exists(dst):
+                raise FileExistsError(f"Destination already exists: {dst}")
+            if att + 1 < max_att:
+                time.sleep(float(retry_delay) * (att + 1))
+            else:
+                raise
+    return False
+
+
+def _build_critical_migration_pairs(src_p, dst_p):
+    """Ordered critical migration items `(label, src_file, dst_file, pair_primary_dst)`.
+    `enforcer_config.json` is strictly LAST as the atomic commit point."""
+    return (
+        (
+            "enforcer_daily_ledger.json.bak",
+            src_p["DAILY_LEDGER_PATH"] + ".bak",
+            dst_p["DAILY_LEDGER_PATH"] + ".bak",
+            dst_p["DAILY_LEDGER_PATH"],
+        ),
+        (
+            "enforcer_daily_ledger.json",
+            src_p["DAILY_LEDGER_PATH"],
+            dst_p["DAILY_LEDGER_PATH"],
+            None,
+        ),
+        (
+            "enforcer_sting_state.json",
+            src_p["STING_STATE_PATH"],
+            dst_p["STING_STATE_PATH"],
+            None,
+        ),
+        (
+            "schwab_token.json",
+            src_p["SCHWAB_TOKEN_PATH"],
+            dst_p["SCHWAB_TOKEN_PATH"],
+            None,
+        ),
+        (
+            "conf/token.txt",
+            os.path.join(src_p["WEBULL_TOKEN_DIR"], "token.txt"),
+            os.path.join(dst_p["WEBULL_TOKEN_DIR"], "token.txt"),
+            None,
+        ),
+        (
+            "enforcer_log.txt",
+            src_p["LOG_PATH"],
+            dst_p["LOG_PATH"],
+            None,
+        ),
+        (
+            "enforcer_config.json.bak",
+            src_p["CONFIG_PATH"] + ".bak",
+            dst_p["CONFIG_PATH"] + ".bak",
+            dst_p["CONFIG_PATH"],
+        ),
+        (
+            "enforcer_config.json",
+            src_p["CONFIG_PATH"],
+            dst_p["CONFIG_PATH"],
+            None,
+        ),
+    )
+
+
+def _migrate_archive_dir_no_overwrite(src_arch, dst_arch):
+    """Moves `src_arch` -> `dst_arch` in O(1) via single directory rename when
+    `dst_arch` is absent, falling back to per-file no-overwrite merge + empty
+    directory `os.rmdir` cleanup (never `shutil.rmtree`)."""
+    moved = []
+    skipped = []
+    if not os.path.isdir(src_arch):
+        return moved, skipped
+    if not os.path.exists(dst_arch):
+        try:
+            _rename_no_overwrite(src_arch, dst_arch)
+            moved.append(os.path.basename(src_arch) + "/")
+            return moved, skipped
+        except OSError:
+            pass
+    for root_d, dirs_d, files_d in os.walk(src_arch, topdown=False):
+        rel_root = os.path.relpath(root_d, src_arch)
+        dst_root = (
+            dst_arch if rel_root in (".", "") else os.path.join(dst_arch, rel_root)
+        )
+        for fn in files_d:
+            s_f = os.path.join(root_d, fn)
+            d_f = os.path.join(dst_root, fn)
+            rel_lbl = os.path.relpath(s_f, src_arch).replace("\\", "/")
+            if os.path.exists(d_f):
+                skipped.append(rel_lbl)
+                continue
+            try:
+                _rename_no_overwrite(s_f, d_f)
+                moved.append(rel_lbl)
+            except FileExistsError:
+                skipped.append(rel_lbl)
+            except OSError:
+                pass
+        for sub_d in dirs_d:
+            try:
+                os.rmdir(os.path.join(root_d, sub_d))
+            except OSError:
+                pass
+        try:
+            os.rmdir(root_d)
+        except OSError:
+            pass
+    return moved, skipped
+
+
+def _copy_icon_no_overwrite(src_ico, dst_ico):
+    """Copies `src_ico` -> `dst_ico` atomically (`tmp` + `fsync` + no-overwrite
+    rename) WITHOUT ever deleting `src_ico` or modifying user `.lnk` shortcuts."""
+    if not os.path.isfile(src_ico) or os.path.exists(dst_ico):
+        return False
+    parent_d = os.path.dirname(os.path.abspath(dst_ico))
+    if parent_d:
+        os.makedirs(parent_d, exist_ok=True)
+    tmp_p = f"{dst_ico}.{os.getpid()}.{threading.get_ident()}.mig.tmp"
+    try:
+        with open(src_ico, "rb") as rf:
+            ico_bytes = rf.read()
+        with open(tmp_p, "wb") as wf:
+            wf.write(ico_bytes)
+            wf.flush()
+            try:
+                os.fsync(wf.fileno())
+            except Exception:
+                pass
+        _rename_no_overwrite(tmp_p, dst_ico)
+        return True
+    except Exception:
+        try:
+            if os.path.exists(tmp_p):
+                os.remove(tmp_p)
+        except OSError:
+            pass
+        return False
+
+
+def migrate_legacy_home_files(user_home=None, boot_pending_path=None, rename_fn=None):
+    """Migrates legacy `~/` Enforcer user files into `~/.pnl_enforcer/` AFTER
+    single-instance acquisition and BEFORE loading config/ledger/tokens:
+    - Deferred when `.enforcer_boot_pending.json` is present (stays on legacy for
+      that unconfirmed post-update boot; rolls back any half-migrated critical
+      files to legacy so crash recovery never strands an older build).
+    - All-or-nothing critical set via `_rename_no_overwrite` with reverse-order
+      undo (`enforcer_config.json` committed LAST; falls back to legacy layout on
+      failure — NEVER to blank defaults).
+    - Holds `_schwab_token_file_lock` across legacy & canonical Schwab token
+      paths when `~/schwab_token.json` exists, then best-effort unlinks retired
+      `~/schwab_token.json.lock` post-commit while keeping canonical `.lock`
+      permanent.
+    - Copies `~/enforcer.ico` without deleting it and NEVER touches `~/.pnl_journal/`."""
+    eff_rename = rename_fn if callable(rename_fn) else _rename_no_overwrite
+    bind_globals = user_home is None
+    can_p = _build_enforcer_layout_paths("canonical", user_home=user_home)
+    leg_p = _build_enforcer_layout_paths("legacy", user_home=user_home)
+
+    detected = _detect_active_data_layout(user_home=user_home)
+    if detected == "canonical":
+        if bind_globals:
+            _bind_data_layout("canonical")
+        return {
+            "status": "already_canonical",
+            "layout": "canonical",
+            "moved": [],
+            "skipped_existing": [],
+        }
+
+    bp_p = (
+        boot_pending_path
+        if boot_pending_path is not None
+        else _get_boot_pending_path()
+    )
+    has_boot_pending = bool(bp_p and os.path.exists(bp_p))
+    crit_pairs = _build_critical_migration_pairs(leg_p, can_p)
+
+    if has_boot_pending:
+        rolled_back_half = []
+        if os.path.isdir(can_p["ENFORCER_DATA_DIR"]):
+            for lbl, leg_f, can_f, _pair_dst in reversed(crit_pairs):
+                if os.path.isfile(can_f) and not os.path.exists(leg_f):
+                    try:
+                        eff_rename(can_f, leg_f)
+                        rolled_back_half.append(lbl)
+                    except OSError:
+                        pass
+            for cand_rm_d in (
+                can_p["WEBULL_TOKEN_DIR"],
+                can_p["SANITIZED_ARCHIVE_DIR"],
+                can_p["LOG_ARCHIVE_DIR"],
+                can_p["ENFORCER_DATA_DIR"],
+            ):
+                if os.path.isdir(cand_rm_d):
+                    try:
+                        os.rmdir(cand_rm_d)
+                    except OSError:
+                        pass
+        if bind_globals:
+            _bind_data_layout("legacy")
+        return {
+            "status": "deferred_boot_pending",
+            "layout": "legacy",
+            "moved": [],
+            "rolled_back_half": rolled_back_half,
+            "skipped_existing": [],
+        }
+
+    done_renames = []
+    moved_labels = []
+    skipped_existing = []
+    had_leg_schwab_tok = os.path.isfile(leg_p["SCHWAB_TOKEN_PATH"])
+    leg_lock_p = leg_p["SCHWAB_TOKEN_PATH"] + ".lock"
+    can_lock_p = can_p["SCHWAB_TOKEN_PATH"] + ".lock"
+    leg_lock_existed = os.path.exists(leg_lock_p)
+    can_lock_existed = os.path.exists(can_lock_p)
+    preexisting_can_primaries = {
+        p_check
+        for p_check in (can_p["DAILY_LEDGER_PATH"], can_p["CONFIG_PATH"])
+        if os.path.exists(p_check)
+    }
+
+    mig_failed_exc = None
+    with contextlib.ExitStack() as stack:
+        try:
+            if had_leg_schwab_tok and "_schwab_token_file_lock" in globals():
+                ordered_tok_paths = sorted(
+                    (leg_p["SCHWAB_TOKEN_PATH"], can_p["SCHWAB_TOKEN_PATH"]),
+                    key=lambda p: os.path.normcase(os.path.abspath(p)),
+                )
+                for lk_tp in ordered_tok_paths:
+                    stack.enter_context(
+                        _schwab_token_file_lock(lk_tp, timeout_sec=5.0)
+                    )
+
+            for lbl, src_f, dst_f, pair_prim_dst in crit_pairs:
+                if not os.path.isfile(src_f):
+                    continue
+                if (
+                    pair_prim_dst is not None
+                    and pair_prim_dst in preexisting_can_primaries
+                ):
+                    skipped_existing.append(lbl)
+                    continue
+                if os.path.exists(dst_f):
+                    skipped_existing.append(lbl)
+                    continue
+                try:
+                    eff_rename(src_f, dst_f)
+                    done_renames.append((src_f, dst_f))
+                    moved_labels.append(lbl)
+                except FileExistsError:
+                    skipped_existing.append(lbl)
+        except Exception as mig_exc:
+            mig_failed_exc = mig_exc
+            for orig_src, moved_dst in reversed(done_renames):
+                try:
+                    _rename_no_overwrite(moved_dst, orig_src)
+                except Exception:
+                    pass
+
+    if mig_failed_exc is not None:
+        if had_leg_schwab_tok:
+            if not can_lock_existed and not os.path.exists(
+                can_p["SCHWAB_TOKEN_PATH"]
+            ):
+                try:
+                    os.unlink(can_lock_p)
+                except OSError:
+                    pass
+            if not leg_lock_existed:
+                try:
+                    os.unlink(leg_lock_p)
+                except OSError:
+                    pass
+        for cand_rm_d in (
+            can_p["WEBULL_TOKEN_DIR"],
+            can_p["ENFORCER_DATA_DIR"],
+        ):
+            if os.path.isdir(cand_rm_d):
+                try:
+                    os.rmdir(cand_rm_d)
+                except OSError:
+                    pass
+        if bind_globals:
+            _bind_data_layout("legacy")
+            _PENDING_MIGRATION_LOG_NOTES.append(
+                (
+                    "WARN",
+                    f"Legacy data migration into ~/.pnl_enforcer/ deferred due to file lock/error ({type(mig_failed_exc).__name__}); continuing safely on ~/ paths.",
+                )
+            )
+        return {
+            "status": "rolled_back_to_legacy",
+            "layout": "legacy",
+            "error": f"{type(mig_failed_exc).__name__}: {mig_failed_exc}",
+            "moved": [],
+            "skipped_existing": skipped_existing,
+        }
+
+    # Critical set committed cleanly — switch active layout immediately!
+    if bind_globals:
+        _bind_data_layout("canonical")
+
+    # Post-commit best-effort cleanup & non-critical artifacts:
+    if (
+        os.path.exists(leg_lock_p)
+        and not os.path.exists(leg_p["SCHWAB_TOKEN_PATH"])
+        and os.path.exists(can_p["SCHWAB_TOKEN_PATH"])
+    ):
+        try:
+            os.unlink(leg_lock_p)
+        except OSError:
+            pass
+
+    if os.path.isdir(leg_p["WEBULL_TOKEN_DIR"]):
+        try:
+            os.rmdir(leg_p["WEBULL_TOKEN_DIR"])
+        except OSError:
+            pass
+
+    arch_moved, arch_skipped = _migrate_archive_dir_no_overwrite(
+        leg_p["LOG_ARCHIVE_DIR"], can_p["LOG_ARCHIVE_DIR"]
+    )
+    moved_labels.extend(arch_moved)
+    skipped_existing.extend(arch_skipped)
+
+    for be_lbl, be_src, be_dst in (
+        (
+            "enforcer_log_sanitized.txt",
+            leg_p["SANITIZED_LOG_PATH"],
+            can_p["SANITIZED_LOG_PATH"],
+        ),
+        (
+            ".enforcer_update_check_ts",
+            leg_p["UPDATE_CHECK_STAMP_PATH"],
+            can_p["UPDATE_CHECK_STAMP_PATH"],
+        ),
+    ):
+        if not os.path.isfile(be_src):
+            continue
+        if os.path.exists(be_dst):
+            skipped_existing.append(be_lbl)
+            continue
+        try:
+            eff_rename(be_src, be_dst)
+            moved_labels.append(be_lbl)
+        except FileExistsError:
+            skipped_existing.append(be_lbl)
+        except OSError:
+            pass
+
+    if _copy_icon_no_overwrite(leg_p["USER_ICON_PATH"], can_p["USER_ICON_PATH"]):
+        moved_labels.append("enforcer.ico (copied)")
+
+    if bind_globals and moved_labels:
+        _PENDING_MIGRATION_LOG_NOTES.append(
+            (
+                "SESSION",
+                f"Migrated legacy user files from ~/ into ~/.pnl_enforcer/ ({len(moved_labels)} item(s): {', '.join(moved_labels[:8])}{'...' if len(moved_labels) > 8 else ''}).",
+            )
+        )
+
+    return {
+        "status": "migrated",
+        "layout": "canonical",
+        "moved": moved_labels,
+        "skipped_existing": skipped_existing,
+    }
+
+
+def _is_currently_using_canonical_data_dir():
+    if _ACTIVE_DATA_LAYOUT != "canonical":
+        return False
+    can_cfg = _build_enforcer_layout_paths("canonical")["CONFIG_PATH"]
+    return os.path.normcase(os.path.abspath(CONFIG_PATH)) == os.path.normcase(
+        os.path.abspath(can_cfg)
+    )
+
+
+def _reverse_migrate_canonical_to_legacy(user_home=None):
+    """Reverse-migrates `~/.pnl_enforcer/` back to `~/` via the shared layout
+    table ONLY when reverting (`execute_version_rollback` / `_offer_crash_boot_rollback`)
+    to a pre-layout `.prev` build (`b'.pnl_enforcer' not in prev_bytes`)."""
+    bind_globals = user_home is None
+    can_p = _build_enforcer_layout_paths("canonical", user_home=user_home)
+    leg_p = _build_enforcer_layout_paths("legacy", user_home=user_home)
+    rev_pairs = _build_critical_migration_pairs(can_p, leg_p)
+    done_renames = []
+    moved_labels = []
+    had_can_schwab_tok = os.path.isfile(can_p["SCHWAB_TOKEN_PATH"])
+    preexisting_leg_primaries = {
+        p_check
+        for p_check in (leg_p["DAILY_LEDGER_PATH"], leg_p["CONFIG_PATH"])
+        if os.path.exists(p_check)
+    }
+    rev_failed = False
+    with contextlib.ExitStack() as stack:
+        try:
+            if had_can_schwab_tok and "_schwab_token_file_lock" in globals():
+                ordered_tok_paths = sorted(
+                    (can_p["SCHWAB_TOKEN_PATH"], leg_p["SCHWAB_TOKEN_PATH"]),
+                    key=lambda p: os.path.normcase(os.path.abspath(p)),
+                )
+                for lk_tp in ordered_tok_paths:
+                    stack.enter_context(
+                        _schwab_token_file_lock(lk_tp, timeout_sec=5.0)
+                    )
+            for lbl, src_f, dst_f, pair_prim_dst in rev_pairs:
+                if not os.path.isfile(src_f):
+                    continue
+                if (
+                    pair_prim_dst is not None
+                    and pair_prim_dst in preexisting_leg_primaries
+                ):
+                    continue
+                if os.path.exists(dst_f):
+                    continue
+                _rename_no_overwrite(src_f, dst_f)
+                done_renames.append((src_f, dst_f))
+                moved_labels.append(lbl)
+        except Exception:
+            rev_failed = True
+            for orig_src, moved_dst in reversed(done_renames):
+                try:
+                    _rename_no_overwrite(moved_dst, orig_src)
+                except Exception:
+                    pass
+    if rev_failed:
+        return False
+
+    for can_prim, leg_prim in (
+        (can_p["CONFIG_PATH"], leg_p["CONFIG_PATH"]),
+        (can_p["DAILY_LEDGER_PATH"], leg_p["DAILY_LEDGER_PATH"]),
+    ):
+        can_bak = can_prim + ".bak"
+        if (
+            os.path.isfile(leg_prim)
+            and not os.path.exists(can_prim)
+            and os.path.isfile(can_bak)
+        ):
+            try:
+                os.remove(can_bak)
+            except OSError:
+                pass
+
+    can_lock_p = f"{can_p['SCHWAB_TOKEN_PATH']}.lock"
+    if (
+        os.path.exists(can_lock_p)
+        and not os.path.exists(can_p["SCHWAB_TOKEN_PATH"])
+        and os.path.isfile(leg_p["SCHWAB_TOKEN_PATH"])
+    ):
+        try:
+            os.unlink(can_lock_p)
+        except OSError:
+            pass
+
+    _migrate_archive_dir_no_overwrite(
+        can_p["LOG_ARCHIVE_DIR"], leg_p["LOG_ARCHIVE_DIR"]
+    )
+    for be_src, be_dst in (
+        (can_p["SANITIZED_LOG_PATH"], leg_p["SANITIZED_LOG_PATH"]),
+        (can_p["UPDATE_CHECK_STAMP_PATH"], leg_p["UPDATE_CHECK_STAMP_PATH"]),
+    ):
+        if os.path.isfile(be_src) and not os.path.exists(be_dst):
+            try:
+                _rename_no_overwrite(be_src, be_dst)
+            except OSError:
+                pass
+    if (
+        os.path.isfile(can_p["USER_ICON_PATH"])
+        and os.path.isfile(leg_p["USER_ICON_PATH"])
+        and not os.path.exists(can_p["CONFIG_PATH"])
+    ):
+        try:
+            os.remove(can_p["USER_ICON_PATH"])
+        except OSError:
+            pass
+    for cand_rm_d in (
+        can_p["WEBULL_TOKEN_DIR"],
+        can_p["SANITIZED_ARCHIVE_DIR"],
+        can_p["LOG_ARCHIVE_DIR"],
+        can_p["ENFORCER_DATA_DIR"],
+    ):
+        if os.path.isdir(cand_rm_d):
+            try:
+                os.rmdir(cand_rm_d)
+            except OSError:
+                pass
+    if bind_globals:
+        _bind_data_layout("legacy")
+    return True
+
+
+SCHWAB_TOKEN_PATH = os.path.join(ENFORCER_DATA_DIR, "schwab_token.json")
+CONFIG_PATH = os.path.join(ENFORCER_DATA_DIR, "enforcer_config.json")
+DAILY_LEDGER_PATH = os.path.join(ENFORCER_DATA_DIR, "enforcer_daily_ledger.json")
+LOG_PATH = os.path.join(ENFORCER_DATA_DIR, "enforcer_log.txt")
+SANITIZED_LOG_PATH = os.path.join(
+    ENFORCER_DATA_DIR, "enforcer_log_sanitized.txt"
+)
+LOG_ARCHIVE_DIR = os.path.join(ENFORCER_DATA_DIR, "logs")
+SANITIZED_ARCHIVE_DIR = os.path.join(LOG_ARCHIVE_DIR, "sanitized")
+UPDATE_CHECK_STAMP_PATH = os.path.join(
+    ENFORCER_DATA_DIR, ".enforcer_update_check_ts"
+)
+WEBULL_TOKEN_DIR = os.path.join(ENFORCER_DATA_DIR, "conf")
+STING_STATE_PATH = os.path.join(ENFORCER_DATA_DIR, "enforcer_sting_state.json")
+_bind_data_layout("canonical")
 DAILY_LEDGER_SCHEMA_VERSION = 1
 DAILY_LEDGER_CURVE_RETENTION_DAYS = 90
 DAILY_LEDGER_MAX_RETENTION_DAYS = 1100
 DAILY_LEDGER_MAX_CURVE_POINTS = 64
-LOG_PATH = os.path.join(USER_HOME, "enforcer_log.txt")
-SANITIZED_LOG_PATH = os.path.join(USER_HOME, "enforcer_log_sanitized.txt")
-LOG_ARCHIVE_DIR = os.path.join(USER_HOME, "enforcer_logs")
-SANITIZED_ARCHIVE_DIR = os.path.join(LOG_ARCHIVE_DIR, "sanitized")
 LOG_RETENTION_DAYS = 90
 CALLBACK_URL = "https://127.0.0.1"
 BUG_REPORT_FORM_URL = "https://tally.so/r/Z98y4V"
@@ -3644,6 +4493,7 @@ DEFAULT_CONFIG = {
         }
     },
     "account_sessions": {},
+    "cf_unwrap": {},
     "weekly_guard": {},
     "user_defaults": {},
     "rule_profiles": {},
@@ -3690,6 +4540,7 @@ DEFAULT_CONFIG = {
     ],
     "hud_x": None,
     "hud_y": None,
+    "hud_always_on_top": True,
     "preflight_x": None,
     "preflight_y": None,
     "show_ratchet_preview": True,
@@ -5974,7 +6825,7 @@ def backfill_min_pnl_from_today_log(target_broker=None, target_start_eq=None):
 
 # --- ACTION-ONLY DAILY EVENT LOGGER ---
 def _archive_previous_log_and_prune(today_str):
-    """Archives an older enforcer_log.txt into ~/enforcer_logs/enforcer_log_YYYY-MM-DD.txt
+    """Archives an older enforcer_log.txt into ~/.pnl_enforcer/logs/enforcer_log_YYYY-MM-DD.txt
     and prunes archived log files older than LOG_RETENTION_DAYS (90 days)."""
     archived_path = None
     pruned_count = 0
@@ -6377,8 +7228,8 @@ def sanitize_log_for_export(raw_log_text, redact_tester_id=False):
 
 
 def _sync_sanitized_log_archive():
-    """Ensures every archived log in ~/enforcer_logs/ has a corresponding
-    balance-redacted copy in ~/enforcer_logs/sanitized/enforcer_log_YYYY-MM-DD_sanitized.txt
+    """Ensures every archived log in ~/.pnl_enforcer/logs/ has a corresponding
+    balance-redacted copy in ~/.pnl_enforcer/logs/sanitized/enforcer_log_YYYY-MM-DD_sanitized.txt
     (retroactively backfilling any existing archived logs) and prunes files
     older than LOG_RETENTION_DAYS."""
     backfilled = 0
@@ -7410,7 +8261,7 @@ def _maybe_dispatch_pending_flat_recap(
 
 def _find_most_recent_prior_sanitized_log():
     """Returns (filename, full_path) for the most recent prior-day sanitized log
-    in ~/enforcer_logs/sanitized/ (where YYYY-MM-DD < get_today_str()), or
+    in ~/.pnl_enforcer/logs/sanitized/ (where YYYY-MM-DD < get_today_str()), or
     (None, None) if none exists."""
     today_str = get_today_str()
     best_date = ""
@@ -7442,7 +8293,7 @@ def _find_most_recent_prior_sanitized_log():
 
 def _maybe_upload_prior_day_sanitized_log():
     """Non-blocking startup auto-uploader: if auto_share_sanitized_logs is True,
-    checks for the most recent prior-day sanitized log in ~/enforcer_logs/sanitized/
+    checks for the most recent prior-day sanitized log in ~/.pnl_enforcer/logs/sanitized/
     and uploads it in a background daemon thread if not already uploaded."""
     global _telemetry_auto_upload_in_flight
     try:
@@ -7538,6 +8389,9 @@ def init_daily_log():
             needs_wipe = True
 
     try:
+        log_parent_d = os.path.dirname(os.path.abspath(LOG_PATH))
+        if log_parent_d:
+            os.makedirs(log_parent_d, exist_ok=True)
         if needs_wipe:
             archived_path, pruned_cnt = _archive_previous_log_and_prune(today_str)
             _sync_sanitized_log_archive()
@@ -7569,6 +8423,9 @@ def init_daily_log():
                 "SESSION",
                 f"--- APPLICATION LAUNCHED / RESUMED (v{APP_VERSION} | {env_info}) ---"
             )
+        while _PENDING_MIGRATION_LOG_NOTES:
+            m_cat, m_msg = _PENDING_MIGRATION_LOG_NOTES.pop(0)
+            log_event(m_cat, m_msg)
         load_config(log_restore=False)
         _maybe_upload_prior_day_sanitized_log()
     except Exception as e:
@@ -7588,6 +8445,9 @@ def log_event(category, message):
         pass
     with log_lock:
         try:
+            lp_dir = os.path.dirname(os.path.abspath(LOG_PATH))
+            if lp_dir:
+                os.makedirs(lp_dir, exist_ok=True)
             with open(LOG_PATH, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
         except Exception as e:
@@ -7654,6 +8514,9 @@ class _StderrToLogTee:
                     entry = f"[{ts}] [{'STDERR':<10}] {scrubbed}"
                     with log_lock:
                         try:
+                            lp_dir = os.path.dirname(os.path.abspath(LOG_PATH))
+                            if lp_dir:
+                                os.makedirs(lp_dir, exist_ok=True)
                             with open(LOG_PATH, "a", encoding="utf-8") as f:
                                 f.write(entry + "\n")
                         except Exception:
@@ -7945,6 +8808,9 @@ def _record_skipped_update_version_on_disk(ver_str):
             ):
                 return
             disk_cfg["skipped_update_version"] = clean_v
+            cfg_dir = os.path.dirname(os.path.abspath(CONFIG_PATH))
+            if cfg_dir:
+                os.makedirs(cfg_dir, exist_ok=True)
             tmp_cfg_p = f"{CONFIG_PATH}.{os.getpid()}.rb.tmp"
             with open(tmp_cfg_p, "w", encoding="utf-8") as wf:
                 json.dump(disk_cfg, wf, indent=4)
@@ -7985,6 +8851,8 @@ def _restore_prev_files_to_disk():
     disk, conditionally restores Launch_Enforcer.bat's release channel ONLY when
     the verified .prev sidecar SHA-256 (or matching pre-boot crash marker) confirms
     the backup's channel, and clears .enforcer_boot_pending.json. Returns (ok, prev_ver)."""
+    global _last_restored_prev_predates_data_dir
+    _last_restored_prev_predates_data_dir = False
     prev_py = _get_prev_enforcer_path()
     if not os.path.isfile(prev_py):
         return False, ""
@@ -7994,6 +8862,7 @@ def _restore_prev_files_to_disk():
         ok_src, prev_ver, _err = _validate_enforcer_source_bytes(prev_bytes)
         if not ok_src:
             return False, ""
+        _last_restored_prev_predates_data_dir = (b".pnl_enforcer" not in prev_bytes)
         prev_sha = hashlib.sha256(prev_bytes).hexdigest()
         bp_path = _get_boot_pending_path()
         bp_d = _read_json_dict_safe(bp_path)
@@ -8141,6 +9010,12 @@ def _offer_crash_boot_rollback(err_summary, allow_in_test=False):
                 "GUARDRAIL",
                 f"Startup crash-recovery restored enforcer.py.prev (v{restored_v}) before Pre-Flight opened (in-app session lock checks bypassed due to failed v{APP_VERSION} boot).",
             )
+            if (
+                _last_restored_prev_predates_data_dir
+                and _is_currently_using_canonical_data_dir()
+            ):
+                if _reverse_migrate_canonical_to_legacy():
+                    _record_skipped_update_version_on_disk(APP_VERSION)
             if allow_in_test:
                 return True
             rel_fn = globals().get("_release_single_instance_mutex")
@@ -9152,6 +10027,7 @@ def format_config_summary(cfg):
         f"EH_Lock={eh_lock_str} | "
         f"T1_Max=-${cfg.get('t1_max_loss', 0):,.0f} | "
         f"T2={t2_str} | T3={t3_str} | T4={t4_str} | "
+        f"OnTop={'ON' if cfg.get('hud_always_on_top', True) else 'OFF'} | "
         f"WinBoot={'ON' if cfg.get('start_with_windows', False) else 'OFF'}{_acct_cfg_sfx}"
     )
 
@@ -9744,6 +10620,9 @@ def _save_daily_ledger_to_disk_unlocked(ledger_root, ref_today_str=None):
         ]:
             disk_obj["accounts"].pop(k_rm, None)
     raw_json = json.dumps(disk_obj, indent=2)
+    dl_dir = os.path.dirname(os.path.abspath(DAILY_LEDGER_PATH))
+    if dl_dir:
+        os.makedirs(dl_dir, exist_ok=True)
     tmp_path = f"{DAILY_LEDGER_PATH}.{threading.get_ident()}.tmp"
     bak_path = DAILY_LEDGER_PATH + ".bak"
     try:
@@ -11872,9 +12751,12 @@ def _parse_single_daily_log_for_backfill(
                 cur_seg["low_pnl"] = min(0.0, flat_r, float(sl_v or 0.0))
             continue
 
-        if cat == "SESSION" and "Neutralized intraday cash deposit/transfer of " in body:
+        if cat == "SESSION" and (
+            "Neutralized intraday cash deposit/transfer of " in body
+            or "Neutralized intraday cash withdrawal/transfer of " in body
+        ):
             m_cf = re.search(
-                r"Neutralized intraday cash deposit/transfer of\s*([+-]?\$[0-9,]+(?:\.[0-9]{2})?)",
+                r"Neutralized intraday cash (?:deposit|withdrawal)/transfer of\s*([+-]?\$[0-9,]+(?:\.[0-9]{2})?)",
                 body,
             )
             cf_v = _parse_log_dollar_str(m_cf.group(1)) if m_cf else None
@@ -11882,6 +12764,9 @@ def _parse_single_daily_log_for_backfill(
                 day_cash_flow = _round_cents(day_cash_flow + cf_v)
                 if cur_seg is not None:
                     cur_seg["cash_flow"] = _round_cents(cur_seg["cash_flow"] + cf_v)
+            continue
+
+        if cat == "SESSION" and "Detected broker cash-flow counter rollover " in body:
             continue
 
         if cat == "POS_CHANGE" and cur_seg is not None:
@@ -12190,7 +13075,7 @@ def _parse_single_daily_log_for_backfill(
 
 
 def scan_archived_logs_for_backfill(s_key, cfg=None, today_str=None):
-    """Scans `~/enforcer_logs/enforcer_log_YYYY-MM-DD.txt` (excluding `sanitized/`
+    """Scans `~/.pnl_enforcer/logs/enforcer_log_YYYY-MM-DD.txt` (excluding `sanitized/`
     and `>= eff_today`) for unsaved trading days belonging to `s_key`:
     - Finalizes any pending prior `account_sessions[s_key]` first (`B2`) so live
       state takes precedence and becomes immutable.
@@ -13516,6 +14401,15 @@ def load_config(log_restore=False):
                 config["weekly_warn_loss"] = _clamp_weekly_dollar(
                     config.get("weekly_warn_loss", 2000.0), 2000.0
                 )
+                if not isinstance(config.get("cf_unwrap"), dict):
+                    config["cf_unwrap"] = {}
+                else:
+                    config["cf_unwrap"] = {
+                        str(k_cf): v_cf
+                        for k_cf, v_cf in config["cf_unwrap"].items()
+                        if not _is_demo_session_key(k_cf)
+                        and isinstance(v_cf, dict)
+                    }
                 _is_existing_user_install = bool(
                     any(
                         str(config["brokers"].get(b, {}).get("app_key", "")).strip()
@@ -13677,6 +14571,10 @@ def save_config(
             cfg_copy.get("weekly_guard"),
             allow_clear_breach_keys=eff_clr_wk,
         )
+        cfg_copy["cf_unwrap"] = _merge_cf_unwrap_maps(
+            config.get("cf_unwrap") if isinstance(config, dict) else {},
+            cfg_copy.get("cf_unwrap"),
+        )
         vol_to_bake = cfg_copy["alarm_volume_pct"]
         cur_b = str(cfg_copy.get("active_broker", "")).upper()
         if cur_b in ("SCHWAB", "WEBULL"):
@@ -13730,6 +14628,9 @@ def save_config(
                     if not _is_demo_session_key(k)
                 }
             raw_json = json.dumps(disk_cfg, indent=4)
+            cfg_dir = os.path.dirname(os.path.abspath(CONFIG_PATH))
+            if cfg_dir:
+                os.makedirs(cfg_dir, exist_ok=True)
             tmp_path = f"{CONFIG_PATH}.{threading.get_ident()}.tmp"
             bak_path = CONFIG_PATH + ".bak"
             with open(tmp_path, "w", encoding="utf-8") as f:
@@ -13969,8 +14870,22 @@ def save_session_state(
             else None
         )
         new_cmp = {k: v for k, v in new_entry.items() if k not in _ephemeral_keys}
+        cf_unwrap_flushed = False
+        if ad_ref is not None and not is_demo_mode_active(ad_ref):
+            try:
+                cf_unwrap_flushed = bool(
+                    flush_adapter_cf_unwrap_to_config(
+                        ad_ref,
+                        cfg=config,
+                        save_disk=False,
+                        include_clean_refresh=True,
+                    )
+                )
+            except Exception:
+                cf_unwrap_flushed = False
         changed = (
             force_epoch_stamp
+            or cf_unwrap_flushed
             or old_cmp != new_cmp
             or config.get("session_date") != today_str
             or config.get("saved_start_equity") != start_equity
@@ -13999,12 +14914,570 @@ def save_session_state(
             save_config(config)
 
 
-def get_unanchored_cash_flow(intraday_cf):
+_CF_UNWRAP_DEBOUNCE_POLLS = 3
+_CF_UNWRAP_DEBOUNCE_SEC = 20.0
+
+
+def _merge_cf_unwrap_maps(existing_map, incoming_map):
+    """Merges two `cf_unwrap` dicts per non-DEMO account key, keeping the entry
+    with the newer `(date, ts)` so stale Pre-Flight snapshots can never clobber
+    a confirmed rollover flushed by `data_loop()` while modals were open."""
+    merged = {}
+    for src in (existing_map, incoming_map):
+        if not isinstance(src, dict):
+            continue
+        for s_k, entry in src.items():
+            if not s_k or _is_demo_session_key(s_k) or not isinstance(entry, dict):
+                continue
+            d_new = str(entry.get("date") or "")[:10]
+            try:
+                ts_new = float(entry.get("ts", 0.0) or 0.0)
+            except Exception:
+                ts_new = 0.0
+            cur = merged.get(str(s_k))
+            if cur is None:
+                merged[str(s_k)] = dict(entry)
+            else:
+                d_cur = str(cur.get("date") or "")[:10]
+                try:
+                    ts_cur = float(cur.get("ts", 0.0) or 0.0)
+                except Exception:
+                    ts_cur = 0.0
+                if (d_new, ts_new) >= (d_cur, ts_cur):
+                    merged[str(s_k)] = dict(entry)
+    return merged
+
+
+def _load_persisted_cf_unwrap_entry(broker_name, acct_id, today_str):
+    """Hydrates today's per-account cash-flow counter unwrapper state from
+    `config['cf_unwrap'][s_key]`, with upgrade-migration seeding from
+    `account_sessions[s_key]` when a non-zero `anchor_cash_flow` predates
+    `cf_unwrap` persistence."""
+    b_up = str(broker_name or "").upper()
+    if not acct_id or b_up == "DEMO":
+        return None
+    s_key = get_session_key(b_up, acct_id)
+    if not s_key:
+        return None
+    cf_map = config.get("cf_unwrap")
+    if isinstance(cf_map, dict):
+        saved = cf_map.get(s_key)
+        if (
+            isinstance(saved, dict)
+            and str(saved.get("date") or "")[:10] == str(today_str)[:10]
+        ):
+            try:
+                saved_eq = (
+                    float(saved["eq_prev"])
+                    if saved.get("eq_prev") is not None
+                    and float(saved.get("eq_prev") or 0.0) > 0.0
+                    else None
+                )
+                return {
+                    "date": str(today_str)[:10],
+                    "raw_prev": round(float(saved.get("raw_prev", 0.0) or 0.0), 2),
+                    "eq_prev": saved_eq,
+                    "persisted_eq_prev": saved_eq,
+                    "ts": float(saved.get("ts", 0.0) or 0.0),
+                    "shift": round(float(saved.get("shift", 0.0) or 0.0), 2),
+                    "last_raw_cf": round(float(saved.get("raw_prev", 0.0) or 0.0), 2),
+                    "last_raw_eq": saved_eq,
+                    "missing_polls": 0,
+                    "pending_shift_delta": 0.0,
+                    "pending_polls": 0,
+                    "pending_since": 0.0,
+                    "pending_pre_raw": 0.0,
+                    "dirty": False,
+                }
+            except Exception:
+                pass
+    # Upgrade migration: existing today session with non-zero anchor_cash_flow
+    sess_map = config.get("account_sessions")
+    if isinstance(sess_map, dict):
+        s_data = sess_map.get(s_key)
+        if (
+            isinstance(s_data, dict)
+            and str(s_data.get("session_date") or "")[:10] == str(today_str)[:10]
+        ):
+            try:
+                saved_acf = round(float(s_data.get("anchor_cash_flow", 0.0) or 0.0), 2)
+                if abs(saved_acf) >= 0.01:
+                    s_eq = float(
+                        s_data.get("last_flat_equity")
+                        or s_data.get("start_equity")
+                        or 0.0
+                    )
+                    s_ts = float(
+                        s_data.get("snapshot_epoch")
+                        or s_data.get("last_saved_epoch")
+                        or 0.0
+                    )
+                    return {
+                        "date": str(today_str)[:10],
+                        "raw_prev": saved_acf,
+                        "eq_prev": s_eq if s_eq > 0.0 else None,
+                        "persisted_eq_prev": s_eq if s_eq > 0.0 else None,
+                        "ts": s_ts,
+                        "shift": 0.0,
+                        "last_raw_cf": saved_acf,
+                        "last_raw_eq": s_eq if s_eq > 0.0 else None,
+                        "missing_polls": 0,
+                        "pending_shift_delta": 0.0,
+                        "pending_polls": 0,
+                        "pending_since": 0.0,
+                        "pending_pre_raw": 0.0,
+                        "dirty": False,
+                    }
+            except Exception:
+                pass
+    return None
+
+
+def _unwrap_broker_cash_flow(
+    adapter,
+    acct_id,
+    raw_cf,
+    raw_eq_true,
+    has_cf_reading=True,
+    now_ts=None,
+    now_mono=None,
+):
+    """Shared per-account cash-flow counter unwrapper for Schwab & Webull.
+
+    Prevents overnight broker counter rollovers (e.g. Schwab resetting prior-day
+    `cashReceipts` from +$5,000 -> $0 around ~4:30-5:00 AM ET without moving
+    `liquidationValue`) and mid-session pending-deposit settlements from
+    creating phantom realized PnL, false profit locks, or false max-loss
+    flattens — while keeping `anchor_cash_flow`, baseline revert probes, and
+    cross-account isolation 100% intact. Never writes `enforcer_config.json`
+    inside `fetch_account_data()`; sets a per-account dirty flag flushed by
+    the caller loop / `save_session_state()`."""
+    if adapter is None or not acct_id:
+        return round(float(raw_cf or 0.0), 2)
+    b_name = str(getattr(adapter, "name", "") or "").upper()
+    if b_name == "DEMO":
+        return round(float(raw_cf or 0.0), 2)
+
+    eff_ts = float(time.time() if now_ts is None else now_ts)
+    eff_mono = float(time.monotonic() if now_mono is None else now_mono)
+    try:
+        now_et_dt = _utc_to_eastern_naive(
+            datetime.fromtimestamp(eff_ts, tz=timezone.utc)
+        )
+        today_et = now_et_dt.strftime("%Y-%m-%d")
+    except Exception:
+        now_et_dt = None
+        today_et = get_today_str()
+
+    eq_val = (
+        float(raw_eq_true)
+        if (raw_eq_true is not None and float(raw_eq_true) > 0.0)
+        else None
+    )
+    raw_now = round(float(raw_cf or 0.0), 2)
+
+    state_map = getattr(adapter, "_cf_unwrap_state", None)
+    if not isinstance(state_map, dict):
+        state_map = {}
+        try:
+            adapter._cf_unwrap_state = state_map
+        except Exception:
+            return raw_now
+
+    lock_obj = getattr(adapter, "_cache_lock", None)
+    log_payload = None
+
+    def _run_step():
+        nonlocal log_payload
+        st = state_map.get(acct_id)
+        if st is None:
+            hydrated = _load_persisted_cf_unwrap_entry(b_name, acct_id, today_et)
+            if hydrated is not None:
+                st = hydrated
+                state_map[acct_id] = st
+            else:
+                init_raw = raw_now if has_cf_reading else 0.0
+                st = {
+                    "date": today_et,
+                    "raw_prev": init_raw,
+                    "eq_prev": eq_val,
+                    "persisted_eq_prev": None,
+                    "ts": eff_ts,
+                    "shift": 0.0,
+                    "last_raw_cf": init_raw,
+                    "last_raw_eq": eq_val,
+                    "missing_polls": 0,
+                    "pending_shift_delta": 0.0,
+                    "pending_polls": 0,
+                    "pending_since": 0.0,
+                    "pending_pre_raw": 0.0,
+                    "dirty": bool(abs(init_raw) >= 0.01),
+                }
+                state_map[acct_id] = st
+                return init_raw
+
+        if st.get("date") != today_et:
+            st["date"] = today_et
+
+        # Malformed zero/None equity payload: never classify or mutate shift/raw_prev
+        # on garbage data (prevents false overnight shift on broken API payloads).
+        if eq_val is None:
+            return round(float(st.get("raw_prev", 0.0) or 0.0) - float(st["shift"]), 2)
+
+        prev_ts_chk = float(st.get("ts", 0.0) or 0.0)
+        # Missing broker balance field: carry forward ONLY for a 1-poll transient
+        # glitch (<2 consecutive missing polls and <20s gap). Once omitted for >=2
+        # consecutive polls or across a restart (common on Webull after pending_deposit
+        # settles or reverses), evaluate as 0.0 via equity continuity!
+        if not has_cf_reading:
+            st["missing_polls"] = int(st.get("missing_polls", 0) or 0) + 1
+            if (
+                abs(float(st.get("raw_prev", 0.0) or 0.0)) >= 0.01
+                and st["missing_polls"] < 2
+                and (prev_ts_chk <= 0.0 or (eff_ts - prev_ts_chk) < _CF_UNWRAP_DEBOUNCE_SEC)
+            ):
+                st["last_raw_eq"] = eq_val
+                return round(float(st["raw_prev"]) - float(st["shift"]), 2)
+            raw_cur = 0.0
+        else:
+            st["missing_polls"] = 0
+            raw_cur = raw_now
+
+        # Debounce check for a recently applied shift: discard cleanly if a
+        # 1-poll counter glitch snapped right back to pre-glitch value.
+        pend_d = round(float(st.get("pending_shift_delta", 0.0) or 0.0), 2)
+        if abs(pend_d) >= 0.01:
+            pre_raw = round(float(st.get("pending_pre_raw", 0.0) or 0.0), 2)
+            if abs(raw_cur - pre_raw) < 0.01:
+                st["shift"] = round(float(st["shift"]) - pend_d, 2)
+                st["pending_shift_delta"] = 0.0
+                st["pending_polls"] = 0
+                st["pending_since"] = 0.0
+                st["pending_pre_raw"] = 0.0
+                st["raw_prev"] = raw_cur
+                st["eq_prev"] = eq_val
+                st["last_raw_eq"] = eq_val
+                st["ts"] = eff_ts
+                st["last_raw_cf"] = raw_cur
+                return round(raw_cur - float(st["shift"]), 2)
+            if abs(raw_cur - float(st["raw_prev"])) < 0.01:
+                st["pending_polls"] = int(st.get("pending_polls", 0) or 0) + 1
+                if (
+                    st["pending_polls"] >= _CF_UNWRAP_DEBOUNCE_POLLS
+                    or (eff_mono - float(st.get("pending_since", eff_mono) or eff_mono))
+                    >= _CF_UNWRAP_DEBOUNCE_SEC
+                ):
+                    st["pending_shift_delta"] = 0.0
+                    st["pending_polls"] = 0
+                    st["pending_since"] = 0.0
+                    st["pending_pre_raw"] = 0.0
+                    st["dirty"] = True
+                st["eq_prev"] = eq_val
+                st["last_raw_eq"] = eq_val
+                st["ts"] = eff_ts
+                st["last_raw_cf"] = raw_cur
+                return round(raw_cur - float(st["shift"]), 2)
+            # Counter transitioned again while pending: lock in prior step first
+            st["pending_shift_delta"] = 0.0
+            st["pending_polls"] = 0
+            st["pending_since"] = 0.0
+            st["pending_pre_raw"] = 0.0
+            st["dirty"] = True
+
+        raw_prev = round(float(st.get("raw_prev", 0.0) or 0.0), 2)
+        eq_prev = st.get("eq_prev")
+        prev_ts = float(st.get("ts", 0.0) or 0.0)
+
+        if abs(raw_cur - raw_prev) < 0.01:
+            st["eq_prev"] = eq_val
+            st["last_raw_eq"] = eq_val
+            st["ts"] = eff_ts
+            st["last_raw_cf"] = raw_cur
+            # Keep disk eq_prev fresh when equity moves meaningfully while a
+            # non-zero cash-flow counter/shift is active, preventing stale-eq
+            # misclassification after a mid-day restart across overnight rollover.
+            active_cf_mag = max(abs(raw_cur), abs(float(st.get("shift", 0.0) or 0.0)))
+            if active_cf_mag >= 0.01:
+                pers_eq = st.get("persisted_eq_prev")
+                drift_thresh = max(10.0, 0.05 * active_cf_mag)
+                if pers_eq is None or abs(eq_val - float(pers_eq)) >= drift_thresh:
+                    st["dirty"] = True
+            return round(raw_cur - float(st["shift"]), 2)
+
+        d_cf = round(raw_cur - raw_prev, 2)
+        moved_toward_zero_or_flip = (
+            abs(raw_prev) >= 0.01
+            and (
+                abs(raw_cur) < (abs(raw_prev) - 0.005)
+                or (raw_cur * raw_prev) < 0.0
+            )
+        )
+
+        if moved_toward_zero_or_flip:
+            d_eq = (
+                round(float(eq_val) - float(eq_prev), 2)
+                if (eq_prev is not None and float(eq_prev) > 0.0)
+                else None
+            )
+            cands = [("real", d_cf), ("book", 0.0)]
+            if abs(raw_cur) >= 0.01 and abs(raw_cur - d_cf) >= 0.01:
+                cands.append(("reset_new", raw_cur))
+            margin = max(2.0, 0.25 * abs(d_cf))
+            r_chosen = d_cf
+            is_ambiguous = True
+            if d_eq is not None:
+                scored = sorted(
+                    ((abs(d_eq - r_v), kind, r_v) for kind, r_v in cands),
+                    key=lambda item: item[0],
+                )
+                if len(scored) >= 2 and (scored[1][0] - scored[0][0]) >= margin:
+                    r_chosen = scored[0][2]
+                    is_ambiguous = False
+
+            if is_ambiguous:
+                prev_et_dt = None
+                if prev_ts > 0.0:
+                    try:
+                        prev_et_dt = _utc_to_eastern_naive(
+                            datetime.fromtimestamp(prev_ts, tz=timezone.utc)
+                        )
+                    except Exception:
+                        prev_et_dt = None
+                crossed_overnight = False
+                both_overnight_zero = False
+                if prev_et_dt is not None and now_et_dt is not None:
+                    now_after_430 = (now_et_dt.hour > 4) or (
+                        now_et_dt.hour == 4 and now_et_dt.minute >= 30
+                    )
+                    if prev_et_dt.date() < now_et_dt.date() and now_after_430:
+                        crossed_overnight = True
+                    elif (
+                        prev_et_dt.date() == now_et_dt.date()
+                        and prev_et_dt.hour < 4
+                        and now_after_430
+                    ):
+                        crossed_overnight = True
+                    elif (
+                        prev_et_dt.date() == now_et_dt.date()
+                        and 0 <= prev_et_dt.hour < 7
+                        and 0 <= now_et_dt.hour < 7
+                        and abs(raw_cur) < 0.01
+                    ):
+                        both_overnight_zero = True
+                if crossed_overnight or both_overnight_zero:
+                    r_chosen = raw_cur
+                else:
+                    r_chosen = d_cf
+                    eq_d_s = format_dollar(d_eq) if d_eq is not None else "N/A"
+                    log_payload = (
+                        "GUARDRAIL",
+                        f"Ambiguous broker cash-flow counter change "
+                        f"({format_dollar(raw_prev)} -> {format_dollar(raw_cur)}, "
+                        f"equity delta {eq_d_s}) — retaining legacy cash-flow calculation.",
+                    )
+
+            shift_step = round(d_cf - r_chosen, 2)
+            if abs(shift_step) >= 0.01:
+                st["shift"] = round(float(st["shift"]) + shift_step, 2)
+                is_restart_gap = bool(
+                    prev_ts > 0.0 and (eff_ts - prev_ts) >= _CF_UNWRAP_DEBOUNCE_SEC
+                )
+                if is_restart_gap:
+                    st["pending_shift_delta"] = 0.0
+                    st["pending_polls"] = 0
+                    st["pending_since"] = 0.0
+                    st["pending_pre_raw"] = 0.0
+                    st["dirty"] = True
+                else:
+                    st["pending_shift_delta"] = shift_step
+                    st["pending_polls"] = 1
+                    st["pending_since"] = eff_mono
+                    st["pending_pre_raw"] = raw_prev
+                eq_d_s = format_dollar(d_eq) if d_eq is not None else "N/A"
+                log_payload = (
+                    "SESSION",
+                    f"Detected broker cash-flow counter rollover "
+                    f"({format_dollar(raw_prev)} -> {format_dollar(raw_cur)}, "
+                    f"equity delta {eq_d_s}) — preserved effective cash-flow baseline.",
+                )
+            else:
+                st["dirty"] = True
+        else:
+            st["dirty"] = True
+
+        st["raw_prev"] = raw_cur
+        st["eq_prev"] = eq_val
+        st["last_raw_eq"] = eq_val
+        st["ts"] = eff_ts
+        st["last_raw_cf"] = raw_cur
+        return round(raw_cur - float(st["shift"]), 2)
+
+    if lock_obj is not None:
+        with lock_obj:
+            eff_cf = _run_step()
+    else:
+        eff_cf = _run_step()
+
+    if log_payload is not None:
+        log_event(log_payload[0], log_payload[1])
+    return eff_cf
+
+
+def _reset_adapter_cf_unwrap(adapter, acct_id=None):
+    """Zeroes `shift` and re-seeds `raw_prev` / `eq_prev` on `adapter` (for
+    manual Force Re-Anchor Baseline, midnight session roll, or fresh daily
+    anchor). Returns the prior `shift` value so baseline-archive callers can
+    rebase `orig_anchor_cash_flow` cleanly."""
+    if adapter is None:
+        return 0.0
+    b_name = str(getattr(adapter, "name", "") or "").upper()
+    if b_name == "DEMO":
+        return 0.0
+    target_acct = acct_id if acct_id is not None else getattr(adapter, "account_id", None)
+    if not target_acct:
+        return 0.0
+    state_map = getattr(adapter, "_cf_unwrap_state", None)
+    if not isinstance(state_map, dict):
+        return 0.0
+    lock_obj = getattr(adapter, "_cache_lock", None)
+
+    def _do_reset():
+        st = state_map.get(target_acct)
+        if not isinstance(st, dict):
+            return 0.0
+        old_shift = round(float(st.get("shift", 0.0) or 0.0), 2)
+        raw_cf_seed = round(float(st.get("last_raw_cf", st.get("raw_prev", 0.0)) or 0.0), 2)
+        raw_eq_seed = st.get("last_raw_eq")
+        if raw_eq_seed is None:
+            raw_eq_seed = st.get("eq_prev")
+        if raw_eq_seed is None and hasattr(adapter, "_last_unrounded_true_live_eq"):
+            eq_m = getattr(adapter, "_last_unrounded_true_live_eq", {})
+            if isinstance(eq_m, dict) and eq_m.get(target_acct) is not None:
+                raw_eq_seed = float(eq_m[target_acct])
+        st["date"] = get_today_str()
+        st["raw_prev"] = raw_cf_seed
+        st["eq_prev"] = raw_eq_seed
+        st["ts"] = time.time()
+        st["shift"] = 0.0
+        st["missing_polls"] = 0
+        st["pending_shift_delta"] = 0.0
+        st["pending_polls"] = 0
+        st["pending_since"] = 0.0
+        st["pending_pre_raw"] = 0.0
+        st["dirty"] = True
+        icf_map = getattr(adapter, "_last_intraday_cash_flow", None)
+        if isinstance(icf_map, dict):
+            icf_map[target_acct] = raw_cf_seed
+        return old_shift
+
+    if lock_obj is not None:
+        with lock_obj:
+            return _do_reset()
+    return _do_reset()
+
+
+def flush_adapter_cf_unwrap_to_config(
+    adapter, cfg=None, save_disk=False, include_clean_refresh=False
+):
+    """Persists confirmed dirty per-account `cf_unwrap` entries from `adapter`
+    into `cfg['cf_unwrap'][s_key]` outside `fetch_account_data()`. Unconfirmed
+    debouncing shifts remain in memory until confirmed. When
+    `include_clean_refresh=True` (e.g. `save_session_state()`), also refreshes
+    `eq_prev` and `ts` for confirmed entries holding a non-zero counter/shift."""
+    if adapter is None:
+        return False
+    b_name = str(getattr(adapter, "name", "") or "").upper()
+    if b_name == "DEMO":
+        return False
+    state_map = getattr(adapter, "_cf_unwrap_state", None)
+    if not isinstance(state_map, dict) or not state_map:
+        return False
+    target_cfg = config if cfg is None else cfg
+    lock_obj = getattr(adapter, "_cache_lock", None)
+    snapshots = []
+
+    def _collect():
+        for a_id, st in list(state_map.items()):
+            if not isinstance(st, dict):
+                continue
+            if abs(float(st.get("pending_shift_delta", 0.0) or 0.0)) >= 0.01:
+                continue
+            is_dirty = bool(st.get("dirty"))
+            has_active_cf = bool(
+                abs(float(st.get("raw_prev", 0.0) or 0.0)) >= 0.01
+                or abs(float(st.get("shift", 0.0) or 0.0)) >= 0.01
+            )
+            if not is_dirty and not (include_clean_refresh and has_active_cf):
+                continue
+            s_key = get_session_key(b_name, a_id)
+            if not s_key:
+                continue
+            snapshots.append(
+                (
+                    a_id,
+                    s_key,
+                    {
+                        "date": str(st.get("date") or get_today_str())[:10],
+                        "raw_prev": round(float(st.get("raw_prev", 0.0) or 0.0), 2),
+                        "eq_prev": (
+                            round(float(st["eq_prev"]), 2)
+                            if st.get("eq_prev") is not None
+                            and float(st.get("eq_prev") or 0.0) > 0.0
+                            else None
+                        ),
+                        "ts": round(float(st.get("ts", 0.0) or 0.0), 2),
+                        "shift": round(float(st.get("shift", 0.0) or 0.0), 2),
+                    },
+                )
+            )
+
+    if lock_obj is not None:
+        with lock_obj:
+            _collect()
+    else:
+        _collect()
+
+    if not snapshots:
+        return False
+
+    wrote_any = False
+    with _config_io_lock:
+        if "cf_unwrap" not in target_cfg or not isinstance(target_cfg["cf_unwrap"], dict):
+            target_cfg["cf_unwrap"] = {}
+        for _a_id, s_key, entry in snapshots:
+            if target_cfg["cf_unwrap"].get(s_key) != entry:
+                target_cfg["cf_unwrap"][s_key] = entry
+                wrote_any = True
+        if save_disk and wrote_any:
+            save_config(target_cfg)
+
+    def _clear_dirty():
+        for a_id, _s_key, entry in snapshots:
+            st = state_map.get(a_id)
+            if isinstance(st, dict):
+                if (
+                    round(float(st.get("raw_prev", 0.0) or 0.0), 2) == entry["raw_prev"]
+                    and round(float(st.get("shift", 0.0) or 0.0), 2) == entry["shift"]
+                    and abs(float(st.get("pending_shift_delta", 0.0) or 0.0)) < 0.01
+                ):
+                    st["persisted_eq_prev"] = entry["eq_prev"]
+                    st["dirty"] = False
+
+    if lock_obj is not None:
+        with lock_obj:
+            _clear_dirty()
+    else:
+        _clear_dirty()
+    return wrote_any
+
+
+def get_unanchored_cash_flow(intraday_cf, log=True):
     """Returns the net intraday cash deposit/transfer that has occurred SINCE
     `start_equity` was anchored today (`intraday_cf - anchor_cash_flow`).
     Subtracting this from raw liquidationValue prevents mid-session cash
     deposits from inflating Realized/Net PnL while preserving the user's
-    morning baseline unless they explicitly Re-Zero Baseline."""
+    morning baseline unless they explicitly Re-Zero Baseline.
+    Pass `log=False` for speculative/transactional probes (e.g. baseline revert)."""
     global _last_logged_unanchored_cash_flow
     if (
         force_reanchor
@@ -14016,9 +15489,10 @@ def get_unanchored_cash_flow(intraday_cf):
         float(intraday_cf or 0.0) - float(anchor_cash_flow or 0.0), 2
     )
     if abs(unanchored) < 0.01:
-        _last_logged_unanchored_cash_flow = 0.0
+        if log:
+            _last_logged_unanchored_cash_flow = 0.0
         return 0.0
-    if abs(unanchored - _last_logged_unanchored_cash_flow) >= 0.01:
+    if log and abs(unanchored - _last_logged_unanchored_cash_flow) >= 0.01:
         _last_logged_unanchored_cash_flow = unanchored
         cf_kind = "deposit" if unanchored >= 0.0 else "withdrawal"
         log_event(
@@ -14989,17 +16463,890 @@ def compute_book_confirmed_price(
 # ==========================================
 # 4. DUAL-BROKER ADAPTER ENGINE (SCHWAB & WEBULL)
 # ==========================================
+_schwab_inproc_locks = {}
+_schwab_inproc_locks_guard = threading.Lock()
+_schwab_lock_tls = threading.local()
+_schwab_coord_warn_ts = {}
+_schwab_coord_warn_guard = threading.Lock()
+
+
+def _log_schwab_token_coord_warn_throttled(key, message, min_interval_sec=30.0):
+    now_m = time.monotonic()
+    with _schwab_coord_warn_guard:
+        prev_m = float(_schwab_coord_warn_ts.get(key, -1e9))
+        if (now_m - prev_m) < float(min_interval_sec):
+            return
+        _schwab_coord_warn_ts[key] = now_m
+    log_event("WARN", message)
+
+
+@contextlib.contextmanager
+def _schwab_token_file_lock(token_path=None, timeout_sec=10.0):
+    """Cross-process + intra-process re-entrant lock on `<schwab_token_path>.lock`:
+    - Opens via `os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)`.
+    - Explicitly `os.lseek(fd, 0, os.SEEK_SET)` before locking and unlocking 1 byte
+      via `msvcrt.locking` on Windows (`fcntl.flock` on POSIX).
+    - Bounded retry timeout across both in-process `RLock` and OS byte lock.
+    - NEVER unlinks the `.lock` file."""
+    eff_tok = os.path.abspath(token_path if token_path else SCHWAB_TOKEN_PATH)
+    lock_path = f"{eff_tok}.lock"
+    norm_key = os.path.normcase(lock_path)
+    held_map = getattr(_schwab_lock_tls, "held", None)
+    if held_map is None:
+        held_map = {}
+        _schwab_lock_tls.held = held_map
+    cur_depth = int(held_map.get(norm_key, 0) or 0)
+    if cur_depth > 0:
+        held_map[norm_key] = cur_depth + 1
+        try:
+            yield lock_path
+        finally:
+            nxt_d = int(held_map.get(norm_key, 1)) - 1
+            if nxt_d <= 0:
+                held_map.pop(norm_key, None)
+            else:
+                held_map[norm_key] = nxt_d
+        return
+
+    t_max = max(0.0, float(timeout_sec if timeout_sec is not None else 10.0))
+    deadline = time.monotonic() + t_max
+    with _schwab_inproc_locks_guard:
+        inproc_lk = _schwab_inproc_locks.get(norm_key)
+        if inproc_lk is None:
+            inproc_lk = threading.RLock()
+            _schwab_inproc_locks[norm_key] = inproc_lk
+
+    rem_inproc = deadline - time.monotonic()
+    if rem_inproc > 0.0:
+        got_inproc = inproc_lk.acquire(blocking=True, timeout=rem_inproc)
+    else:
+        got_inproc = inproc_lk.acquire(blocking=False)
+    if not got_inproc:
+        raise TimeoutError(
+            f"Timed out waiting for in-process Schwab token lock ({t_max:.2f}s)"
+        )
+
+    fd = None
+    os_locked = False
+    try:
+        parent_d = os.path.dirname(lock_path)
+        if parent_d:
+            os.makedirs(parent_d, exist_ok=True)
+        while True:
+            try:
+                if fd is None:
+                    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+                if os.name == "nt":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os_locked = True
+                break
+            except OSError as lk_err:
+                lk_no = getattr(lk_err, "errno", None)
+                win_no = getattr(lk_err, "winerror", None)
+                is_contended = (
+                    isinstance(lk_err, (PermissionError, BlockingIOError))
+                    or lk_no
+                    in (
+                        errno.EACCES,
+                        errno.EAGAIN,
+                        getattr(errno, "EDEADLK", 36),
+                        13,
+                        33,
+                        36,
+                    )
+                    or win_no in (5, 32, 33)
+                )
+                if not is_contended:
+                    raise
+                rem_s = deadline - time.monotonic()
+                if rem_s <= 0.0:
+                    raise TimeoutError(
+                        f"Timed out waiting for Schwab token file lock ({t_max:.2f}s)"
+                    ) from lk_err
+                time.sleep(min(0.025, max(0.002, rem_s)))
+        held_map[norm_key] = 1
+        yield lock_path
+    finally:
+        held_map.pop(norm_key, None)
+        if fd is not None:
+            if os_locked:
+                try:
+                    if os.name == "nt":
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        inproc_lk.release()
+
+
+def _stat_schwab_token_sig(token_path):
+    try:
+        st = os.stat(token_path)
+        return (
+            int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))),
+            int(st.st_size),
+        )
+    except OSError:
+        return None
+
+
+def _read_schwab_token_bytes_short(token_path, retries=3):
+    """Short unlocked byte read that closes the Windows file handle immediately
+    before JSON parsing so concurrent atomic `os.replace` writers never collide."""
+    max_att = max(1, int(retries))
+    for att in range(max_att):
+        try:
+            with open(token_path, "rb") as rf:
+                raw_b = rf.read()
+            return raw_b
+        except PermissionError:
+            if att + 1 < max_att:
+                time.sleep(0.015 * (att + 1))
+            else:
+                raise
+    return b""
+
+
+def _read_schwab_token_dict_and_sig(token_path):
+    raw_b = _read_schwab_token_bytes_short(token_path, retries=3)
+    sig = _stat_schwab_token_sig(token_path)
+    data = json.loads(raw_b.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Schwab token root is not a JSON object")
+    return data, sig
+
+
+def _write_schwab_token_file_atomic(
+    token_path, payload_dict, lock_timeout_sec=1.5
+):
+    """Writes `payload_dict` atomically to `token_path` (`tmp` + `os.fsync` +
+    `os.replace` with Windows `PermissionError` retry) while holding `.lock`."""
+    eff_tok = os.path.abspath(token_path if token_path else SCHWAB_TOKEN_PATH)
+    raw_bytes = json.dumps(payload_dict).encode("utf-8")
+
+    def _do_atomic_replace():
+        parent_d = os.path.dirname(eff_tok)
+        if parent_d:
+            os.makedirs(parent_d, exist_ok=True)
+        tmp_p = f"{eff_tok}.{os.getpid()}.{threading.get_ident()}.tmp"
+        tmp_fd = os.open(tmp_p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(tmp_fd, "wb") as wf:
+                wf.write(raw_bytes)
+                wf.flush()
+                os.fsync(wf.fileno())
+            retry_delays = (0.015, 0.03, 0.05, 0.08, 0.12, 0.16, 0.20, 0.25)
+            for idx_r in range(len(retry_delays) + 1):
+                try:
+                    os.replace(tmp_p, eff_tok)
+                    break
+                except PermissionError:
+                    if idx_r < len(retry_delays):
+                        time.sleep(retry_delays[idx_r])
+                    else:
+                        raise
+        except Exception:
+            try:
+                if os.path.exists(tmp_p):
+                    os.remove(tmp_p)
+            except OSError:
+                pass
+            raise
+        return _stat_schwab_token_sig(eff_tok)
+
+    skip_wait = bool(getattr(_schwab_lock_tls, "skip_lock_wait", False))
+    eff_timeout = 0.0 if skip_wait else lock_timeout_sec
+    try:
+        with _schwab_token_file_lock(eff_tok, timeout_sec=eff_timeout):
+            return _do_atomic_replace()
+    except (TimeoutError, OSError):
+        if not skip_wait:
+            _log_schwab_token_coord_warn_throttled(
+                "write_lock_timeout",
+                "Schwab token lock busy during token write; completed atomic replace fallback.",
+            )
+        return _do_atomic_replace()
+
+
+def _coerce_finite_ts(val):
+    """Defensively coerces a timestamp field to `(has_value_bool, float_val)` so
+    `None`, booleans, `NaN`, or malformed strings never raise `TypeError` in
+    freshness comparisons."""
+    if val is None or isinstance(val, bool):
+        return False, 0.0
+    try:
+        fv = float(val)
+        if math.isfinite(fv):
+            return True, fv
+    except (TypeError, ValueError):
+        pass
+    return False, 0.0
+
+
+def _normalize_schwab_inner_token_dict(inner_tok):
+    """Normalizes a copy of an inner OAuth2 token dict so float `expires_at`
+    values written by external tools satisfy `authlib`'s `isinstance(expires_at, int)`."""
+    out = dict(inner_tok)
+    has_e, e_val = _coerce_finite_ts(out.get("expires_at"))
+    if has_e:
+        out["expires_at"] = int(e_val)
+    return out
+
+
+def _decide_schwab_token_sync_action(
+    disk_outer,
+    mem_created_raw,
+    mem_token_dict,
+    force_on_401=False,
+    used_access_token=None,
+):
+    """Orders disk vs. memory Schwab tokens strictly by `(creation_timestamp, expires_at)`
+    with defensive numeric coercion (zero raw `None` tuple comparisons).
+    Returns `'adopt_disk'`, `'rewrite_disk'`, or `'equal'`."""
+    if not isinstance(disk_outer, dict):
+        raise ValueError("Schwab token file root is not a dict")
+    disk_tok = disk_outer.get("token")
+    if not isinstance(disk_tok, dict):
+        raise ValueError("Schwab token file missing 'token' object")
+    disk_acc = str(disk_tok.get("access_token") or "").strip()
+    if not disk_acc:
+        raise ValueError("Schwab token file has empty 'access_token'")
+
+    d_hc, d_c = _coerce_finite_ts(disk_outer.get("creation_timestamp"))
+    d_he, d_e_raw = _coerce_finite_ts(disk_tok.get("expires_at"))
+    d_ei = int(d_e_raw) if d_he else 0
+    m_hc, m_c = _coerce_finite_ts(mem_created_raw)
+    mem_tok = mem_token_dict if isinstance(mem_token_dict, dict) else {}
+    m_he, m_e_raw = _coerce_finite_ts(mem_tok.get("expires_at"))
+    m_ei = int(m_e_raw) if m_he else 0
+    mem_acc = str(mem_tok.get("access_token") or "").strip()
+    disk_rt = str(disk_tok.get("refresh_token") or "").strip()
+    mem_rt = str(mem_tok.get("refresh_token") or "").strip()
+
+    if force_on_401:
+        if disk_acc == str(used_access_token or "").strip():
+            return "equal"
+        if d_hc and m_hc and d_c < m_c:
+            return "equal"
+        same_or_unranked_c = not (d_hc and m_hc and d_c > m_c)
+        if same_or_unranked_c:
+            if d_he and m_he and d_ei < m_ei:
+                return "equal"
+            if m_he and (not d_he) and not (d_hc and not m_hc):
+                return "equal"
+        return "adopt_disk"
+
+    if (
+        disk_acc
+        and disk_acc == mem_acc
+        and disk_rt == mem_rt
+        and not (d_hc and not m_hc)
+    ):
+        return "equal"
+
+    if d_hc and m_hc:
+        if d_c > m_c:
+            return "adopt_disk"
+        if d_c < m_c:
+            return "rewrite_disk"
+    elif d_hc and not m_hc:
+        return "adopt_disk"
+    elif m_hc and not d_hc:
+        return "rewrite_disk"
+
+    if d_he and m_he:
+        if d_ei > m_ei:
+            return "adopt_disk"
+        if d_ei < m_ei:
+            return "rewrite_disk"
+    elif d_he and not m_he:
+        return "adopt_disk"
+    elif m_he and not d_he:
+        return "rewrite_disk"
+
+    if (not mem_acc) and disk_acc:
+        return "adopt_disk"
+    return "equal"
+
+
+def _is_oauth_token_expired(tok_obj, leeway_sec=300):
+    """Checks token expiry matching upstream `authlib` (`None` -> treated as active),
+    while also handling float `expires_at` values cleanly."""
+    if not isinstance(tok_obj, dict):
+        return False
+    if hasattr(tok_obj, "is_expired") and callable(tok_obj.is_expired):
+        try:
+            res = tok_obj.is_expired(leeway=leeway_sec)
+            if res is not None:
+                return bool(res)
+        except Exception:
+            pass
+    has_e, e_val = _coerce_finite_ts(tok_obj.get("expires_at"))
+    if not has_e:
+        return False
+    lw_ok, lw_val = _coerce_finite_ts(leeway_sec)
+    eff_lw = lw_val if lw_ok else 300.0
+    return (e_val - eff_lw) < time.time()
+
+
+def _is_request_kwargs_replayable(req_kwargs):
+    """Returns True only when HTTP request kwargs contain no one-shot streaming
+    body iterator or open file upload objects, making a single 401 retry safe."""
+    if not isinstance(req_kwargs, dict):
+        return True
+    if req_kwargs.get("files") is not None:
+        return False
+    content = req_kwargs.get("content")
+    if content is not None and not isinstance(
+        content, (bytes, bytearray, str)
+    ):
+        return False
+    data = req_kwargs.get("data")
+    if data is not None and not isinstance(
+        data, (dict, list, tuple, bytes, bytearray, str)
+    ):
+        return False
+    return True
+
+
+def _extract_client_schwab_token_snapshot(client, token_path=None):
+    """Captures `(access_token, refresh_token, has_c, c_val, has_e, e_val)` from
+    a loaded Schwab client (falling back to disk) for compare-and-delete safety."""
+    sess = getattr(client, "session", None)
+    t_meta = getattr(client, "token_metadata", None)
+    tok = getattr(sess, "token", None)
+    if not isinstance(tok, dict) and t_meta is not None:
+        tok = getattr(t_meta, "token", None)
+    created_raw = getattr(t_meta, "creation_timestamp", None)
+    if isinstance(tok, dict) and tok.get("access_token"):
+        hc, cv = _coerce_finite_ts(created_raw)
+        he, ev = _coerce_finite_ts(tok.get("expires_at"))
+        return (
+            str(tok.get("access_token") or "").strip(),
+            str(tok.get("refresh_token") or "").strip(),
+            hc,
+            cv,
+            he,
+            ev,
+        )
+    if token_path and os.path.isfile(token_path):
+        try:
+            d_obj, _ = _read_schwab_token_dict_and_sig(token_path)
+            d_tok = d_obj.get("token") if isinstance(d_obj.get("token"), dict) else {}
+            if d_tok.get("access_token"):
+                hc, cv = _coerce_finite_ts(d_obj.get("creation_timestamp"))
+                he, ev = _coerce_finite_ts(d_tok.get("expires_at"))
+                return (
+                    str(d_tok.get("access_token") or "").strip(),
+                    str(d_tok.get("refresh_token") or "").strip(),
+                    hc,
+                    cv,
+                    he,
+                    ev,
+                )
+        except Exception:
+            pass
+    return None
+
+
+def _compare_or_delete_rejected_schwab_token(
+    token_path, failed_snapshot, lock_timeout_sec=2.0
+):
+    """Under `.lock`, compares disk `schwab_token.json` against `failed_snapshot`:
+    - If PnL Journal already wrote a newer/different valid token on disk, preserves
+      the file and returns `'changed_on_disk'` so caller can rebuild and retry once.
+    - Otherwise deletes `token_path` (NEVER unlinking `.lock`) and returns `'deleted'`."""
+    eff_tok = os.path.abspath(token_path if token_path else SCHWAB_TOKEN_PATH)
+    try:
+        with _schwab_token_file_lock(eff_tok, timeout_sec=lock_timeout_sec):
+            if not os.path.exists(eff_tok):
+                return "missing"
+            if failed_snapshot is not None:
+                try:
+                    d_obj, _ = _read_schwab_token_dict_and_sig(eff_tok)
+                    d_tok = (
+                        d_obj.get("token")
+                        if isinstance(d_obj.get("token"), dict)
+                        else {}
+                    )
+                    d_acc = str(d_tok.get("access_token") or "").strip()
+                    d_ref = str(d_tok.get("refresh_token") or "").strip()
+                    d_hc, d_c = _coerce_finite_ts(
+                        d_obj.get("creation_timestamp")
+                    )
+                    d_he, d_e_raw = _coerce_finite_ts(d_tok.get("expires_at"))
+                    f_acc, f_ref, f_hc, f_c, f_he, f_e_raw = failed_snapshot
+                    d_ei = int(d_e_raw) if d_he else 0
+                    f_ei = int(f_e_raw) if f_he else 0
+                    if d_acc and (
+                        d_acc != f_acc
+                        or d_ref != f_ref
+                        or (d_hc and (not f_hc or d_c > f_c))
+                        or (d_he and (not f_he or d_ei > f_ei))
+                    ):
+                        not_older_c = not (d_hc and f_hc and d_c < f_c)
+                        not_older_e = not (
+                            not (d_hc and f_hc and d_c > f_c)
+                            and d_he
+                            and f_he
+                            and d_ei < f_ei
+                        )
+                        if not_older_c and not_older_e:
+                            return "changed_on_disk"
+                except Exception:
+                    pass
+            for att_rm in range(4):
+                try:
+                    if os.path.exists(eff_tok):
+                        os.remove(eff_tok)
+                    return "deleted"
+                except PermissionError:
+                    if att_rm < 3:
+                        time.sleep(0.03 * (att_rm + 1))
+                    else:
+                        return "busy"
+    except TimeoutError:
+        if failed_snapshot is not None:
+            return "busy"
+        try:
+            if os.path.exists(eff_tok):
+                os.remove(eff_tok)
+                return "deleted"
+        except OSError:
+            pass
+    except OSError:
+        pass
+    return "busy"
+
+
+def _delete_schwab_token_under_lock(token_path=None, lock_timeout_sec=2.0):
+    """Deletes `schwab_token.json` under `.lock` (for explicit user token renew)
+    while NEVER unlinking `<schwab_token_path>.lock`."""
+    return _compare_or_delete_rejected_schwab_token(
+        token_path or SCHWAB_TOKEN_PATH,
+        failed_snapshot=None,
+        lock_timeout_sec=lock_timeout_sec,
+    )
+
+
+def _attach_coordinated_schwab_token_hooks(
+    client, token_path, initial_sig=None
+):
+    """Retrofits a `schwab-py` `Client` in-place (one unified path for production
+    and test mocks):
+    1. Replaces `client.token_metadata.unwrapped_token_write_func` with atomic
+       `.lock`-coordinated writes (`tmp` + `fsync` + `os.replace`).
+    2. Wraps `client.session` (`OAuth2Client`) via duck-typing to hot-adopt
+       fresher disk tokens on `(st_mtime_ns, st_size)` change (`0.25s` try-lock),
+       coordinate `/v1/oauth/token` expiry refreshes (`8.0s` lock with flatten-safe
+       unlocked fallback), and retry once on HTTP `401` if an external process
+       rotated `schwab_token.json`."""
+    if client is None:
+        return client
+    eff_tok = os.path.abspath(token_path if token_path else SCHWAB_TOKEN_PATH)
+    coord_state = {
+        "last_sig": (
+            initial_sig
+            if initial_sig is not None
+            else _stat_schwab_token_sig(eff_tok)
+        ),
+        "last_logged_adopted_tok": "",
+    }
+
+    t_meta = getattr(client, "token_metadata", None)
+    if t_meta is not None and hasattr(t_meta, "unwrapped_token_write_func"):
+        def _coordinated_unwrapped_writer(wrapped_payload, *_a, **_kw):
+            try:
+                new_sig = _write_schwab_token_file_atomic(eff_tok, wrapped_payload)
+                if new_sig is not None:
+                    coord_state["last_sig"] = new_sig
+            except Exception as w_exc:
+                if isinstance(wrapped_payload, dict) and isinstance(
+                    wrapped_payload.get("token"), dict
+                ):
+                    try:
+                        t_meta.token = dict(wrapped_payload["token"])
+                    except Exception:
+                        pass
+                _log_schwab_token_coord_warn_throttled(
+                    "refresh_disk_write_err",
+                    f"Schwab token disk persistence failed after in-memory refresh ({type(w_exc).__name__}); continuing active request with refreshed session token.",
+                )
+
+        t_meta.unwrapped_token_write_func = _coordinated_unwrapped_writer
+
+    sess = getattr(client, "session", None)
+    if sess is None or getattr(sess, "_enforcer_token_coord_attached", False):
+        return client
+    if not (
+        hasattr(sess, "request")
+        and callable(sess.request)
+        and hasattr(sess, "ensure_active_token")
+        and callable(sess.ensure_active_token)
+        and hasattr(sess, "refresh_token")
+        and callable(sess.refresh_token)
+        and hasattr(sess, "token")
+    ):
+        return client
+
+    orig_request = sess.request
+    orig_ensure_active = sess.ensure_active_token
+    orig_refresh_token = sess.refresh_token
+
+    default_auth_sentinel = None
+    has_default_auth_sentinel = False
+    try:
+        req_sig = inspect.signature(orig_request)
+        if "auth" in req_sig.parameters:
+            p_def = req_sig.parameters["auth"].default
+            if p_def is not inspect.Parameter.empty:
+                default_auth_sentinel = p_def
+                has_default_auth_sentinel = True
+    except Exception:
+        pass
+
+    def _is_default_bearer_auth(auth_arg):
+        if has_default_auth_sentinel and auth_arg is default_auth_sentinel:
+            return True
+        return type(auth_arg).__name__ == "UseClientDefault"
+
+    def _sync_schwab_token_from_disk_locked(
+        force_on_401=False, used_access_token=None
+    ):
+        """Must be called while holding `_schwab_token_file_lock(eff_tok)`.
+        Returns True strictly when a different/fresher token was adopted into
+        `sess.token` from disk."""
+        if not os.path.isfile(eff_tok):
+            coord_state["last_sig"] = None
+            return False
+        disk_outer, disk_sig = _read_schwab_token_dict_and_sig(eff_tok)
+        cur_t_meta = getattr(client, "token_metadata", None)
+        mem_created = (
+            getattr(cur_t_meta, "creation_timestamp", None)
+            if cur_t_meta is not None
+            else None
+        )
+        mem_tok = sess.token if isinstance(sess.token, dict) else {}
+        action = _decide_schwab_token_sync_action(
+            disk_outer,
+            mem_created,
+            mem_tok,
+            force_on_401=force_on_401,
+            used_access_token=used_access_token,
+        )
+        if action == "adopt_disk":
+            norm_inner = _normalize_schwab_inner_token_dict(disk_outer["token"])
+            sess.token = dict(norm_inner)
+            d_hc, d_c = _coerce_finite_ts(disk_outer.get("creation_timestamp"))
+            if cur_t_meta is not None:
+                cur_t_meta.token = dict(norm_inner)
+                if d_hc:
+                    cur_t_meta.creation_timestamp = (
+                        int(d_c) if float(d_c).is_integer() else d_c
+                    )
+            try:
+                from schwab.debug import register_redactions
+
+                register_redactions(norm_inner)
+            except Exception:
+                pass
+            if disk_sig is not None:
+                coord_state["last_sig"] = disk_sig
+            new_acc = str(norm_inner.get("access_token") or "")
+            if new_acc and coord_state["last_logged_adopted_tok"] != new_acc:
+                coord_state["last_logged_adopted_tok"] = new_acc
+                log_event(
+                    "SESSION",
+                    "Adopted fresher Schwab token from disk (external refresh detected).",
+                )
+            return True
+        if action == "rewrite_disk" and isinstance(mem_tok, dict) and mem_tok.get("access_token"):
+            if cur_t_meta is not None and hasattr(
+                cur_t_meta, "wrap_token_in_metadata"
+            ):
+                wrapped_mem = cur_t_meta.wrap_token_in_metadata(dict(mem_tok))
+            else:
+                wrapped_mem = {
+                    "creation_timestamp": (
+                        int(mem_created)
+                        if isinstance(mem_created, (int, float))
+                        else int(time.time())
+                    ),
+                    "token": dict(mem_tok),
+                }
+            try:
+                new_sig = _write_schwab_token_file_atomic(eff_tok, wrapped_mem)
+                if new_sig is not None:
+                    coord_state["last_sig"] = new_sig
+            except OSError:
+                pass
+            return False
+        if disk_sig is not None:
+            coord_state["last_sig"] = disk_sig
+        return False
+
+    def _coordinated_refresh_token(
+        url=None, refresh_token=None, *r_args, **r_kwargs
+    ):
+        lw = getattr(sess, "leeway", 300)
+        skip_already = bool(getattr(_schwab_lock_tls, "skip_lock_wait", False))
+        eff_wait = 0.0 if skip_already else 8.0
+        try:
+            with _schwab_token_file_lock(eff_tok, timeout_sec=eff_wait):
+                try:
+                    _sync_schwab_token_from_disk_locked()
+                except Exception as sync_exc:
+                    _log_schwab_token_coord_warn_throttled(
+                        "refresh_disk_sync_err",
+                        f"Schwab token disk sync warning before refresh ({type(sync_exc).__name__}); continuing with in-memory token.",
+                    )
+                cur_tok = sess.token if isinstance(sess.token, dict) else {}
+                if cur_tok.get("access_token") and not _is_oauth_token_expired(
+                    sess.token, leeway_sec=lw
+                ):
+                    return sess.token
+                latest_rt = cur_tok.get("refresh_token") or refresh_token
+                return orig_refresh_token(
+                    url,
+                    refresh_token=latest_rt,
+                    *r_args,
+                    **r_kwargs,
+                )
+        except (TimeoutError, OSError):
+            if not skip_already:
+                _log_schwab_token_coord_warn_throttled(
+                    "refresh_lock_timeout",
+                    "Schwab token lock busy >8.0s during expiry refresh; falling back to direct refresh to protect execution.",
+                )
+            prev_skip = bool(getattr(_schwab_lock_tls, "skip_lock_wait", False))
+            _schwab_lock_tls.skip_lock_wait = True
+            try:
+                cur_tok = sess.token if isinstance(sess.token, dict) else {}
+                latest_rt = cur_tok.get("refresh_token") or refresh_token
+                return orig_refresh_token(
+                    url,
+                    refresh_token=latest_rt,
+                    *r_args,
+                    **r_kwargs,
+                )
+            finally:
+                _schwab_lock_tls.skip_lock_wait = prev_skip
+
+    def _coordinated_ensure_active_token(token=None):
+        lw = getattr(sess, "leeway", 300)
+        chk_tok = sess.token if token is None else token
+        if not _is_oauth_token_expired(chk_tok, leeway_sec=lw):
+            return True
+        try:
+            with _schwab_token_file_lock(eff_tok, timeout_sec=8.0):
+                if not _is_oauth_token_expired(sess.token, leeway_sec=lw):
+                    return True
+                try:
+                    _sync_schwab_token_from_disk_locked()
+                except Exception as sync_exc:
+                    _log_schwab_token_coord_warn_throttled(
+                        "ensure_disk_sync_err",
+                        f"Schwab token disk sync warning on expiry check ({type(sync_exc).__name__}); continuing with refresh.",
+                    )
+                if not _is_oauth_token_expired(sess.token, leeway_sec=lw):
+                    return True
+                cur_tok = sess.token if isinstance(sess.token, dict) else {}
+                rt_val = cur_tok.get("refresh_token")
+                meta_d = getattr(sess, "metadata", None)
+                tok_url = (
+                    meta_d.get("token_endpoint")
+                    if isinstance(meta_d, dict)
+                    else None
+                )
+                if rt_val and tok_url:
+                    orig_refresh_token(tok_url, refresh_token=rt_val)
+                    return True
+                return orig_ensure_active(sess.token)
+        except (TimeoutError, OSError):
+            _log_schwab_token_coord_warn_throttled(
+                "ensure_lock_timeout",
+                "Schwab token lock busy >8.0s on active-token check; falling back to direct refresh to protect execution.",
+            )
+            prev_skip = bool(getattr(_schwab_lock_tls, "skip_lock_wait", False))
+            _schwab_lock_tls.skip_lock_wait = True
+            try:
+                cur_tok = sess.token if isinstance(sess.token, dict) else {}
+                rt_val = cur_tok.get("refresh_token")
+                meta_d = getattr(sess, "metadata", None)
+                tok_url = (
+                    meta_d.get("token_endpoint")
+                    if isinstance(meta_d, dict)
+                    else None
+                )
+                if rt_val and tok_url:
+                    orig_refresh_token(tok_url, refresh_token=rt_val)
+                    return True
+                return orig_ensure_active(sess.token)
+            finally:
+                _schwab_lock_tls.skip_lock_wait = prev_skip
+
+    def _coordinated_request(method, url, withhold_token=False, *req_args, **req_kwargs):
+        if "auth" in req_kwargs:
+            auth_val = req_kwargs["auth"]
+            is_def_auth = _is_default_bearer_auth(auth_val)
+        elif req_args:
+            auth_val = req_args[0]
+            is_def_auth = _is_default_bearer_auth(auth_val)
+        else:
+            is_def_auth = True
+
+        is_api_call = (
+            (not withhold_token)
+            and is_def_auth
+            and ("/v1/oauth/token" not in str(url or ""))
+        )
+        if is_api_call:
+            try:
+                cur_sig = _stat_schwab_token_sig(eff_tok)
+                if cur_sig is not None and cur_sig != coord_state["last_sig"]:
+                    try:
+                        with _schwab_token_file_lock(
+                            eff_tok, timeout_sec=0.25
+                        ):
+                            _sync_schwab_token_from_disk_locked()
+                    except TimeoutError:
+                        pass
+            except Exception as pre_exc:
+                _log_schwab_token_coord_warn_throttled(
+                    "pre_req_sync_err",
+                    f"Schwab token pre-request disk sync skipped ({type(pre_exc).__name__}); using in-memory token.",
+                )
+
+        pre_tok = ""
+        if is_api_call:
+            try:
+                cur_t = sess.token
+                if isinstance(cur_t, dict):
+                    pre_tok = str(cur_t.get("access_token") or "").strip()
+            except Exception:
+                pre_tok = ""
+
+        resp = orig_request(
+            method, url, withhold_token=withhold_token, *req_args, **req_kwargs
+        )
+
+        if (
+            is_api_call
+            and getattr(resp, "status_code", None) == 401
+            and _is_request_kwargs_replayable(req_kwargs)
+        ):
+            used_tok = ""
+            try:
+                req_obj = getattr(resp, "request", None)
+                req_hdrs = getattr(req_obj, "headers", None)
+                if req_hdrs is not None and hasattr(req_hdrs, "get"):
+                    auth_hdr = str(
+                        req_hdrs.get("Authorization")
+                        or req_hdrs.get("authorization")
+                        or ""
+                    ).strip()
+                    if auth_hdr.lower().startswith("bearer "):
+                        used_tok = auth_hdr[7:].strip()
+            except Exception:
+                used_tok = ""
+            if not used_tok:
+                try:
+                    post_t = sess.token
+                    if isinstance(post_t, dict):
+                        used_tok = str(post_t.get("access_token") or "").strip()
+                except Exception:
+                    used_tok = ""
+            if not used_tok:
+                used_tok = pre_tok
+            adopted_401 = False
+            try:
+                with _schwab_token_file_lock(eff_tok, timeout_sec=2.0):
+                    adopted_401 = _sync_schwab_token_from_disk_locked(
+                        force_on_401=True, used_access_token=used_tok
+                    )
+            except (TimeoutError, OSError):
+                adopted_401 = False
+            except Exception as p401_exc:
+                adopted_401 = False
+                _log_schwab_token_coord_warn_throttled(
+                    "post_401_sync_err",
+                    f"Schwab token HTTP 401 disk sync skipped ({type(p401_exc).__name__}).",
+                )
+            if adopted_401:
+                resp = orig_request(
+                    method,
+                    url,
+                    withhold_token=withhold_token,
+                    *req_args,
+                    **req_kwargs,
+                )
+
+        return resp
+
+    sess.refresh_token = _coordinated_refresh_token
+    sess.ensure_active_token = _coordinated_ensure_active_token
+    sess.request = _coordinated_request
+    sess._enforcer_token_coord_attached = True
+    sess._enforcer_token_coord_state = coord_state
+    return client
+
+
+def _build_coordinated_schwab_client(
+    token_path, app_key, app_secret, timeout_sec=4.5
+):
+    """Loads a Schwab client via `client_from_token_file` under `.lock` (with
+    timeout fallback), sets `timeout_sec`, and retrofits atomic `.lock` writes +
+    disk hot-reload hooks."""
+    from schwab.auth import client_from_token_file
+
+    eff_tok = os.path.abspath(token_path if token_path else SCHWAB_TOKEN_PATH)
+    init_sig = None
+    try:
+        with _schwab_token_file_lock(eff_tok, timeout_sec=2.0):
+            cl = client_from_token_file(eff_tok, app_key, app_secret)
+            init_sig = _stat_schwab_token_sig(eff_tok)
+    except (TimeoutError, OSError):
+        _log_schwab_token_coord_warn_throttled(
+            "load_lock_timeout",
+            "Schwab token lock busy during client init; loading directly from token file.",
+        )
+        cl = client_from_token_file(eff_tok, app_key, app_secret)
+        init_sig = _stat_schwab_token_sig(eff_tok)
+    try:
+        cl.set_timeout(timeout_sec)
+    except Exception:
+        pass
+    return _attach_coordinated_schwab_token_hooks(
+        cl, eff_tok, initial_sig=init_sig
+    )
+
+
 def get_schwab_token_remaining_hours():
     """Returns remaining lifetime (in hours) of the 7-day Schwab Refresh Token,
     or None if the token file does not exist or lacks creation_timestamp."""
     if not os.path.exists(SCHWAB_TOKEN_PATH):
         return None
     try:
-        with open(SCHWAB_TOKEN_PATH, "r", encoding="utf-8") as f:
-            tok_data = json.load(f)
-        created_ts = tok_data.get("creation_timestamp")
-        if created_ts is not None:
-            expires_ts = float(created_ts) + (7 * 86400)
+        raw_b = _read_schwab_token_bytes_short(SCHWAB_TOKEN_PATH, retries=3)
+        tok_data = json.loads(raw_b.decode("utf-8"))
+        if not isinstance(tok_data, dict):
+            return None
+        has_c, created_ts = _coerce_finite_ts(
+            tok_data.get("creation_timestamp")
+        )
+        if has_c:
+            expires_ts = created_ts + (7 * 86400)
             return (expires_ts - time.time()) / 3600.0
     except Exception:
         pass
@@ -15636,6 +17983,7 @@ class SchwabAdapter:
         self._last_open_eq = {}
         self._last_open_opt = {}
         self._last_intraday_cash_flow = {}
+        self._cf_unwrap_state = {}
         self._last_snapshot_epoch = {}
         self._filled_since_cache = {}
         self._filled_today_cache = {}
@@ -15771,6 +18119,18 @@ class SchwabAdapter:
 
     def get_last_intraday_cash_flow(self):
         return float(self._last_intraday_cash_flow.get(self.account_id, 0.0))
+
+    def reset_cash_flow_unwrap(self, account_id=None):
+        return _reset_adapter_cf_unwrap(self, acct_id=account_id)
+
+    def has_dirty_cf_unwrap(self):
+        with self._cache_lock:
+            return any(
+                isinstance(st, dict)
+                and st.get("dirty")
+                and abs(float(st.get("pending_shift_delta", 0.0) or 0.0)) < 0.01
+                for st in self._cf_unwrap_state.values()
+            )
 
     def get_last_snapshot_epoch(self):
         snap_map = getattr(self, "_last_snapshot_epoch", None)
@@ -15930,6 +18290,7 @@ class SchwabAdapter:
             )
             from schwab.auth import client_from_manual_flow, client_from_token_file
         self._trade_perm_cache.clear()
+        failed_tok_snapshot = None
         try:
             if os.path.exists(SCHWAB_TOKEN_PATH):
                 rem_hrs = get_schwab_token_remaining_hours()
@@ -15942,13 +18303,12 @@ class SchwabAdapter:
                         f"Schwab 7-day token has {max(0.0, rem_hrs):.1f}h remaining "
                         f"(<14h safety buffer) — refreshing proactively before session"
                     )
-                self.client = client_from_token_file(
+                self.client = _build_coordinated_schwab_client(
                     SCHWAB_TOKEN_PATH, self.app_key, self.app_secret
                 )
-                try:
-                    self.client.set_timeout(4.5)
-                except Exception:
-                    pass
+                failed_tok_snapshot = _extract_client_schwab_token_snapshot(
+                    self.client, SCHWAB_TOKEN_PATH
+                )
                 reauth_req = bool(
                     config.get("brokers", {})
                     .get("SCHWAB", {})
@@ -16016,16 +18376,36 @@ class SchwabAdapter:
                 raise DeferredAuthRequired(
                     "Schwab sign-in needs a refresh — open BROKER ▾ → API Keys & Renew when ready."
                 ) from e
+            is_safety_buffer_renew = "safety buffer" in err_l
+            if (not is_safety_buffer_renew) and os.path.exists(SCHWAB_TOKEN_PATH):
+                del_outcome = _compare_or_delete_rejected_schwab_token(
+                    SCHWAB_TOKEN_PATH, failed_tok_snapshot
+                )
+                if del_outcome == "changed_on_disk":
+                    try:
+                        self.client = _build_coordinated_schwab_client(
+                            SCHWAB_TOKEN_PATH, self.app_key, self.app_secret
+                        )
+                        resp_adopted = self.client.get_account_numbers()
+                        if getattr(resp_adopted, "status_code", None) == 200:
+                            self._parse_accounts(resp_adopted.json())
+                            self._fast_auth_deferred = False
+                            self._clear_hard_auth_error()
+                            log_event(
+                                "SESSION",
+                                "Adopted concurrently refreshed Schwab token from disk during startup verification.",
+                            )
+                            return True
+                    except Exception:
+                        pass
             log_event(
                 "SESSION",
-                f"Saved Schwab token expired or invalid ({e}). "
-                f"Starting fresh OAuth flow..."
+                (
+                    f"Proactively renewing Schwab 7-day token ({e}; preserving active token on disk until login completes)..."
+                    if is_safety_buffer_renew
+                    else f"Saved Schwab token expired or invalid ({e}). Starting fresh OAuth flow..."
+                ),
             )
-            if os.path.exists(SCHWAB_TOKEN_PATH):
-                try:
-                    os.remove(SCHWAB_TOKEN_PATH)
-                except Exception:
-                    pass
 
         if not allow_interactive_oauth:
             raise DeferredAuthRequired(
@@ -16071,12 +18451,38 @@ class SchwabAdapter:
         builtins.print = hooked_print
         builtins.input = hooked_input
         try:
-            self.client = client_from_manual_flow(
-                self.app_key, self.app_secret, CALLBACK_URL, SCHWAB_TOKEN_PATH
-            )
+            def _manual_atomic_writer(wrapped_payload, *_a, **_kw):
+                _write_schwab_token_file_atomic(
+                    SCHWAB_TOKEN_PATH, wrapped_payload
+                )
+
+            accepts_tw = False
+            try:
+                mf_params = inspect.signature(client_from_manual_flow).parameters
+                accepts_tw = "token_write_func" in mf_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in mf_params.values()
+                )
+            except Exception:
+                accepts_tw = False
+            tok_parent_d = os.path.dirname(os.path.abspath(SCHWAB_TOKEN_PATH))
+            if tok_parent_d:
+                os.makedirs(tok_parent_d, exist_ok=True)
+            if accepts_tw:
+                self.client = client_from_manual_flow(
+                    self.app_key,
+                    self.app_secret,
+                    CALLBACK_URL,
+                    SCHWAB_TOKEN_PATH,
+                    token_write_func=_manual_atomic_writer,
+                )
+            else:
+                self.client = client_from_manual_flow(
+                    self.app_key, self.app_secret, CALLBACK_URL, SCHWAB_TOKEN_PATH
+                )
             if os.path.exists(SCHWAB_TOKEN_PATH):
                 try:
-                    self.client = client_from_token_file(
+                    self.client = _build_coordinated_schwab_client(
                         SCHWAB_TOKEN_PATH, self.app_key, self.app_secret
                     )
                 except Exception:
@@ -16085,6 +18491,9 @@ class SchwabAdapter:
                 self.client.set_timeout(4.5)
             except Exception:
                 pass
+            _attach_coordinated_schwab_token_hooks(
+                self.client, SCHWAB_TOKEN_PATH
+            )
         finally:
             builtins.print = orig_print
             builtins.input = orig_input
@@ -16105,14 +18514,9 @@ class SchwabAdapter:
         with a 4.5s timeout to flush stale TCP sockets after an internet drop."""
         try:
             if os.path.exists(SCHWAB_TOKEN_PATH):
-                from schwab.auth import client_from_token_file
-                new_client = client_from_token_file(
+                new_client = _build_coordinated_schwab_client(
                     SCHWAB_TOKEN_PATH, self.app_key, self.app_secret
                 )
-                try:
-                    new_client.set_timeout(4.5)
-                except Exception:
-                    pass
                 self.client = new_client
                 self._ensure_orders_cache_infra()
                 with self._cache_lock:
@@ -19115,15 +21519,25 @@ class SchwabAdapter:
                 raw_eq_true = float(balances.get("liquidationValue", 0))
                 init_cr = float(init_balances.get("cashReceipts") or 0.0)
                 init_pend = float(init_balances.get("pendingDeposits") or 0.0)
+                has_cf_reading = (
+                    ("cashReceipts" in balances) or ("pendingDeposits" in balances)
+                )
                 curr_cr = float(balances.get("cashReceipts") or 0.0)
                 curr_pend = float(balances.get("pendingDeposits") or 0.0)
                 cr_delta = curr_cr - init_cr
                 new_pend = max(0.0, curr_pend - init_pend)
-                intraday_cf = round(
+                raw_intraday_cf = round(
                     (cr_delta + new_pend)
                     if cr_delta < 0.0
                     else max(cr_delta, new_pend),
                     2,
+                )
+                intraday_cf = _unwrap_broker_cash_flow(
+                    self,
+                    start_acct_id,
+                    raw_intraday_cf,
+                    raw_eq_true,
+                    has_cf_reading=has_cf_reading,
                 )
                 self._last_intraday_cash_flow[start_acct_id] = intraday_cf
                 raw_eq = raw_eq_true - get_unanchored_cash_flow(intraday_cf)
@@ -19509,7 +21923,7 @@ WEBULL_POS_MIN_INTERVAL_SEC = 1.15
 
 
 def _validate_webull_token_file(tok_file):
-    """Reads Webull SDK's 3-line ~/conf/token.txt (token, expires, status) and
+    """Reads Webull SDK's 3-line ~/.pnl_enforcer/conf/token.txt (token, expires, status) and
     returns the cached token ONLY when status == 'NORMAL' and it has not expired.
     Prevents injecting PENDING/INVALID tokens written mid-2FA initialization."""
     try:
@@ -19580,6 +21994,7 @@ class WebullAdapter:
         self._last_open_eq = {}
         self._last_open_opt = {}
         self._last_intraday_cash_flow = {}
+        self._cf_unwrap_state = {}
         self._last_snapshot_epoch = {}
         self._filled_since_cache = {}
         self._filled_today_cache = {}
@@ -20109,6 +22524,18 @@ class WebullAdapter:
     def get_last_intraday_cash_flow(self):
         return float(self._last_intraday_cash_flow.get(self.account_id, 0.0))
 
+    def reset_cash_flow_unwrap(self, account_id=None):
+        return _reset_adapter_cf_unwrap(self, acct_id=account_id)
+
+    def has_dirty_cf_unwrap(self):
+        with self._cache_lock:
+            return any(
+                isinstance(st, dict)
+                and st.get("dirty")
+                and abs(float(st.get("pending_shift_delta", 0.0) or 0.0)) < 0.01
+                for st in self._cf_unwrap_state.values()
+            )
+
     def get_last_snapshot_epoch(self):
         snap_map = getattr(self, "_last_snapshot_epoch", None)
         if isinstance(snap_map, dict):
@@ -20382,7 +22809,10 @@ class WebullAdapter:
         self.api_client._stream_logger_set = True
         self.api_client._file_logger_set = True
         if hasattr(self.api_client, "set_token_dir"):
-            self.api_client.set_token_dir(os.path.join(USER_HOME, "conf"))
+            wb_tok_parent = os.path.dirname(os.path.abspath(WEBULL_TOKEN_DIR))
+            if wb_tok_parent:
+                os.makedirs(wb_tok_parent, exist_ok=True)
+            self.api_client.set_token_dir(WEBULL_TOKEN_DIR)
         self.api_client.add_endpoint("us", "api.webull.com")
         pooled_ok = self._attach_wb_get_keepalive_pool(self.api_client)
         if not _logged_webull_sdk_info and "webull" in type(self.api_client).__module__.lower():
@@ -20463,7 +22893,7 @@ class WebullAdapter:
                 with self._cache_lock:
                     self._demoted_wb_history_eps.clear()
                 if not self.api_client.get_token():
-                    tok_file = os.path.join(USER_HOME, "conf", "token.txt")
+                    tok_file = os.path.join(WEBULL_TOKEN_DIR, "token.txt")
                     saved_tok = _validate_webull_token_file(tok_file)
                     if saved_tok:
                         self.api_client.set_token(saved_tok)
@@ -20499,7 +22929,10 @@ class WebullAdapter:
             new_api._stream_logger_set = True
             new_api._file_logger_set = True
             if hasattr(new_api, "set_token_dir"):
-                new_api.set_token_dir(os.path.join(USER_HOME, "conf"))
+                wb_tok_parent = os.path.dirname(os.path.abspath(WEBULL_TOKEN_DIR))
+                if wb_tok_parent:
+                    os.makedirs(wb_tok_parent, exist_ok=True)
+                new_api.set_token_dir(WEBULL_TOKEN_DIR)
             new_api.add_endpoint("us", "api.webull.com")
             self._attach_wb_get_keepalive_pool(new_api)
             new_trade = TradeClient(new_api)
@@ -24162,13 +26595,18 @@ class WebullAdapter:
             raw_eq, cash_bal, bal_mkt_val = (
                 self._extract_webull_equity_and_cash(b_data)
             )
-            wb_pos_dep = 0.0
-            for dep_k in (
+            wb_cf_keys = (
                 "pending_deposit",
                 "incoming_funds",
                 "unsettled_deposit",
                 "cash_receipts",
-            ):
+            )
+            wb_has_cf_reading = any(
+                (dep_k in b_data and b_data.get(dep_k) not in (None, ""))
+                for dep_k in wb_cf_keys
+            )
+            wb_pos_dep = 0.0
+            for dep_k in wb_cf_keys:
                 try:
                     dv = b_data.get(dep_k)
                     if dv is not None and dv != "":
@@ -24186,9 +26624,16 @@ class WebullAdapter:
                         wb_neg_cf = cr_val
             except Exception:
                 pass
-            wb_dep = round(wb_pos_dep + wb_neg_cf, 2)
-            self._last_intraday_cash_flow[start_acct_id] = wb_dep
+            raw_wb_dep = round(wb_pos_dep + wb_neg_cf, 2)
             raw_eq_true = raw_eq
+            wb_dep = _unwrap_broker_cash_flow(
+                self,
+                start_acct_id,
+                raw_wb_dep,
+                raw_eq_true,
+                has_cf_reading=wb_has_cf_reading,
+            )
+            self._last_intraday_cash_flow[start_acct_id] = wb_dep
             raw_eq = (
                 (raw_eq_true - get_unanchored_cash_flow(wb_dep))
                 if raw_eq_true is not None
@@ -24462,6 +26907,12 @@ class DemoBrokerAdapter:
 
     def get_last_intraday_cash_flow(self):
         return float(self._last_intraday_cash_flow.get(self.account_id, 0.0))
+
+    def reset_cash_flow_unwrap(self, account_id=None):
+        return 0.0
+
+    def has_dirty_cf_unwrap(self):
+        return False
 
     def get_last_snapshot_epoch(self):
         snap_map = getattr(self, "_last_snapshot_epoch", None)
@@ -25961,7 +28412,7 @@ def show_broker_setup_wizard(broker_name, parent=None):
         if force_token_renew and broker_name == "SCHWAB":
             if os.path.exists(SCHWAB_TOKEN_PATH):
                 try:
-                    os.remove(SCHWAB_TOKEN_PATH)
+                    _delete_schwab_token_under_lock(SCHWAB_TOKEN_PATH)
                     log_event("SESSION", "User requested manual 7-day Schwab token renewal.")
                 except Exception:
                     pass
@@ -28161,16 +30612,21 @@ def trigger_alarm(reason, ui_button, context_str="", force_repeat=False):
         try:
             ui_button.after(
                 0,
-                lambda: ui_button.config(
-                    text=btn_txt,
-                    bg="#eab308",
-                    fg="#090d16",
-                    disabledforeground="#090d16",
-                    state="normal",
+                lambda: (
+                    ui_button.config(
+                        text=btn_txt,
+                        bg="#eab308",
+                        fg="#090d16",
+                        disabledforeground="#090d16",
+                        state="normal",
+                    ),
+                    _promote_hud_for_urgent_alert(restore_if_minimized=True),
                 ),
             )
         except Exception:
             pass
+    else:
+        _promote_hud_for_urgent_alert(restore_if_minimized=True)
     loop_fn = (
         sound_disconnect_alert_loop
         if is_disc
@@ -28269,6 +30725,9 @@ def mute_alarm(ui_button):
     if callable(hide_fn):
         hide_fn()
     log_event("ALARM", "User acknowledged and muted siren.")
+    _sync_hud_window_mode(
+        globals().get("hud_root"), force=True, lift_if_topmost=False
+    )
     if not cooldown_active:
         if api_disconnect_alerted or consecutive_api_failures >= 2:
             if getattr(ui_button, "_show_status_led", False):
@@ -28692,6 +31151,577 @@ _cooldown_lock_engaged_seq = -1
 _cooldown_flat_at_start = True
 _cooldown_target_mins = 0.0
 _hud_hidden_by_overlay = False
+_hud_was_minimized_before_overlay = False
+
+_HUD_GWL_STYLE = -16
+_HUD_GWL_EXSTYLE = -20
+_HUD_WS_EX_APPWINDOW = 0x00040000
+_HUD_WS_EX_TOOLWINDOW = 0x00000080
+_HUD_WS_EX_TOPMOST = 0x00000008
+_HUD_WS_MINIMIZEBOX = 0x00020000
+_HUD_WS_SYSMENU = 0x00080000
+_HUD_WS_VISIBLE = 0x10000000
+_HUD_WS_MINIMIZE = 0x20000000
+_HUD_WS_MAXIMIZE = 0x01000000
+_HUD_WS_STATE_MASK = _HUD_WS_VISIBLE | _HUD_WS_MINIMIZE | _HUD_WS_MAXIMIZE
+_HUD_STYLE_MODE_MASK = _HUD_WS_MINIMIZEBOX | _HUD_WS_SYSMENU
+_HUD_SW_HIDE = 0
+_HUD_SW_SHOWNOACTIVATE = 4
+_HUD_SW_MINIMIZE = 6
+_HUD_SW_SHOWMINNOACTIVE = 7
+_HUD_SW_RESTORE = 9
+
+_u32_hud = None
+_u32_hud_get_long = None
+_u32_hud_set_long = None
+if os.name == "nt":
+    try:
+        _u32_hud = ctypes.WinDLL("user32")
+        _u32_hud.GetParent.argtypes = [ctypes.c_ssize_t]
+        _u32_hud.GetParent.restype = ctypes.c_ssize_t
+        _u32_hud.IsIconic.argtypes = [ctypes.c_ssize_t]
+        _u32_hud.IsIconic.restype = ctypes.c_int
+        _u32_hud.IsWindow.argtypes = [ctypes.c_ssize_t]
+        _u32_hud.IsWindow.restype = ctypes.c_int
+        _u32_hud.IsWindowVisible.argtypes = [ctypes.c_ssize_t]
+        _u32_hud.IsWindowVisible.restype = ctypes.c_int
+        _u32_hud.ShowWindowAsync.argtypes = [ctypes.c_ssize_t, ctypes.c_int]
+        _u32_hud.ShowWindowAsync.restype = ctypes.c_int
+        if hasattr(_u32_hud, "GetWindowLongPtrW") and hasattr(
+            _u32_hud, "SetWindowLongPtrW"
+        ):
+            _u32_hud_get_long = _u32_hud.GetWindowLongPtrW
+            _u32_hud_set_long = _u32_hud.SetWindowLongPtrW
+        else:
+            _u32_hud_get_long = _u32_hud.GetWindowLongW
+            _u32_hud_set_long = _u32_hud.SetWindowLongW
+        _u32_hud_get_long.argtypes = [ctypes.c_ssize_t, ctypes.c_int]
+        _u32_hud_get_long.restype = ctypes.c_ssize_t
+        _u32_hud_set_long.argtypes = [
+            ctypes.c_ssize_t,
+            ctypes.c_int,
+            ctypes.c_ssize_t,
+        ]
+        _u32_hud_set_long.restype = ctypes.c_ssize_t
+    except Exception:
+        _u32_hud = None
+        _u32_hud_get_long = None
+        _u32_hud_set_long = None
+
+
+def _get_hud_win32_hwnd(win):
+    """Returns the top-level Win32 wrapper HWND for a Tkinter HUD root, or 0."""
+    if _u32_hud is None or win is None:
+        return 0
+    try:
+        if not win.winfo_exists():
+            return 0
+        wid = int(win.winfo_id())
+        if not wid:
+            return 0
+        par = int(_u32_hud.GetParent(wid) or 0)
+        hwnd = par if par else wid
+        if hwnd and _u32_hud.IsWindow(hwnd):
+            return hwnd
+        return wid
+    except Exception:
+        return 0
+
+
+def _is_hud_minimized(win):
+    """Returns True when `win` is currently minimized (`IsIconic` on Win32 or
+    Tk `state() == 'iconic'`). Safe on mocks and destroyed windows."""
+    if win is None:
+        return False
+    try:
+        if hasattr(win, "winfo_exists") and not win.winfo_exists():
+            return False
+    except Exception:
+        return False
+    if _u32_hud is not None:
+        hwnd = _get_hud_win32_hwnd(win)
+        if hwnd:
+            try:
+                if bool(_u32_hud.IsIconic(hwnd)):
+                    return True
+            except Exception:
+                pass
+    try:
+        return str(win.state()) == "iconic"
+    except Exception:
+        return False
+
+
+def is_hud_urgent_topmost_override():
+    """Returns True when an active warning, breach, lockout, halt-breach watch,
+    in-flight flatten sweep, or unflattened post-breach state must keep the HUD
+    pinned across all Virtual Desktops above trading platforms even when the
+    trader has unchecked 'Keep HUD Always on Top'."""
+    return bool(
+        alarm_active
+        or cooldown_active
+        or dry_run_lock_active
+        or (pending_halt_breach is not None)
+        or _manual_flatten_in_flight
+        or (_flatten_in_flight_count > 0)
+        or (is_locked_down and (not current_is_flat) and (not breach_visual_sim_active))
+    )
+
+
+def _restore_minimized_hud(win, activate=False):
+    """Restores a minimized borderless HUD window without stealing foreground
+    keyboard focus from ThinkorSwim/Webull (`SW_SHOWNOACTIVATE` by default)."""
+    if win is None or not _is_hud_minimized(win):
+        return False
+    if _u32_hud is not None:
+        hwnd = _get_hud_win32_hwnd(win)
+        if hwnd:
+            try:
+                _u32_hud.ShowWindowAsync(
+                    hwnd,
+                    _HUD_SW_RESTORE if activate else _HUD_SW_SHOWNOACTIVATE,
+                )
+                return True
+            except Exception:
+                pass
+    try:
+        win.deiconify()
+        return True
+    except Exception:
+        return False
+
+
+def _ensure_hud_visible_for_modal(win=None):
+    """If `win` (default `hud_root`) is minimized when a HUD-owned modal opens
+    (e.g. Taskbar 'Close window' triggering the Lockout Quit Check dialog),
+    restores it non-destructively so modal parenting/centering never sees
+    iconic `-32000` coordinates."""
+    target = win if win is not None else globals().get("hud_root")
+    if target is None or _hud_hidden_by_overlay:
+        return False
+    try:
+        if target.winfo_exists() and _is_hud_minimized(target):
+            return _restore_minimized_hud(target, activate=False)
+    except Exception:
+        pass
+    return False
+
+
+def _sync_hud_minimize_btn_state(btn_widget=None):
+    """Dims/disables the HUD minimize button while an urgent alert/lockout/flatten
+    is active so the trader sees clearly why minimize is temporarily locked."""
+    target = btn_widget if btn_widget is not None else globals().get("hud_minimize_btn")
+    if target is None:
+        return
+    try:
+        if hasattr(target, "winfo_exists") and not target.winfo_exists():
+            return
+    except Exception:
+        return
+    if is_hud_urgent_topmost_override():
+        _apply_stadium_btn_memo(
+            target,
+            text="—",
+            fill_color="#181c22",
+            fill_top_color="#1f242c",
+            border_color="#2a313c",
+            fg="#475569",
+            disabledforeground="#475569",
+            state="disabled",
+        )
+    else:
+        _apply_stadium_btn_memo(
+            target,
+            text="—",
+            fill_color="#141820",
+            fill_top_color="#1c212b",
+            border_color="#2e3746",
+            hover_fill="#182230",
+            hover_fill_top="#223044",
+            hover_border="#38bdf8",
+            fg="#94a3b8",
+            hover_fg="#ffffff",
+            state="normal",
+        )
+
+
+def _sync_hud_window_mode(
+    win=None, force=False, lift_if_topmost=False, restore_if_urgent=False
+):
+    """Synchronizes `hud_root`'s Win32 Virtual-Desktop/Taskbar style, native
+    minimize capability, and `-topmost` Z-order by reading live OS style bits
+    (zero stale Python memos):
+      - Passive mode (`not urgent`): `WS_EX_APPWINDOW` + `WS_MINIMIZEBOX |
+        WS_SYSMENU` (belongs to one Virtual Desktop, appears on Windows Taskbar,
+        minimizable, honors `config['hud_always_on_top']`).
+      - Urgent alert mode (`urgent`): swaps to `WS_EX_TOOLWINDOW | WS_EX_TOPMOST`
+        (spans ALL Virtual Desktops above ThinkorSwim/Webull with zero focus
+        theft via `SW_SHOWNOACTIVATE` and strips minimize until acknowledged)."""
+    target = win if win is not None else globals().get("hud_root")
+    if target is None:
+        return False
+    try:
+        if hasattr(target, "winfo_exists") and not target.winfo_exists():
+            return False
+    except Exception:
+        return False
+
+    urgent = is_hud_urgent_topmost_override()
+    want_top = bool(config.get("hud_always_on_top", True)) or urgent
+    want_toolwindow = bool(urgent)
+
+    ov_open = _has_live_penalty_overlay_window()
+    is_min = _is_hud_minimized(target)
+    try:
+        is_withdrawn = str(target.state()) == "withdrawn"
+    except Exception:
+        is_withdrawn = False
+    want_restore_min = bool(
+        urgent
+        and restore_if_urgent
+        and is_min
+        and not _hud_hidden_by_overlay
+        and not settings_win_open
+        and not ov_open
+    )
+
+    # Read Tk's cached -topmost state. All Z-order updates go strictly through
+    # Tk's own `attributes("-topmost", ...)` (which invokes Win32 SetWindowPos
+    # inside `_tkinter`'s ENTER_TCL/GIL guard) — never raw synchronous ctypes
+    # `ShowWindow` / `SetWindowPos` on a Tk-owned HWND (which can re-enter Tk's
+    # WndProc -> Python callbacks while ctypes holds the GIL released).
+    try:
+        cur_tk_top = bool(int(target.attributes("-topmost")))
+    except Exception:
+        cur_tk_top = None
+
+    def _apply_tk_topmost(force_bounce=False):
+        try:
+            if force_bounce and cur_tk_top == bool(want_top):
+                target.attributes("-topmost", not bool(want_top))
+            target.attributes("-topmost", bool(want_top))
+        except Exception:
+            pass
+
+    did_restore_via_swap = False
+    did_sync_topmost = False
+    swap_err = None
+    if _u32_hud is not None and _u32_hud_get_long is not None and _u32_hud_set_long is not None:
+        hwnd = _get_hud_win32_hwnd(target)
+        if hwnd:
+            try:
+                cur_ex = int(_u32_hud_get_long(hwnd, _HUD_GWL_EXSTYLE))
+                cur_st = int(_u32_hud_get_long(hwnd, _HUD_GWL_STYLE))
+                if want_toolwindow:
+                    desired_ex_bits = _HUD_WS_EX_TOOLWINDOW
+                    desired_st_bits = cur_st & ~_HUD_WS_MINIMIZEBOX
+                else:
+                    desired_ex_bits = _HUD_WS_EX_APPWINDOW
+                    desired_st_bits = cur_st | _HUD_WS_MINIMIZEBOX | _HUD_WS_SYSMENU
+                mode_mask = _HUD_WS_EX_APPWINDOW | _HUD_WS_EX_TOOLWINDOW
+                mode_bits_changed = (
+                    (cur_ex & mode_mask) != desired_ex_bits
+                    or (cur_st & _HUD_STYLE_MODE_MASK) != (desired_st_bits & _HUD_STYLE_MODE_MASK)
+                )
+                top_bit_mismatch = bool(cur_ex & _HUD_WS_EX_TOPMOST) != want_top
+                if mode_bits_changed:
+                    try:
+                        was_visible = (
+                            (not is_withdrawn)
+                            and (not is_min)
+                            and bool(target.winfo_ismapped())
+                        )
+                    except Exception:
+                        was_visible = False
+                    # Hide BOTH currently-visible windows AND minimized windows being
+                    # promoted to urgent TOOLWINDOW so Windows Explorer/DWM reliably
+                    # re-registers Taskbar / Virtual-Desktop ownership on the real
+                    # WS_VISIBLE 0 -> 1 show transition.
+                    needs_hide_show = bool(was_visible or want_restore_min)
+                    did_withdraw = False
+                    swap_gen = int(getattr(target, "_enforcer_style_swap_gen", 0) or 0) + 1
+                    target._enforcer_style_swap_gen = swap_gen
+                    target._enforcer_style_swap_in_progress = True
+                    try:
+                        if needs_hide_show:
+                            target.withdraw()
+                            did_withdraw = True
+                        # Re-read live GWL_EXSTYLE / GWL_STYLE *after* withdraw() and
+                        # strictly preserve all OS state bits (WS_VISIBLE | WS_MINIMIZE
+                        # | WS_MAXIMIZE) so SetWindowLongPtrW can NEVER stamp WS_VISIBLE=1
+                        # onto a hidden window (which short-circuits ShowWindow / Taskbar
+                        # registration and leaves Tk stuck in state="withdrawn") or raw-clear
+                        # WS_MINIMIZE before ShowWindowAsync restores the normal window rect.
+                        post_ex = int(_u32_hud_get_long(hwnd, _HUD_GWL_EXSTYLE))
+                        post_st = int(_u32_hud_get_long(hwnd, _HUD_GWL_STYLE))
+                        if want_toolwindow:
+                            target_ex = (post_ex | _HUD_WS_EX_TOOLWINDOW) & ~_HUD_WS_EX_APPWINDOW
+                            desired_post_st = post_st & ~_HUD_WS_MINIMIZEBOX
+                        else:
+                            target_ex = (post_ex | _HUD_WS_EX_APPWINDOW) & ~_HUD_WS_EX_TOOLWINDOW
+                            desired_post_st = post_st | _HUD_WS_MINIMIZEBOX | _HUD_WS_SYSMENU
+                        target_st = (post_st & _HUD_WS_STATE_MASK) | (
+                            desired_post_st & ~_HUD_WS_STATE_MASK
+                        )
+                        if target_ex != post_ex:
+                            _u32_hud_set_long(hwnd, _HUD_GWL_EXSTYLE, target_ex)
+                        if target_st != post_st:
+                            _u32_hud_set_long(hwnd, _HUD_GWL_STYLE, target_st)
+                        # Attach cached big/small enforcer.ico HICON handles directly
+                        # onto the top-level TkTopLevel wrapper HWND BEFORE the real
+                        # WS_VISIBLE 0 -> 1 show transition so Windows Taskbar &
+                        # Alt-Tab immediately render enforcer.ico (not the Tk feather).
+                        _apply_win32_window_icon(target, hwnd=hwnd)
+                        _apply_tk_topmost(force_bounce=top_bit_mismatch)
+                        did_sync_topmost = True
+                    except Exception as exc_sw:
+                        swap_err = exc_sw
+                    finally:
+                        if did_withdraw:
+                            if want_toolwindow:
+                                try:
+                                    _u32_hud.ShowWindowAsync(hwnd, _HUD_SW_SHOWNOACTIVATE)
+                                except Exception:
+                                    try:
+                                        target.deiconify()
+                                    except Exception:
+                                        pass
+                                if want_restore_min:
+                                    did_restore_via_swap = True
+                            else:
+                                try:
+                                    target.deiconify()
+                                except Exception:
+                                    try:
+                                        _u32_hud.ShowWindowAsync(hwnd, _HUD_SW_SHOWNOACTIVATE)
+                                    except Exception:
+                                        pass
+                        def _clear_swap_flag(w_ref=target, g_ref=swap_gen):
+                            try:
+                                if getattr(w_ref, "_enforcer_style_swap_gen", 0) == g_ref:
+                                    w_ref._enforcer_style_swap_in_progress = False
+                            except Exception:
+                                pass
+                        try:
+                            target.after_idle(_clear_swap_flag)
+                        except Exception:
+                            _clear_swap_flag()
+                elif force or top_bit_mismatch or cur_tk_top is None or cur_tk_top != want_top:
+                    if force:
+                        _apply_win32_window_icon(target, hwnd=hwnd)
+                    _apply_tk_topmost(force_bounce=top_bit_mismatch)
+                    did_sync_topmost = True
+            except Exception as exc_outer:
+                swap_err = exc_outer
+
+    if swap_err is not None:
+        try:
+            log_event(
+                "GUARDRAIL",
+                f"HUD Win32 style swap hit {type(swap_err).__name__}: {swap_err}; visibility recovery enforced.",
+            )
+        except Exception:
+            pass
+
+    if not did_sync_topmost and (force or cur_tk_top is None or cur_tk_top != want_top):
+        _apply_tk_topmost(force_bounce=False)
+
+    if want_restore_min and not did_restore_via_swap:
+        _restore_minimized_hud(target, activate=False)
+
+    if (
+        lift_if_topmost
+        and want_top
+        and (not is_min or did_restore_via_swap)
+        and not is_withdrawn
+        and not settings_win_open
+        and not _lockout_quit_dialog_open
+        and not _hud_hidden_by_overlay
+        and not ov_open
+    ):
+        try:
+            target.lift()
+        except Exception:
+            pass
+
+    _sync_hud_minimize_btn_state()
+    return True
+
+
+def _check_and_heal_hud_visibility(win, streak_box):
+    """Self-heal watchdog run from `_tick_loss_streak_hud`: if the HUD is not
+    legitimately hidden by the Penalty Box overlay, not mid-swap, and not
+    minimized, yet remains unexpectedly withdrawn/OS-invisible for 2 consecutive
+    ticks, restores visibility automatically and logs a `[GUARDRAIL]` event.
+    Guards against false-firing `deiconify()` when an urgent alert is already
+    visible on the OS."""
+    if win is None or not isinstance(streak_box, list) or not streak_box:
+        return False
+    try:
+        if not win.winfo_exists():
+            streak_box[0] = 0
+            return False
+    except Exception:
+        streak_box[0] = 0
+        return False
+    if (
+        _hud_hidden_by_overlay
+        or _has_live_penalty_overlay_window()
+        or getattr(win, "_enforcer_style_swap_in_progress", False)
+        or _is_hud_minimized(win)
+    ):
+        streak_box[0] = 0
+        return False
+    try:
+        tk_withdrawn = str(win.state()) == "withdrawn"
+    except Exception:
+        tk_withdrawn = False
+    os_visible = not tk_withdrawn
+    if _u32_hud is not None:
+        hwnd_v = _get_hud_win32_hwnd(win)
+        if hwnd_v:
+            try:
+                os_visible = bool(_u32_hud.IsWindowVisible(hwnd_v))
+            except Exception:
+                pass
+    urgent_now = is_hud_urgent_topmost_override()
+    if urgent_now:
+        if os_visible:
+            streak_box[0] = 0
+            return False
+        streak_box[0] = int(streak_box[0] or 0) + 1
+        if streak_box[0] >= 2:
+            streak_box[0] = 0
+            _sync_hud_window_mode(
+                win,
+                force=True,
+                lift_if_topmost=(not settings_win_open),
+                restore_if_urgent=True,
+            )
+            hwnd_rec = _get_hud_win32_hwnd(win) if _u32_hud is not None else 0
+            if _u32_hud is not None and hwnd_rec:
+                try:
+                    _u32_hud.ShowWindowAsync(hwnd_rec, _HUD_SW_SHOWNOACTIVATE)
+                except Exception:
+                    try:
+                        win.deiconify()
+                    except Exception:
+                        pass
+            else:
+                try:
+                    win.deiconify()
+                except Exception:
+                    pass
+            try:
+                log_event(
+                    "GUARDRAIL",
+                    "Auto-recovered unexpectedly hidden HUD window during urgent alert.",
+                )
+            except Exception:
+                pass
+            return True
+        return False
+    if tk_withdrawn or not os_visible:
+        streak_box[0] = int(streak_box[0] or 0) + 1
+        if streak_box[0] >= 2:
+            streak_box[0] = 0
+            try:
+                win.deiconify()
+            except Exception:
+                pass
+            _sync_hud_window_mode(win, force=False, lift_if_topmost=False)
+            try:
+                log_event(
+                    "GUARDRAIL",
+                    "Auto-recovered unexpectedly withdrawn HUD window.",
+                )
+            except Exception:
+                pass
+            return True
+        return False
+    streak_box[0] = 0
+    return False
+
+
+def _promote_hud_for_urgent_alert(restore_if_minimized=True):
+    """Thread-safe rising-edge HUD alert promoter: ensures any warning, breach,
+    halt watch, or lockout surfaces the HUD across all Virtual Desktops above
+    trading windows (and restores it non-activating if minimized)."""
+    h_r = globals().get("hud_root")
+    if h_r is None:
+        return
+    def _do_promote():
+        try:
+            if not h_r.winfo_exists():
+                return
+            if _hud_hidden_by_overlay or _has_live_penalty_overlay_window():
+                return
+            _sync_hud_window_mode(
+                h_r,
+                force=True,
+                lift_if_topmost=(not settings_win_open),
+                restore_if_urgent=bool(restore_if_minimized),
+            )
+        except Exception:
+            pass
+    try:
+        if h_r.winfo_exists():
+            h_r.after(0, _do_promote)
+    except Exception:
+        pass
+
+
+def minimize_hud(win=None):
+    """Minimizes the borderless HUD to the Windows Taskbar while keeping all
+    monitoring, stop rules, and auto-flatten protection running in the
+    background. Blocked while an urgent warning/breach/lockout/flatten is active."""
+    if is_hud_urgent_topmost_override():
+        _sync_hud_minimize_btn_state()
+        return False
+    target = win if win is not None else globals().get("hud_root")
+    if target is None:
+        return False
+    try:
+        if hasattr(target, "winfo_exists") and not target.winfo_exists():
+            return False
+    except Exception:
+        return False
+    try:
+        hide_all_tooltips()
+    except Exception:
+        pass
+    drag_c = getattr(target, "_drag_ctrl", None)
+    if drag_c is not None:
+        try:
+            drag_c.cancel_drag(heal_os=False)
+        except Exception:
+            pass
+    if not _is_hud_minimized(target):
+        try:
+            cur_x = int(target.winfo_x())
+            cur_y = int(target.winfo_y())
+            if cur_x > -30000 and cur_y > -30000:
+                config["hud_x"] = cur_x
+                config["hud_y"] = cur_y
+                flush_fn = getattr(target, "_flush_hud_pos_fn", None)
+                if callable(flush_fn):
+                    flush_fn()
+        except Exception:
+            pass
+    _sync_hud_window_mode(target, force=False, lift_if_topmost=False)
+    if _u32_hud is not None:
+        hwnd = _get_hud_win32_hwnd(target)
+        if hwnd:
+            try:
+                _u32_hud.ShowWindowAsync(hwnd, _HUD_SW_MINIMIZE)
+                return True
+            except Exception:
+                pass
+    try:
+        target.iconify()
+        return True
+    except Exception:
+        return False
 
 
 def _has_live_penalty_overlay_window():
@@ -28710,21 +31740,39 @@ def _has_live_penalty_overlay_window():
 
 
 def _restore_hud_after_overlay(lift_hud=True):
-    """Unhides hud_root after PenaltyBoxBriefingOverlay closes and immediately
-    re-asserts '-topmost True' right after deiconify() so Windows never drops
-    WS_EX_TOPMOST on an overrideredirect unhide."""
-    global _hud_hidden_by_overlay
+    """Unhides hud_root after PenaltyBoxBriefingOverlay closes and re-applies
+    the active HUD window mode (respecting passive `hud_always_on_top` and
+    prior minimized state unless an urgent alert override is active)."""
+    global _hud_hidden_by_overlay, _hud_was_minimized_before_overlay
     _hud_hidden_by_overlay = False
+    was_min_pre = bool(_hud_was_minimized_before_overlay)
+    _hud_was_minimized_before_overlay = False
     h_r = globals().get("hud_root")
     if h_r is None:
         return
     try:
         if h_r.winfo_exists():
-            if not h_r.winfo_ismapped() or str(h_r.state()) == "withdrawn":
-                h_r.deiconify()
-            h_r.attributes("-topmost", True)
-            if lift_hud and not settings_win_open:
-                h_r.lift()
+            urgent_now = is_hud_urgent_topmost_override()
+            if was_min_pre and not urgent_now:
+                _sync_hud_window_mode(
+                    h_r, force=True, lift_if_topmost=False, restore_if_urgent=False
+                )
+                hwnd_r = _get_hud_win32_hwnd(h_r)
+                if _u32_hud is not None and hwnd_r:
+                    _u32_hud.ShowWindowAsync(hwnd_r, _HUD_SW_SHOWMINNOACTIVE)
+                else:
+                    if str(h_r.state()) == "withdrawn":
+                        h_r.deiconify()
+                    minimize_hud(h_r)
+            else:
+                if not h_r.winfo_ismapped() or str(h_r.state()) == "withdrawn":
+                    h_r.deiconify()
+                _sync_hud_window_mode(
+                    h_r,
+                    force=True,
+                    lift_if_topmost=bool(lift_hud and not settings_win_open),
+                    restore_if_urgent=urgent_now,
+                )
     except Exception:
         pass
 
@@ -29429,7 +32477,13 @@ def _get_lockout_sting_cache_dir():
 
 
 def _get_lockout_sting_state_path():
-    return os.path.join(USER_HOME, "enforcer_sting_state.json")
+    if os.path.normcase(os.path.abspath(USER_HOME)) != os.path.normcase(
+        os.path.abspath(_BOUND_USER_HOME)
+    ):
+        return _build_enforcer_layout_paths(
+            _ACTIVE_DATA_LAYOUT, user_home=USER_HOME
+        )["STING_STATE_PATH"]
+    return STING_STATE_PATH
 
 
 def _is_user_home_temp_sandboxed():
@@ -29626,7 +32680,7 @@ def ensure_lockout_sting_clips_async(on_progress=None, on_complete=None):
 
 def pick_next_lockout_sting_clip(available_clips=None, rng=None):
     """Picks the next `(filename, full_path, label)` from a persistent 5-clip
-    shuffle bag stored in `USER_HOME/enforcer_sting_state.json`, preventing
+    shuffle bag stored in `~/.pnl_enforcer/enforcer_sting_state.json`, preventing
     back-to-back repeats even across deck reshuffles and app restarts."""
     clips = (
         list(available_clips)
@@ -29671,6 +32725,9 @@ def pick_next_lockout_sting_clip(available_clips=None, rng=None):
         chosen_fn = deck.pop(0)
         tmp_st = ""
         try:
+            st_dir = os.path.dirname(os.path.abspath(state_path))
+            if st_dir:
+                os.makedirs(st_dir, exist_ok=True)
             tmp_st = f"{state_path}.{os.getpid()}.tmp"
             with open(tmp_st, "w", encoding="utf-8") as wf:
                 json.dump({"deck": deck, "last": chosen_fn}, wf)
@@ -30522,7 +33579,7 @@ class PenaltyBoxBriefingOverlay:
                 pass
 
         def _build():
-            global _hud_hidden_by_overlay
+            global _hud_hidden_by_overlay, _hud_was_minimized_before_overlay
             master = self._get_tk_master()
             if master is None:
                 return
@@ -31113,9 +34170,15 @@ class PenaltyBoxBriefingOverlay:
                     try:
                         h_r = globals().get("hud_root")
                         if h_r is not None and h_r.winfo_exists():
-                            if h_r.winfo_ismapped() or str(h_r.state()) != "withdrawn":
-                                h_r.withdraw()
+                            _hud_was_minimized_before_overlay = _is_hud_minimized(h_r)
                             _hud_hidden_by_overlay = True
+                            h_r.withdraw()
+                            if _u32_hud is not None:
+                                _ov_hud_hwnd = _get_hud_win32_hwnd(h_r)
+                                if _ov_hud_hwnd:
+                                    _u32_hud.ShowWindowAsync(
+                                        _ov_hud_hwnd, _HUD_SW_HIDE
+                                    )
                     except Exception:
                         pass
 
@@ -31379,8 +34442,23 @@ class PenaltyBoxBriefingOverlay:
             if not is_demo_preview:
                 try:
                     fg_hwnd = int(u32.GetForegroundWindow() or 0)
-                    if fg_hwnd in self.hwnd_set or _is_fg_hwnd_owned_by_overlay_sting(
-                        fg_hwnd, self
+                    dyn_hud_hwnds = set()
+                    _hr_fg = globals().get("hud_root")
+                    if _hr_fg is not None:
+                        try:
+                            if _hr_fg.winfo_exists():
+                                _hw_fg = int(_hr_fg.winfo_id() or 0)
+                                if _hw_fg:
+                                    dyn_hud_hwnds.add(_hw_fg)
+                                _hp_fg = _get_hud_win32_hwnd(_hr_fg)
+                                if _hp_fg:
+                                    dyn_hud_hwnds.add(_hp_fg)
+                        except Exception:
+                            pass
+                    if (
+                        fg_hwnd in self.hwnd_set
+                        or fg_hwnd in dyn_hud_hwnds
+                        or _is_fg_hwnd_owned_by_overlay_sting(fg_hwnd, self)
                     ):
                         self._fg_acquired = True
                     elif (
@@ -31388,6 +34466,7 @@ class PenaltyBoxBriefingOverlay:
                         and self._fg_acquired
                         and fg_hwnd != 0
                         and fg_hwnd not in self.hwnd_set
+                        and fg_hwnd not in dyn_hud_hwnds
                     ):
                         self.bypass_triggered = True
                         self.bypass_reason = "window focus switched away from Penalty Box screen"
@@ -31663,6 +34742,7 @@ def start_cooldown_lock(
     cooldown_label = label_prefix
     cooldown_30s_announced = (duration_sec <= 35)
     cooldown_announced_mins = set(init_announced_mins)
+    _promote_hud_for_urgent_alert(restore_if_minimized=True)
     alarm_active = False
     if (
         prev_ov is not None
@@ -31806,6 +34886,7 @@ def start_cooldown_lock(
                     "COOLDOWN",
                     f"{cooldown_label} aborted early by post-lock watchdog."
                 )
+                _promote_hud_for_urgent_alert(restore_if_minimized=False)
             return
 
         if demo_mode:
@@ -31935,6 +35016,7 @@ def start_cooldown_lock(
                     "COOLDOWN",
                     f"{cooldown_label} aborted early by post-lock watchdog."
                 )
+                _promote_hud_for_urgent_alert(restore_if_minimized=False)
             return
 
         was_daily_breach_lock = "DAILY" in str(cooldown_label).upper()
@@ -31955,10 +35037,17 @@ def start_cooldown_lock(
                     lambda: (
                         apply_idle_button_config(ui_button),
                         _sync_hud_breach_banner(current_is_flat),
+                        _sync_hud_window_mode(
+                            globals().get("hud_root"),
+                            force=True,
+                            lift_if_topmost=False,
+                        ),
                     ),
                 )
             except Exception:
                 pass
+        else:
+            _promote_hud_for_urgent_alert(restore_if_minimized=False)
         stop_active_tts()
         play_unlock_chimes()
         if was_daily_breach_lock and is_locked_down and ui_button is not None:
@@ -32063,6 +35152,7 @@ def flatten_equities(
 
     with _flatten_exec_lock:
         _flatten_in_flight_count += 1
+        _promote_hud_for_urgent_alert(restore_if_minimized=True)
         try:
             if manual_panic or done_for_today:
                 _clear_launch_grace_state()
@@ -33251,6 +36341,7 @@ def flatten_equities(
             return False
         finally:
             _flatten_in_flight_count = max(0, _flatten_in_flight_count - 1)
+            _promote_hud_for_urgent_alert(restore_if_minimized=False)
 
 
 def _verify_post_flatten_unarmed_options(adapter):
@@ -33326,6 +36417,7 @@ def _acquire_manual_flatten_slot(target_adapter):
             _manual_flatten_pause_warned = False
             _manual_flatten_owner_tok = tok
             _clear_launch_grace_state()
+            _promote_hud_for_urgent_alert(restore_if_minimized=True)
             return tok, "took_over", prev_b
         tok = object()
         _manual_flatten_in_flight = True
@@ -33334,6 +36426,7 @@ def _acquire_manual_flatten_slot(target_adapter):
         _manual_flatten_pause_warned = False
         _manual_flatten_owner_tok = tok
         _clear_launch_grace_state()
+        _promote_hud_for_urgent_alert(restore_if_minimized=True)
         return tok, "acquired", None
 
 
@@ -33356,6 +36449,7 @@ def _release_manual_flatten_slot(token):
             _manual_flatten_owner_tok = None
             did_release = True
     if did_release:
+        _promote_hud_for_urgent_alert(restore_if_minimized=False)
         try:
             _wake_data_loop()
         except Exception:
@@ -34781,10 +37875,13 @@ def _enter_halt_breach_watch(
                     lambda: (
                         apply_idle_button_config(ui_button),
                         _sync_hud_breach_banner(current_is_flat),
+                        _promote_hud_for_urgent_alert(restore_if_minimized=True),
                     ),
                 )
             except Exception:
                 pass
+        else:
+            _promote_hud_for_urgent_alert(restore_if_minimized=True)
     else:
         fail_reason = (
             _format_manual_options_alarm_reason(eff_reason)
@@ -35474,6 +38571,7 @@ def trigger_open_pnl_flatten(
     if _is_breach_epoch_superseded(adapter, eff_epoch):
         return
     _close_active_settings_window_on_breach(ui_button)
+    _promote_hud_for_urgent_alert(restore_if_minimized=True)
     sync_active_session_to_ledger(
         adapter=adapter,
         discipline_updates={"open_stop_triggered_count": 1},
@@ -35677,6 +38775,7 @@ def trigger_open_loss_cooldown(
     if _is_breach_epoch_superseded(adapter, eff_epoch):
         return
     _close_active_settings_window_on_breach(ui_button)
+    _promote_hud_for_urgent_alert(restore_if_minimized=True)
     sync_active_session_to_ledger(
         adapter=adapter,
         discipline_updates={"open_stop_triggered_count": 1},
@@ -35877,6 +38976,7 @@ def trigger_consec_loss_cooldown(
     if _is_breach_epoch_superseded(adapter, eff_epoch):
         return
     _close_active_settings_window_on_breach(ui_button)
+    _promote_hud_for_urgent_alert(restore_if_minimized=True)
     recent_loss_timestamps.clear()
     save_session_state()
     sync_active_session_to_ledger(
@@ -36186,6 +39286,7 @@ def trigger_lockdown(
         return
     _launch_grace_syms.clear()
     _close_active_settings_window_on_breach(ui_button)
+    _promote_hud_for_urgent_alert(restore_if_minimized=True)
 
     s_key_lk = (
         get_session_key(adapter.name, adapter.account_id)
@@ -41194,6 +44295,7 @@ def _archive_baseline_before_reanchor(
     is_flat_now,
     outgoing_seg_id="",
     pre_seg_snap=None,
+    orig_acf_override=None,
 ):
     """Captures or folds the pre-reanchor daily baseline before Force Re-Anchor
     overwrites start_equity so Preferences -> Revert to Original Daily Baseline
@@ -41332,7 +44434,14 @@ def _archive_baseline_before_reanchor(
         "session_date": str(today_now),
         "s_key": str(s_key),
         "orig_start_equity": round(eff_s_eq, 2),
-        "orig_anchor_cash_flow": round(float(pre_anchor_acf or 0.0), 2),
+        "orig_anchor_cash_flow": round(
+            float(
+                orig_acf_override
+                if orig_acf_override is not None
+                else (pre_anchor_acf or 0.0)
+            ),
+            2,
+        ),
         "orig_max_equity": _round_cents(eff_m_eq),
         "orig_daily_max_equity": _round_cents(eff_dm_eq),
         "orig_daily_min_equity": _round_cents(eff_dn_eq),
@@ -41486,7 +44595,7 @@ def _apply_pending_baseline_revert(
                 if hasattr(poll_ad, "get_last_intraday_cash_flow")
                 else anchor_cash_flow
             )
-            raw_adj = float(true_live_eq) - get_unanchored_cash_flow(live_acf)
+            raw_adj = float(true_live_eq) - get_unanchored_cash_flow(live_acf, log=False)
             raw_pos = (
                 poll_ad.get_last_raw_pos_details()
                 if hasattr(poll_ad, "get_last_raw_pos_details")
@@ -42075,6 +45184,11 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     init_daily_log()
                     if was_demo_midnight:
                         config["active_broker"] = "DEMO"
+                    if poll_ad is not None and hasattr(poll_ad, "reset_cash_flow_unwrap"):
+                        try:
+                            poll_ad.reset_cash_flow_unwrap()
+                        except Exception:
+                            pass
                     anchor_cash_flow = (
                         poll_ad.get_last_intraday_cash_flow()
                         if poll_ad is not None
@@ -42306,11 +45420,35 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         else None
                     )
                     active_session_date = today_now
+                    pre_reset_eff_cf = (
+                        poll_ad.get_last_intraday_cash_flow()
+                        if poll_ad is not None
+                        else 0.0
+                    )
+                    old_cf_shift_r = 0.0
+                    if poll_ad is not None and hasattr(poll_ad, "reset_cash_flow_unwrap"):
+                        try:
+                            old_cf_shift_r = float(
+                                poll_ad.reset_cash_flow_unwrap() or 0.0
+                            )
+                        except Exception:
+                            old_cf_shift_r = 0.0
                     anchor_cash_flow = (
                         poll_ad.get_last_intraday_cash_flow()
                         if poll_ad is not None
                         else 0.0
                     )
+                    if (
+                        abs(old_cf_shift_r) >= 0.01
+                        and isinstance(_baseline_archive, dict)
+                        and str(_baseline_archive.get("s_key") or "") == str(re_s_key)
+                        and str(_baseline_archive.get("session_date") or "") == str(today_now)
+                    ):
+                        _baseline_archive["orig_anchor_cash_flow"] = round(
+                            float(_baseline_archive.get("orig_anchor_cash_flow", 0.0) or 0.0)
+                            + old_cf_shift_r,
+                            2,
+                        )
                     _last_logged_unanchored_cash_flow = 0.0
                     reanchor_ignored_positions_to_live(poll_ad)
                     if poll_ad is not None:
@@ -42359,6 +45497,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             or (start_equity is not None and float(start_equity) > 0.0)
                         )
                         old_sid_r = ""
+                        old_acf_r = float(pre_reanchor_acf or 0.0)
                         eq_old_f = pre_reanchor_eq
                         old_ig_r = pre_reanchor_ig
                         flat_old_f = pre_reanchor_flat
@@ -42401,7 +45540,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
 
                             if true_live_eq_r is not None and true_live_eq_r > 0:
                                 cf_d_old = round(
-                                    float(anchor_cash_flow or 0.0) - old_acf_r, 2
+                                    float(pre_reset_eff_cf or 0.0) - old_acf_r, 2
                                 )
                                 with _ignored_positions_lock:
                                     cur_ig_keep = json.loads(
@@ -42442,7 +45581,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                 )
                             else:
                                 cf_d_old = round(
-                                    float(anchor_cash_flow or 0.0) - old_acf_r, 2
+                                    float(pre_reset_eff_cf or 0.0) - old_acf_r, 2
                                 )
                                 eq_old_f = _round_cents(float(pre_reanchor_eq) - cf_d_old)
                                 flat_old_f = pre_reanchor_flat
@@ -42487,11 +45626,20 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             anchor_eq,
                             anchor_cash_flow,
                             eq_old_f if (has_prior_seg and re_s_key) else pre_reanchor_eq,
-                            anchor_cash_flow if (has_prior_seg and re_s_key) else pre_reanchor_acf,
+                            (
+                                anchor_cash_flow
+                                if (has_prior_seg and re_s_key)
+                                else round(float(pre_reanchor_acf or 0.0) + old_cf_shift_r, 2)
+                            ),
                             old_ig_r if (has_prior_seg and re_s_key) else pre_reanchor_ig,
                             flat_old_f if (has_prior_seg and re_s_key) else pre_reanchor_flat,
                             outgoing_seg_id=old_sid_r,
                             pre_seg_snap=pre_snap_r if pf_mutated_start else None,
+                            orig_acf_override=(
+                                round(float(old_acf_r or 0.0) + old_cf_shift_r, 2)
+                                if (has_prior_seg and re_s_key)
+                                else None
+                            ),
                         )
                     else:
                         _pending_reanchor_curve_seed = None
@@ -44227,6 +47375,13 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     and not reverify_deferred_cached
                     and not is_demo_mode_active(poll_ad)
                 ):
+                    if hasattr(poll_ad, "has_dirty_cf_unwrap") and poll_ad.has_dirty_cf_unwrap():
+                        try:
+                            flush_adapter_cf_unwrap_to_config(
+                                poll_ad, cfg=config, save_disk=True
+                            )
+                        except Exception:
+                            pass
                     _maybe_dispatch_pending_flat_recap(
                         is_flat_now=is_flat,
                         poll_epoch=poll_epoch,
@@ -45818,6 +48973,8 @@ def prompt_lockout_quit_check_dialog(
         _active_lockout_quit_dlg = None
 
     hide_all_tooltips()
+    if from_hud and parent_win is not None:
+        _ensure_hud_visible_for_modal(parent_win)
     q_info = (
         quit_eval
         if isinstance(quit_eval, dict)
@@ -46469,6 +49626,8 @@ def show_preflight_window(
     ) and (parent is None)
 
     hide_all_tooltips()
+    if parent is not None:
+        _ensure_hud_visible_for_modal(parent)
     if parent is not None and mute_btn is None and hud_mute_btn is not None:
         mute_btn = hud_mute_btn
 
@@ -46850,6 +50009,29 @@ def show_preflight_window(
                 pf.destroy()
         except Exception:
             pass
+        if parent is not None:
+            h_lift = globals().get("hud_root")
+            if h_lift is not None:
+                def _lift_hud_post_pf(w_ref=h_lift):
+                    try:
+                        if (
+                            not w_ref.winfo_exists()
+                            or settings_win_open
+                            or _hud_hidden_by_overlay
+                            or _has_live_penalty_overlay_window()
+                            or _lockout_quit_dialog_open
+                            or _is_hud_minimized(w_ref)
+                            or w_ref.grab_current() is not None
+                        ):
+                            return
+                        w_ref.lift()
+                    except Exception:
+                        pass
+                try:
+                    if h_lift.winfo_exists():
+                        h_lift.after(0, _lift_hud_post_pf)
+                except Exception:
+                    pass
 
     def on_close(event=None, force=False):
         global settings_win_open, first_poll_of_launch
@@ -47296,6 +50478,7 @@ def show_preflight_window(
             config.get("show_debug_console", False)
             or ("--console" in sys.argv)
         ),
+        "hud_top": bool(config.get("hud_always_on_top", True)),
         "updates": bool(config.get("check_updates_on_startup", False)),
         "mute": bool(config.get("mute_all_audio", False)),
         "start_win": _init_win_boot,
@@ -47409,6 +50592,35 @@ def show_preflight_window(
         )
 
     var_debug_console.trace_add("write", _on_toggle_debug_console)
+
+    var_hud_always_on_top = tk.BooleanVar(value=_prefs_trace_state["hud_top"])
+
+    def _on_toggle_hud_always_on_top(*_):
+        top_now = bool(var_hud_always_on_top.get())
+        if _prefs_trace_state.get("suppress_user_toggle"):
+            _prefs_trace_state["hud_top"] = top_now
+            return
+        if top_now == _prefs_trace_state["hud_top"]:
+            return
+        _prefs_trace_state["hud_top"] = top_now
+        config["hud_always_on_top"] = top_now
+        save_config(config)
+        try:
+            _sync_hud_window_mode(
+                globals().get("hud_root"),
+                force=True,
+                lift_if_topmost=bool(top_now and not settings_win_open),
+            )
+            if top_now:
+                if pf.winfo_exists():
+                    pf.lift()
+                p_dlg_top = _prefs_modal_refs.get("dlg")
+                if p_dlg_top is not None and p_dlg_top.winfo_exists():
+                    p_dlg_top.lift()
+        except Exception:
+            pass
+
+    var_hud_always_on_top.trace_add("write", _on_toggle_hud_always_on_top)
 
     var_check_updates_on_startup = tk.BooleanVar(
         value=_prefs_trace_state["updates"]
@@ -48971,6 +52183,12 @@ def show_preflight_window(
                                             prefetched_window=sw_prefetched_win,
                                         )
                                 _refresh_ignored_positions_pill()
+                                try:
+                                    flush_adapter_cf_unwrap_to_config(
+                                        _acct_sw_ad, cfg=config, save_disk=True
+                                    )
+                                except Exception:
+                                    pass
                                 _render_card3_telemetry_live(force=True)
                                 try:
                                     refresh_smart_dimming()
@@ -49000,6 +52218,12 @@ def show_preflight_window(
                             if getattr(active_adapter, "last_positions_fetch_ok", True):
                                 _initial_positions_verified = True
                             current_is_flat = bool(is_fl_now)
+                            try:
+                                flush_adapter_cf_unwrap_to_config(
+                                    active_adapter, cfg=config, save_disk=True
+                                )
+                            except Exception:
+                                pass
                 eq_str = f"${start_equity:,.2f} (Saved)"
             elif defer_to_bg:
                 _pf_initial_shown["needs_bg_sync"] = True
@@ -49024,9 +52248,20 @@ def show_preflight_window(
                     current_is_flat = True
                 if eq is not None and eq > 0:
                     start_equity = round(eq - live_opnl, 2)
+                    if hasattr(active_adapter, "reset_cash_flow_unwrap"):
+                        try:
+                            active_adapter.reset_cash_flow_unwrap()
+                        except Exception:
+                            pass
                     anchor_cash_flow = (
                         active_adapter.get_last_intraday_cash_flow()
                     )
+                    try:
+                        flush_adapter_cf_unwrap_to_config(
+                            active_adapter, cfg=config, save_disk=True
+                        )
+                    except Exception:
+                        pass
                     force_reanchor = True
                     eq_str = f"${start_equity:,.2f} (Live)"
                 else:
@@ -50843,7 +54078,7 @@ def show_preflight_window(
         copy_to_clipboard=True,
         save_downloads_copy=True,
     ):
-        """Generates ~/enforcer_log_sanitized.txt (and optionally copies to
+        """Generates ~/.pnl_enforcer/enforcer_log_sanitized.txt (and optionally copies to
         ~/Downloads and the clipboard ONLY on explicit manual export/fallback)."""
         if not os.path.exists(LOG_PATH):
             init_daily_log()
@@ -50856,6 +54091,9 @@ def show_preflight_window(
             sanitized_txt = f"{report_header}{sanitized_txt}"
         if extra_tail:
             sanitized_txt = f"{sanitized_txt}{extra_tail}"
+        san_dir = os.path.dirname(os.path.abspath(SANITIZED_LOG_PATH))
+        if san_dir:
+            os.makedirs(san_dir, exist_ok=True)
         with open(SANITIZED_LOG_PATH, "w", encoding="utf-8") as sf:
             sf.write(sanitized_txt)
         if save_downloads_copy:
@@ -51818,7 +55056,7 @@ def show_preflight_window(
                 )
                 spans = _build_fail_bullet_spans() + [
                     (f"• Your bug description + {logs_saved_desc} were copied to clipboard and saved to ", ("body",)),
-                    (" ~/enforcer_log_sanitized.txt ", ("body", "pill_blue")),
+                    (f" {_mask_user_path(SANITIZED_LOG_PATH).replace(chr(92), '/')} ", ("body", "pill_blue")),
                     (".\n", ("body",)),
                     ("• You can click ", ("body",)),
                     (" 🐞 Report Bug ", ("body", "pill_amber")),
@@ -54972,6 +58210,7 @@ def show_preflight_window(
                     var_auto_share_logs.get()
                 )
                 new_cfg["show_debug_console"] = bool(var_debug_console.get())
+                new_cfg["hud_always_on_top"] = bool(var_hud_always_on_top.get())
                 new_cfg["check_updates_on_startup"] = bool(
                     var_check_updates_on_startup.get()
                 )
@@ -55020,6 +58259,9 @@ def show_preflight_window(
                 rebuild_hud_columns()
                 _sync_hud_demo_pad_button_visibility()
                 _sync_hud_settings_btn_state(is_flat_now=current_is_flat)
+                _sync_hud_window_mode(
+                    globals().get("hud_root"), force=True, lift_if_topmost=False
+                )
                 if mute_btn is not None:
                     if alarm_active and not cooldown_active:
                         mute_btn.config(
@@ -55247,6 +58489,7 @@ def show_preflight_window(
                 var_auto_share_logs.get()
             )
             new_cfg["show_debug_console"] = bool(var_debug_console.get())
+            new_cfg["hud_always_on_top"] = bool(var_hud_always_on_top.get())
             new_cfg["check_updates_on_startup"] = bool(
                 var_check_updates_on_startup.get()
             )
@@ -56053,6 +59296,9 @@ def show_preflight_window(
                 rebuild_hud_columns()
                 _sync_hud_demo_pad_button_visibility()
                 _sync_hud_settings_btn_state(is_flat_now=current_is_flat)
+                _sync_hud_window_mode(
+                    globals().get("hud_root"), force=True, lift_if_topmost=False
+                )
 
                 if mute_btn is not None:
                     if alarm_active and not cooldown_active:
@@ -59356,7 +62602,7 @@ def show_preflight_window(
         attach_tooltip(
             btn_backfill_logs,
             "Backfill Past Logs (One-Time Import · Immutable Once Saved):\n"
-            "• Scans ~/enforcer_logs/ (up to 90 days) for earlier trading days not yet in your ledger\n"
+            "• Scans ~/.pnl_enforcer/logs/ (up to 90 days) for earlier trading days not yet in your ledger\n"
             "  — fills in earlier weekdays right now AND prepares your ledger for Calendar View.\n"
             "• Preserves Ignored Swing isolation and mid-day Re-Zero segments from your logs,\n"
             "  and flags any day where next morning's opening balance drifted after Enforcer closed.\n"
@@ -60268,7 +63514,7 @@ def show_preflight_window(
 
             tk.Label(
                 bf_dlg,
-                text="Imports swing-neutralized sessions from ~/enforcer_logs/ (90-day archive) for Weekly PnL & upcoming Calendar View:",
+                text="Imports swing-neutralized sessions from ~/.pnl_enforcer/logs/ (90-day archive) for Weekly PnL & upcoming Calendar View:",
                 font=("Arial", 9, "bold"),
                 fg="#94a3b8",
                 bg="#0d1117",
@@ -60347,7 +63593,7 @@ def show_preflight_window(
             rows_host.pack(fill="x")
             tk.Label(
                 rows_host,
-                text="⏳ Scanning ~/enforcer_logs/ for unsaved trading days...",
+                text="⏳ Scanning ~/.pnl_enforcer/logs/ for unsaved trading days...",
                 font=("Segoe UI", 9, "bold"),
                 fg="#7dd3fc",
                 bg="#131922",
@@ -60560,7 +63806,7 @@ def show_preflight_window(
                         "✓ All logged days from this week are already saved & locked in your ledger.\n"
                         "Switch to 'All Archived Logs (90d · Calendar)' above to check older weeks."
                         if (sc_mode == "week" and len(bf_state["row_models"]) > 0)
-                        else "✓ No unsaved historical trading logs found in ~/enforcer_logs/ for this account."
+                        else "✓ No unsaved historical trading logs found in ~/.pnl_enforcer/logs/ for this account."
                     )
                     tk.Label(
                         rows_host,
@@ -62891,18 +66137,23 @@ def show_preflight_window(
                 except Exception:
                     pass
                 finally:
+                    dry_run_lock_active = False
                     if overlay is not None:
                         try:
                             overlay.close()
                         except Exception:
                             pass
-                    dry_run_lock_active = False
                     try:
                         pf.after(
                             0,
                             lambda: (
                                 _sync_prefs_modal_state(),
                                 refresh_smart_dimming(),
+                                _sync_hud_window_mode(
+                                    globals().get("hud_root"),
+                                    force=True,
+                                    lift_if_topmost=False,
+                                ),
                             ),
                         )
                     except Exception:
@@ -65003,6 +68254,32 @@ def show_preflight_window(
 
         r_dbg_con = tk.Frame(sec3, bg="#131922")
         r_dbg_con.pack(fill="x", pady=(6, 0))
+        cb_hud_top = make_glass_checkbutton(
+            r_dbg_con,
+            text="Keep HUD Always on Top",
+            variable=var_hud_always_on_top,
+            font=("Arial", 10, "bold"),
+            fg="#dce4ee",
+            bg="#131922",
+            accent_hex="#0284c7",
+            check_hex="#38bdf8",
+            anchor="w",
+        )
+        cb_hud_top.pack(side="left")
+        _prefs_modal_refs["cb_hud_top"] = cb_hud_top
+        attach_tooltip(
+            cb_hud_top,
+            "Keep HUD Always on Top (ON by default · applies instantly):\n"
+            "• Checked (ON): Floats the HUD above your charts and trading platforms on your active desktop.\n"
+            "• Unchecked (OFF): Lets other windows cover the passive HUD and lets you move it to another\n"
+            "  Windows Virtual Desktop or minimize it to the Taskbar via the HUD '—' button.\n"
+            "• Safety Override Always Active: Even when unchecked or minimized, any real Warning Siren,\n"
+            "  Stop Breach, Halt Watch, or Lockout automatically pops the HUD above all windows and\n"
+            "  across all Virtual Desktops (without stealing keyboard focus) until acknowledged.\n"
+            "• Kept separate from 'Restore Defaults' and 'Undo Edits' so risk preset resets never\n"
+            "  change your HUD pinning preference.",
+        )
+
         cb_dbg_con = make_glass_checkbutton(
             r_dbg_con,
             text="Show Background Debug Terminal",
@@ -65010,9 +68287,9 @@ def show_preflight_window(
             font=("Arial", 10, "bold"),
             fg="#94a3b8",
             bg="#131922",
-            anchor="w",
+            anchor="e",
         )
-        cb_dbg_con.pack(side="left")
+        cb_dbg_con.pack(side="right", padx=(18, 0))
         attach_tooltip(
             cb_dbg_con,
             "Show Background Debug Terminal (Developer / Diagnostic Mode):\n"
@@ -71598,16 +74875,19 @@ def show_preflight_window(
             body_frame.columnconfigure(0, uniform="pf_cols")
             body_frame.columnconfigure(1, uniform="pf_cols")
             apply_dark_title_bar(pf)
+            _apply_win32_window_icon(pf)
             pf.deiconify()
             pf.lift()
         else:
             body_frame.columnconfigure(0, uniform="pf_cols")
             body_frame.columnconfigure(1, uniform="pf_cols")
+            _apply_win32_window_icon(pf)
             center_dialog_over_parent(
                 pf, parent=parent, width=pf_w, height=pf_h, grab=False
             )
     except Exception:
         try:
+            _apply_win32_window_icon(pf)
             pf.deiconify()
         except Exception:
             pass
@@ -71996,6 +75276,11 @@ def show_preflight_window(
                             current_is_flat = True
                         if eq_now is not None and eq_now > 0:
                             start_equity = round(eq_now - live_opnl, 2)
+                            if hasattr(ad, "reset_cash_flow_unwrap"):
+                                try:
+                                    ad.reset_cash_flow_unwrap()
+                                except Exception:
+                                    pass
                             anchor_cash_flow = ad.get_last_intraday_cash_flow()
                             force_reanchor = True
                             _card3_base_cache["eq_str"] = (
@@ -72006,6 +75291,12 @@ def show_preflight_window(
                                 "Will anchor on first API poll"
                             )
                     _refresh_ignored_positions_pill()
+                    try:
+                        flush_adapter_cf_unwrap_to_config(
+                            ad, cfg=config, save_disk=True
+                        )
+                    except Exception:
+                        pass
                     _render_card3_telemetry_live(force=True)
                     try:
                         refresh_smart_dimming()
@@ -72345,6 +75636,7 @@ hud_breach_banner_frame = None
 hud_breach_banner_title_lbl = None
 hud_breach_banner_sub_lbl = None
 hud_settings_btn = None
+hud_minimize_btn = None
 hud_close_btn = None
 hud_mute_btn = None
 hud_demo_top_bar = None
@@ -72956,6 +76248,8 @@ def get_saved_hud_position(w_px, h_px=88, fallback_widget=None):
         try:
             ix = int(round(float(raw_x)))
             iy = int(round(float(raw_y)))
+            if ix <= -30000 or iy <= -30000:
+                return 50, 50
             m_left, m_top, m_right, m_bottom = get_monitor_work_area(
                 ix + int(w_px) // 2,
                 iy + int(h_px) // 2,
@@ -73705,6 +76999,10 @@ def _sync_hud_bottom_bar_layout():
             )
     except Exception:
         pass
+    try:
+        _sync_hud_minimize_btn_state()
+    except Exception:
+        pass
     _sync_hud_demo_pad_button_visibility()
     try:
         if hud_mute_btn is not None and hud_mute_btn.winfo_exists():
@@ -73984,11 +77282,14 @@ def rebuild_hud_columns():
             cur_x, cur_y = get_saved_hud_position(
                 w_px, h_px, fallback_widget=hud_root
             )
-        elif hud_root.winfo_ismapped() or _hud_hidden_by_overlay:
+        elif (
+            (hud_root.winfo_ismapped() or _hud_hidden_by_overlay)
+            and not _is_hud_minimized(hud_root)
+        ):
             hud_root.update_idletasks()
             cur_x = int(hud_root.winfo_x())
             cur_y = int(hud_root.winfo_y())
-            if cur_x == 0 and cur_y == 0:
+            if (cur_x == 0 and cur_y == 0) or cur_x <= -30000 or cur_y <= -30000:
                 cur_x, cur_y = 50, 50
         else:
             cur_x, cur_y = 50, 50
@@ -74000,6 +77301,7 @@ def rebuild_hud_columns():
         hud_root.geometry(f"{w_px}x{h_px}+{int(cur_x)}+{int(cur_y)}")
     _seed_hud_columns_from_known_state()
     _sync_hud_bottom_bar_layout()
+    _sync_hud_window_mode(hud_root, force=False, lift_if_topmost=False)
 
 
 def _seed_hud_columns_from_known_state():
@@ -74329,8 +77631,12 @@ def update_gui(
     if not settings_win_open and not _hud_hidden_by_overlay and not ov_open and ui_labels:
         try:
             top = ui_labels[0].winfo_toplevel()
-            top.attributes("-topmost", True)
-            top.lift()
+            _sync_hud_window_mode(
+                top,
+                force=False,
+                lift_if_topmost=True,
+                restore_if_urgent=True,
+            )
         except Exception:
             pass
     elif ov_open and hud_root is not None:
@@ -76426,10 +79732,13 @@ class HudDragController:
                 pass
             self._save_after_id = None
         try:
-            if self.root.winfo_exists():
-                config["hud_x"] = int(self.root.winfo_x())
-                config["hud_y"] = int(self.root.winfo_y())
-                self._flush_pos_cb()
+            if self.root.winfo_exists() and not _is_hud_minimized(self.root):
+                nx = int(self.root.winfo_x())
+                ny = int(self.root.winfo_y())
+                if nx > -30000 and ny > -30000:
+                    config["hud_x"] = nx
+                    config["hud_y"] = ny
+                    self._flush_pos_cb()
         except Exception:
             pass
 
@@ -76453,14 +79762,14 @@ class HudDragController:
 def start_gui():
     global acct_badge_lbl, hud_root, hud_grid_frame
     global hud_ui_labels, hud_start_move_fn, hud_do_move_fn, hud_end_move_fn
-    global hud_settings_btn, hud_close_btn, hud_mute_btn
+    global hud_settings_btn, hud_minimize_btn, hud_close_btn, hud_mute_btn
     global hud_panic_flatten_btn, hud_panic_hold_ctrl, hud_demo_pad_btn
     global hud_demo_top_bar, hud_demo_top_lbl
     root = tk.Tk()
     hud_root = root
+    root.withdraw()
     root.title(f"PnL Enforcer v{APP_VERSION}")
     root.overrideredirect(True)
-    root.attributes("-topmost", True)
     active_init_cols = get_active_hud_columns(config)
     w_init = compute_hud_width(len(active_init_cols))
     h_init = _compute_hud_height(active_init_cols)
@@ -76470,7 +79779,12 @@ def start_gui():
     root.geometry(f"{w_init}x{h_init}+{init_x}+{init_y}")
     root.config(bg="#1a1a1a")
 
-    hud_move_save_state = {"after_id": None}
+    hud_move_save_state = {
+        "after_id": None,
+        "last_valid_x": int(init_x),
+        "last_valid_y": int(init_y),
+        "first_mapped": False,
+    }
 
     def _flush_hud_pos_to_disk():
         aid = hud_move_save_state.get("after_id")
@@ -76481,14 +79795,68 @@ def start_gui():
             except Exception:
                 pass
         try:
+            cx = config.get("hud_x")
+            cy = config.get("hud_y")
+            if cx is not None and cy is not None:
+                ix = int(round(float(cx)))
+                iy = int(round(float(cy)))
+                if ix <= -30000 or iy <= -30000:
+                    config["hud_x"] = hud_move_save_state["last_valid_x"]
+                    config["hud_y"] = hud_move_save_state["last_valid_y"]
+                else:
+                    hud_move_save_state["last_valid_x"] = ix
+                    hud_move_save_state["last_valid_y"] = iy
+        except Exception:
+            pass
+        try:
             save_config(config)
         except Exception:
             pass
+
+    root._flush_hud_pos_fn = _flush_hud_pos_to_disk
 
     drag_ctrl = HudDragController(root, _flush_hud_pos_to_disk)
     root._drag_ctrl = drag_ctrl
     root.bind("<FocusOut>", drag_ctrl.on_focus_out, add="+")
     root.bind("<Motion>", drag_ctrl.on_idle_motion_guard, add="+")
+
+    def _on_hud_first_map(_event=None):
+        if _event is not None and getattr(_event, "widget", None) is not root:
+            return
+        if not hud_move_save_state["first_mapped"]:
+            hud_move_save_state["first_mapped"] = True
+            _sync_hud_window_mode(
+                root,
+                force=True,
+                lift_if_topmost=bool(
+                    config.get("hud_always_on_top", True)
+                    or is_hud_urgent_topmost_override()
+                ),
+            )
+
+    def _on_hud_unmap(_event=None):
+        if _event is not None and getattr(_event, "widget", None) is not root:
+            return
+        # Never mistake our intentional SW_HIDE -> SetWindowLongPtrW -> SW_SHOWNOACTIVATE
+        # style swap or Penalty Box overlay hide for a user minimize.
+        if getattr(root, "_enforcer_style_swap_in_progress", False):
+            return
+        if _hud_hidden_by_overlay:
+            return
+        if _is_hud_minimized(root):
+            try:
+                hide_all_tooltips()
+            except Exception:
+                pass
+            try:
+                drag_ctrl.cancel_drag(heal_os=False)
+            except Exception:
+                pass
+            if is_hud_urgent_topmost_override():
+                _promote_hud_for_urgent_alert(restore_if_minimized=True)
+
+    root.bind("<Map>", _on_hud_first_map, add="+")
+    root.bind("<Unmap>", _on_hud_unmap, add="+")
 
     start_move = drag_ctrl.start_move
     do_move = drag_ctrl.do_move
@@ -76572,10 +79940,13 @@ def start_gui():
                 pass
         try:
             drag_ctrl.cancel_drag(heal_os=False)
-            if root.winfo_exists():
-                config["hud_x"] = int(root.winfo_x())
-                config["hud_y"] = int(root.winfo_y())
-                _flush_hud_pos_to_disk()
+            if root.winfo_exists() and not _is_hud_minimized(root):
+                cx = int(root.winfo_x())
+                cy = int(root.winfo_y())
+                if cx > -30000 and cy > -30000:
+                    config["hud_x"] = cx
+                    config["hud_y"] = cy
+                    _flush_hud_pos_to_disk()
         except Exception:
             pass
         _flush_session_and_ledger_on_exit()
@@ -76670,6 +80041,36 @@ def start_gui():
     )
     close_btn.pack(side="right", padx=(2, 2))
     hud_close_btn = close_btn
+
+    minimize_btn = make_stadium_button(
+        bottom_bar,
+        text="—",
+        font=("Arial", 9, "bold"),
+        fill_color="#141820",
+        fill_top_color="#1c212b",
+        border_color="#2e3746",
+        hover_fill="#182230",
+        hover_fill_top="#223044",
+        hover_border="#38bdf8",
+        fg="#94a3b8",
+        hover_fg="#ffffff",
+        canvas_bg="#1a1a1a",
+        width=26,
+        height=24,
+        auto_width=False,
+        command=lambda: minimize_hud(root),
+    )
+    minimize_btn.pack(side="right", padx=(0, 2))
+    hud_minimize_btn = minimize_btn
+    attach_hud_widget_tooltip(
+        minimize_btn,
+        root,
+        "Minimize HUD to Windows Taskbar:\n"
+        "• Keeps PnL Enforcer running and protecting your account in the background.\n"
+        "• Click PnL Enforcer on your Windows Taskbar anytime to bring the HUD back.\n"
+        "• Any real Warning Siren, Stop Breach, Halt Watch, or Lockout automatically pops\n"
+        "  the HUD back up across all Virtual Desktops (without stealing focus).",
+    )
 
     init_bg, init_fg, init_rim, init_glow = get_idle_button_style()
     init_fh = _get_feed_health_state(advance_streak=False)
@@ -76799,8 +80200,19 @@ def start_gui():
     attach_hud_mute_tooltip(mute_btn, root)
     _apply_hud_status_pill_state(mute_btn, advance_streak=False)
     _sync_hud_bottom_bar_layout()
+    root.deiconify()
+    root.update_idletasks()
+    _sync_hud_window_mode(
+        root,
+        force=True,
+        lift_if_topmost=bool(
+            config.get("hud_always_on_top", True)
+            or is_hud_urgent_topmost_override()
+        ),
+    )
 
     _feed_tick_state = {"last_mono": 0.0}
+    _hud_vis_heal_streak = [0]
 
     def _tick_loss_streak_hud():
         """Updates the live Loss Streak countdown timer on the HUD at 200ms
@@ -76821,6 +80233,7 @@ def start_gui():
                     )
                 ):
                     _restore_hud_after_overlay(lift_hud=True)
+            _check_and_heal_hud_visibility(root, _hud_vis_heal_streak)
             if consecutive_api_failures == 0 and not api_disconnect_alerted:
                 prev_cnt = len(recent_loss_timestamps)
                 active_cols = get_active_hud_columns(config)
@@ -78572,6 +81985,12 @@ def execute_version_rollback(
         f"Rolled back PnL Enforcer from v{APP_VERSION} to v{prev_ver} "
         f"(skipped_update_version={APP_VERSION}).",
     )
+    if (
+        _last_restored_prev_predates_data_dir
+        and _is_currently_using_canonical_data_dir()
+    ):
+        if _reverse_migrate_canonical_to_legacy():
+            _record_skipped_update_version_on_disk(APP_VERSION)
     if callable(cancel_pf_fn):
         try:
             cancel_pf_fn()
@@ -79786,6 +83205,11 @@ def relocate_desktop_install(
             )
             lnk_target = os.path.join(desk_dir, "PnL Enforcer.lnk")
             dst_ico_p = os.path.join(target_dir, "enforcer.ico")
+            resolved_lnk_ico = (
+                dst_ico_p
+                if os.path.isfile(dst_ico_p)
+                else _resolve_app_icon_path()
+            )
             eff_sc_fn = (
                 shortcut_fn
                 if callable(shortcut_fn)
@@ -79795,7 +83219,11 @@ def relocate_desktop_install(
                 lnk_target,
                 dst_bat_path,
                 target_dir,
-                icon_path=(dst_ico_p if os.path.isfile(dst_ico_p) else ""),
+                icon_path=(
+                    resolved_lnk_ico
+                    if (resolved_lnk_ico and os.path.isfile(resolved_lnk_ico))
+                    else ""
+                ),
                 description="Launch PnL Enforcer",
                 window_style=7,
             )
@@ -80528,7 +83956,6 @@ def show_release_notes_dialog(
             pass
 
 
-UPDATE_CHECK_STAMP_PATH = os.path.join(USER_HOME, ".enforcer_update_check_ts")
 _last_update_payload_source = {"origin": "github", "source_url": ""}
 _SINGLE_INSTANCE_MUTEX_HANDLE = None
 SINGLE_INSTANCE_MUTEX_NAME = "Local\\PnLEnforcerBeta_SingleInstance_Mutex"
@@ -80628,6 +84055,9 @@ def _fetch_available_update_payload(
                 pass
         if use_stamp:
             try:
+                st_dir = os.path.dirname(os.path.abspath(UPDATE_CHECK_STAMP_PATH))
+                if st_dir:
+                    os.makedirs(st_dir, exist_ok=True)
                 with open(UPDATE_CHECK_STAMP_PATH, "w", encoding="utf-8") as sf:
                     sf.write(f"{now_ts:.3f}")
             except Exception:
@@ -82175,12 +85605,15 @@ if __name__ == "__main__":
             except Exception:
                 pass
         sys.exit(0)
+    _bind_data_layout(_detect_active_data_layout())
     if "--check-update" in sys.argv:
         _configure_console_window(hide_unless_debug=False)
         check_for_updates_cli(restart_on_update=False, skip_if_recent=False)
         sys.exit(0)
-    _configure_console_window(hide_unless_debug=True)
     _ensure_single_instance_or_exit()
+    migrate_legacy_home_files()
+    ICON_PATH = _resolve_app_icon_path() or ICON_PATH
+    _configure_console_window(hide_unless_debug=True)
     init_daily_log()
     print("\n=========================================")
     print(f"  INITIALIZING PnL ENFORCER BETA v{APP_VERSION}  ")
