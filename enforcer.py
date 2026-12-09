@@ -5,7 +5,7 @@ Not financial advice; no guarantee of loss prevention; not affiliated with Schwa
 See LICENSE.txt for full terms, limitation of liability, and indemnification.
 """
 
-APP_VERSION = "0.9.102"
+APP_VERSION = "0.9.103"
 
 import os
 import io
@@ -5213,7 +5213,11 @@ def _is_schwab_cancel_memo_warm_blocked(ad):
         or broker_reconfig_in_progress
         or consecutive_api_failures > 0
         or api_disconnect_alerted
-        or time.time() < float(getattr(ad, "_rate_limit_until", 0.0) or 0.0)
+        or (
+            0.0
+            < (float(getattr(ad, "_rate_limit_until", 0.0) or 0.0) - time.time())
+            <= 10.0
+        )
         or time.monotonic() < float(getattr(ad, "_verify_active_until", 0.0) or 0.0)
     )
 
@@ -10019,7 +10023,7 @@ def format_config_summary(cfg):
         f"Vol={_clamp_alarm_volume_pct(cfg.get('alarm_volume_pct', DEFAULT_ALARM_VOLUME_PCT))}% | "
         f"Voice={'ON' if cfg.get('enable_voice_cues', True) else 'OFF'} | "
         f"UpChime={'ON' if cfg.get('enable_upside_chime', True) else 'OFF'} | "
-        f"Sting={'ON' if cfg.get('enable_lockout_sting', False) else 'OFF'} | "
+        f"Sting={f'ON({len(get_verified_lockout_sting_clips())}/{len(LOCKOUT_STING_CLIPS)})' if cfg.get('enable_lockout_sting', False) else 'OFF'} | "
         f"Push={push_str} | "
         f"ResetSwitch={'ON' if cfg.get('reset_at_925', True) else 'OFF'} | "
         f"IgnorePrePos={'ON' if cfg.get('ignore_preexisting_positions', True) else 'OFF'} | "
@@ -18026,6 +18030,43 @@ class SchwabAdapter:
         self._token_hard_expired = False
         _set_broker_reauth_required("SCHWAB", False)
 
+    def _clamp_rate_limit_for_clock_step(self, now_ts=None):
+        """Clamps Schwab wall-clock rate-limit timestamps if the OS clock stepped
+        backward (NTP/DST), preventing 300s+ backoff wedges or muted 429 logs."""
+        self._ensure_orders_cache_infra()
+        with self._cache_lock:
+            now_c = time.time() if now_ts is None else float(now_ts)
+            rl_cur = float(getattr(self, "_rate_limit_until", 0.0) or 0.0)
+            if rl_cur > (now_c + 10.0):
+                self._rate_limit_until = now_c + 2.5
+            last_log_cur = float(getattr(self, "_last_429_log_ts", 0.0) or 0.0)
+            if last_log_cur > now_c:
+                self._last_429_log_ts = 0.0
+            return now_c
+
+    def _record_schwab_429_backoff(self, now_ts=None, consume_log_slot=False):
+        """Records a 2.5s Schwab HTTP 429 backoff under `_cache_lock` with
+        backward-clock clamping and returns `(now_c, should_log_warn)`.
+        Only consumes `_last_429_log_ts` when `consume_log_slot=True` (so
+        position-read 429s never silence `fetch_account_data` WARN logs)."""
+        self._ensure_orders_cache_infra()
+        with self._cache_lock:
+            now_c = time.time() if now_ts is None else float(now_ts)
+            rl_cur = float(getattr(self, "_rate_limit_until", 0.0) or 0.0)
+            if rl_cur > (now_c + 10.0):
+                rl_cur = 0.0
+            self._rate_limit_until = max(rl_cur, now_c + 2.5)
+            last_log_cur = float(getattr(self, "_last_429_log_ts", 0.0) or 0.0)
+            if last_log_cur > now_c:
+                last_log_cur = 0.0
+                self._last_429_log_ts = 0.0
+            should_log = False
+            if consume_log_slot:
+                should_log = (now_c - last_log_cur) >= 30.0
+                if should_log:
+                    self._last_429_log_ts = now_c
+            return now_c, should_log
+
     def _ensure_orders_cache_infra(self):
         if not hasattr(self, "_cache_lock") or self._cache_lock is None:
             self._cache_lock = threading.Lock()
@@ -20657,12 +20698,13 @@ class SchwabAdapter:
     ):
         """Returns ONLY Equity positions for Auto-Flatten, or None on API error."""
         snap_gen_at_start = self._snapshot_gen
+        now_eq = self._clamp_rate_limit_for_clock_step()
         with self._cache_lock:
             cached = self._last_open_eq.get(self.account_id)
         if (
             allow_stale_cache
             and cached
-            and (time.time() - cached[0]) < 0.45
+            and 0.0 <= (now_eq - cached[0]) < 0.45
             and (cached[1] or cache_empty_ok)
         ):
             return [
@@ -20676,9 +20718,9 @@ class SchwabAdapter:
         if (
             not pace_for_verify
             and allow_stale_cache
-            and time.time() < self._rate_limit_until
+            and now_eq < self._rate_limit_until
             and cached
-            and (time.time() - cached[0]) <= 2.5
+            and 0.0 <= (now_eq - cached[0]) <= 2.5
             and (cached[1] or cache_empty_ok)
         ):
             return [
@@ -20694,7 +20736,8 @@ class SchwabAdapter:
                 float(getattr(self, "_verify_active_until", 0.0) or 0.0),
                 time.monotonic() + 4.0,
             )
-            rl_rem = float(getattr(self, "_rate_limit_until", 0.0) or 0.0) - time.time()
+            now_v = self._clamp_rate_limit_for_clock_step()
+            rl_rem = float(getattr(self, "_rate_limit_until", 0.0) or 0.0) - now_v
             if rl_rem > 0.0:
                 _touch_data_loop_heartbeat()
                 time.sleep(min(3.0, rl_rem))
@@ -20757,9 +20800,7 @@ class SchwabAdapter:
                         self._last_open_opt[self.account_id] = (now_t, list(open_opt))
                 return open_eq
             if resp.status_code == 429:
-                self._rate_limit_until = max(
-                    self._rate_limit_until, time.time() + 2.5
-                )
+                self._record_schwab_429_backoff()
             log_event(
                 "ERROR",
                 f"get_open_equity_positions HTTP {resp.status_code}"
@@ -20767,9 +20808,7 @@ class SchwabAdapter:
         except Exception as e:
             err_s = str(e)
             if "429" in err_s or "too many requests" in err_s.lower():
-                self._rate_limit_until = max(
-                    self._rate_limit_until, time.time() + 2.5
-                )
+                self._record_schwab_429_backoff()
             log_event(
                 "ERROR",
                 f"Schwab get_open_equity_positions exception: {e}"
@@ -20782,7 +20821,7 @@ class SchwabAdapter:
                     if self._snapshot_gen == snap_gen_at_start
                     else None
                 )
-            if cached and (time.time() - cached[0]) <= 10.0 and cached[1]:
+            if cached and 0.0 <= (time.time() - cached[0]) <= 10.0 and cached[1]:
                 log_event(
                     "FLATTEN",
                     "Using cached Schwab open equity snapshot (<10s) after API error."
@@ -20806,12 +20845,13 @@ class SchwabAdapter:
         """Returns ONLY Option positions (symbol, qty) sorted with short legs
         (qty < 0) first for BETA Options Auto-Flatten, or None on API error."""
         snap_gen_at_start = self._snapshot_gen
+        now_opt = self._clamp_rate_limit_for_clock_step()
         with self._cache_lock:
             cached = self._last_open_opt.get(self.account_id)
         if (
             (allow_stale_cache or reuse_paired_eq_read)
             and cached
-            and (time.time() - cached[0]) < 0.50
+            and 0.0 <= (now_opt - cached[0]) < 0.50
         ):
             return [
                 item
@@ -20821,9 +20861,9 @@ class SchwabAdapter:
         if (
             not pace_for_verify
             and allow_stale_cache
-            and time.time() < self._rate_limit_until
+            and now_opt < self._rate_limit_until
             and cached
-            and (time.time() - cached[0]) <= 2.5
+            and 0.0 <= (now_opt - cached[0]) <= 2.5
         ):
             return [
                 item
@@ -20835,7 +20875,8 @@ class SchwabAdapter:
                 float(getattr(self, "_verify_active_until", 0.0) or 0.0),
                 time.monotonic() + 4.0,
             )
-            rl_rem = float(getattr(self, "_rate_limit_until", 0.0) or 0.0) - time.time()
+            now_ov = self._clamp_rate_limit_for_clock_step()
+            rl_rem = float(getattr(self, "_rate_limit_until", 0.0) or 0.0) - now_ov
             if rl_rem > 0.0:
                 _touch_data_loop_heartbeat()
                 time.sleep(min(3.0, rl_rem))
@@ -20898,9 +20939,7 @@ class SchwabAdapter:
                         self._last_open_opt[self.account_id] = (now_t, list(open_opt))
                 return open_opt
             if resp.status_code == 429:
-                self._rate_limit_until = max(
-                    self._rate_limit_until, time.time() + 2.5
-                )
+                self._record_schwab_429_backoff()
             log_event(
                 "ERROR",
                 f"Schwab get_open_option_positions HTTP {resp.status_code}"
@@ -20908,9 +20947,7 @@ class SchwabAdapter:
         except Exception as e:
             err_s = str(e)
             if "429" in err_s or "too many requests" in err_s.lower():
-                self._rate_limit_until = max(
-                    self._rate_limit_until, time.time() + 2.5
-                )
+                self._record_schwab_429_backoff()
             log_event(
                 "ERROR",
                 f"Schwab get_open_option_positions exception: {e}"
@@ -20923,7 +20960,7 @@ class SchwabAdapter:
                     if self._snapshot_gen == snap_gen_at_start
                     else None
                 )
-            if cached and (time.time() - cached[0]) <= 10.0 and cached[1]:
+            if cached and 0.0 <= (time.time() - cached[0]) <= 10.0 and cached[1]:
                 log_event(
                     "FLATTEN",
                     "Using cached Schwab open option snapshot (<10s) after API error."
@@ -21474,7 +21511,7 @@ class SchwabAdapter:
             )
         snap_gen_at_start = self._snapshot_gen
         start_acct_id = self.account_id
-        now_ts = time.time()
+        now_ts = self._clamp_rate_limit_for_clock_step()
         if now_ts < self._rate_limit_until:
             with self._cache_lock:
                 cached_snap = (
@@ -21482,7 +21519,7 @@ class SchwabAdapter:
                     if self._snapshot_gen == snap_gen_at_start
                     else None
                 )
-            if cached_snap and (now_ts - cached_snap[0]) <= 15.0:
+            if cached_snap and 0.0 <= (now_ts - cached_snap[0]) <= 15.0:
                 self.last_snapshot_was_cached = True
                 return cached_snap[1]
             self.last_error = "HTTP 429"
@@ -21861,11 +21898,10 @@ class SchwabAdapter:
                         )
                 return open_res
             elif resp.status_code == 429:
-                self._rate_limit_until = max(
-                    self._rate_limit_until, time.time() + 2.5
+                now_s429, should_log_s = self._record_schwab_429_backoff(
+                    consume_log_slot=True
                 )
-                if (time.time() - self._last_429_log_ts) >= 30.0:
-                    self._last_429_log_ts = time.time()
+                if should_log_s:
                     log_event(
                         "WARN",
                         "Schwab rate limit (HTTP 429) — backing off 2.5s and holding last snapshot."
@@ -21876,7 +21912,7 @@ class SchwabAdapter:
                         if self._snapshot_gen == snap_gen_at_start
                         else None
                     )
-                if cached_snap and (time.time() - cached_snap[0]) <= 15.0:
+                if cached_snap and 0.0 <= (now_s429 - cached_snap[0]) <= 15.0:
                     self.last_snapshot_was_cached = True
                     return cached_snap[1]
                 self.last_error = "HTTP 429"
@@ -21895,11 +21931,10 @@ class SchwabAdapter:
         except Exception as e:
             err_s = str(e)
             if "429" in err_s or "too many requests" in err_s.lower():
-                self._rate_limit_until = max(
-                    self._rate_limit_until, time.time() + 2.5
+                now_se429, should_log_se = self._record_schwab_429_backoff(
+                    consume_log_slot=True
                 )
-                if (time.time() - self._last_429_log_ts) >= 30.0:
-                    self._last_429_log_ts = time.time()
+                if should_log_se:
                     log_event(
                         "WARN",
                         "Schwab rate limit (HTTP 429) — backing off 2.5s and holding last snapshot."
@@ -21910,7 +21945,7 @@ class SchwabAdapter:
                         if self._snapshot_gen == snap_gen_at_start
                         else None
                     )
-                if cached_snap and (time.time() - cached_snap[0]) <= 15.0:
+                if cached_snap and 0.0 <= (now_se429 - cached_snap[0]) <= 15.0:
                     self.last_snapshot_was_cached = True
                     return cached_snap[1]
             self.last_error = err_s
@@ -22015,6 +22050,9 @@ class WebullAdapter:
         self._logged_short_sign_syms = set()
         self._rate_limit_until = 0.0
         self._bal_rate_limit_until = 0.0
+        self._preview_rate_limit_until = 0.0
+        self._last_pos_429_diag = {}
+        self._pos_429_diag_tls = threading.local()
         self._last_bal_call_ts = 0.0
         self._prev_bal_call_ts = 0.0
         self._last_good_balance_anchor = {}
@@ -22313,6 +22351,16 @@ class WebullAdapter:
             self._rate_limit_until = 0.0
         if not hasattr(self, "_bal_rate_limit_until"):
             self._bal_rate_limit_until = 0.0
+        if not hasattr(self, "_preview_rate_limit_until"):
+            self._preview_rate_limit_until = 0.0
+        if not isinstance(getattr(self, "_last_pos_429_diag", None), dict):
+            self._last_pos_429_diag = {}
+        if getattr(self, "_pos_429_diag_tls", None) is None:
+            self._pos_429_diag_tls = threading.local()
+        if not hasattr(self, "_orders_rate_limit_until"):
+            self._orders_rate_limit_until = 0.0
+        if not hasattr(self, "_last_429_log_ts"):
+            self._last_429_log_ts = 0.0
         if not hasattr(self, "_last_bal_call_ts"):
             self._last_bal_call_ts = 0.0
         if not hasattr(self, "_prev_bal_call_ts"):
@@ -22334,24 +22382,104 @@ class WebullAdapter:
         if not hasattr(self, "_verify_active_until"):
             self._verify_active_until = 0.0
 
+    def _clamp_pos_pacing_for_clock_step_unlocked(self, now_ts, min_gap=0.0):
+        """Clamps wall-clock-future pacing timestamps and drops future call
+        history if the OS clock stepped backward (NTP/DST), preventing
+        `data_loop` or verify loops from wedging or printing negative 429 ages.
+        Caller must hold `self._pos_pace_lock`."""
+        eff_min_gap = max(0.0, float(min_gap or 0.0))
+        if self._last_pos_call_ts > now_ts:
+            self._last_pos_call_ts = now_ts
+        if self._last_dl_pos_call_ts > now_ts:
+            self._last_dl_pos_call_ts = now_ts
+        if self._bucket_last_ts > now_ts:
+            self._bucket_last_ts = now_ts
+        if self._next_pos_slot_ts > (now_ts + max(eff_min_gap, 5.0)):
+            self._next_pos_slot_ts = now_ts + eff_min_gap
+        if self._rate_limit_until > (now_ts + 10.0):
+            self._rate_limit_until = now_ts + 2.5
+        if float(getattr(self, "_bal_rate_limit_until", 0.0) or 0.0) > (now_ts + 10.0):
+            self._bal_rate_limit_until = now_ts + 2.5
+        if float(getattr(self, "_preview_rate_limit_until", 0.0) or 0.0) > (now_ts + 10.0):
+            self._preview_rate_limit_until = now_ts + 2.5
+        if float(getattr(self, "_orders_rate_limit_until", 0.0) or 0.0) > (now_ts + 10.0):
+            self._orders_rate_limit_until = now_ts + 2.5
+        if float(getattr(self, "_last_429_log_ts", 0.0) or 0.0) > now_ts:
+            self._last_429_log_ts = 0.0
+        if self._verify_active_until > (now_ts + 10.0):
+            self._verify_active_until = now_ts + 4.0
+        if self._pos_call_timestamps:
+            self._pos_call_timestamps = [
+                t
+                for t in self._pos_call_timestamps
+                if 0.0 <= (now_ts - t) <= 65.0
+            ]
+
     def _record_pos_429_and_stats(self):
         """Drains the Webull positions token bucket on `/account/positions` HTTP 429
-        (never balance 429s) and returns `(pos_calls_10s, pos_calls_60s)`."""
+        (never balance 429s), captures short-window diagnostic counts (`c2`, `c10`,
+        `c60`, and newest up to 6 relative call ages), and returns
+        `(pos_calls_10s, pos_calls_60s)`."""
         self._ensure_pos_bucket_attrs()
         with self._pos_pace_lock:
             now_429 = time.time()
+            self._clamp_pos_pacing_for_clock_step_unlocked(
+                now_429, WEBULL_POS_MIN_INTERVAL_SEC
+            )
             self._rate_limit_until = max(self._rate_limit_until, now_429 + 2.5)
             self._pos_tokens = 0.0
             self._bucket_last_ts = now_429
-            ts_list = [
+            ts_list = sorted(
                 t
                 for t in self._pos_call_timestamps
                 if 0.0 <= (now_429 - t) <= 60.0
-            ]
+            )
             self._pos_call_timestamps = ts_list
+            c2 = sum(1 for t in ts_list if (now_429 - t) <= 2.0)
             c10 = sum(1 for t in ts_list if (now_429 - t) <= 10.0)
             c60 = len(ts_list)
+            recent_ages = [
+                round(max(0.0, now_429 - t), 2)
+                for t in reversed(ts_list[-6:])
+            ]
+            diag = {
+                "c2": c2,
+                "c10": c10,
+                "c60": c60,
+                "ages": recent_ages,
+            }
+            self._last_pos_429_diag = diag
+            try:
+                self._pos_429_diag_tls.last = diag
+            except Exception:
+                pass
             return c10, c60
+
+    def _format_pos_429_stats_suffix(self, c10, c60):
+        tls_obj = getattr(self, "_pos_429_diag_tls", None)
+        tls_diag = getattr(tls_obj, "last", None) if tls_obj is not None else None
+        diag = (
+            tls_diag
+            if (
+                isinstance(tls_diag, dict)
+                and tls_diag.get("c10") == c10
+                and tls_diag.get("c60") == c60
+            )
+            else getattr(self, "_last_pos_429_diag", None)
+        )
+        if (
+            isinstance(diag, dict)
+            and diag.get("c10") == c10
+            and diag.get("c60") == c60
+        ):
+            c2 = int(diag.get("c2", 0) or 0)
+            ages = diag.get("ages") or []
+            ages_str = ",".join(f"{float(a):.2f}s" for a in ages)
+            return (
+                f"(pos_calls_2s={c2}, pos_calls_10s={c10}, "
+                f"pos_calls_60s={c60}, ages=[{ages_str}])"
+            )
+        return f"(pos_calls_10s={c10}, pos_calls_60s={c60})"
 
     def _debit_unpaced_pos_token(self):
         """Non-blocking token debit for `pace_for_verify=False` cache misses so
@@ -22360,6 +22488,7 @@ class WebullAdapter:
         with self._pos_pace_lock:
             now_u = time.time()
             min_gap = max(0.0, float(WEBULL_POS_MIN_INTERVAL_SEC))
+            self._clamp_pos_pacing_for_clock_step_unlocked(now_u, min_gap)
             refill_s = (min_gap * (2.05 / 1.15)) if min_gap > 0.0 else 0.0
             if self._last_pos_call_ts <= 0.0:
                 self._pos_tokens = 2.0
@@ -22396,6 +22525,7 @@ class WebullAdapter:
             with self._pos_pace_lock:
                 now_p = time.time()
                 min_gap = max(0.0, float(WEBULL_POS_MIN_INTERVAL_SEC))
+                self._clamp_pos_pacing_for_clock_step_unlocked(now_p, min_gap)
                 refill_s = (min_gap * (2.05 / 1.15)) if min_gap > 0.0 else 0.0
                 eff_own_gap = min_gap if own_gap is None else float(own_gap)
                 if self._last_pos_call_ts <= 0.0:
@@ -22464,6 +22594,7 @@ class WebullAdapter:
                 with self._pos_pace_lock:
                     now_f = time.time()
                     min_gap_f = max(0.0, float(WEBULL_POS_MIN_INTERVAL_SEC))
+                    self._clamp_pos_pacing_for_clock_step_unlocked(now_f, min_gap_f)
                     self._pos_tokens = max(0.0, self._pos_tokens - 1.0)
                     self._bucket_last_ts = now_f
                     self._last_pos_call_ts = now_f
@@ -22482,6 +22613,49 @@ class WebullAdapter:
         self._reserve_pos_slot(
             own_gap=WEBULL_POS_MIN_INTERVAL_SEC, owner="verify"
         )
+
+    def _pace_preview_call(self):
+        """Read-only pacer for Webull's independent `/trade/order/preview`
+        permission probe (`150/10s`). Spaces probes gently away from active
+        backoffs and very recent positions calls (bounded <= 3.0s) WITHOUT
+        stamping `_verify_active_until`, mutating `_pos_tokens` /
+        `_pos_call_timestamps` / `_last_pos_call_ts` / `_next_pos_slot_ts`,
+        or touching `data_loop` heartbeat from the background probe thread."""
+        self._ensure_pos_bucket_attrs()
+        max_total_wait_s = 3.0
+        waited_s = 0.0
+        t_start = time.time()
+        for _ in range(24):
+            with self._pos_pace_lock:
+                now_p = time.time()
+                min_gap = max(0.0, float(WEBULL_POS_MIN_INTERVAL_SEC))
+                if min_gap <= 0.0:
+                    return
+                if now_p < t_start:
+                    t_start = now_p
+                rl_pos = float(getattr(self, "_rate_limit_until", 0.0) or 0.0)
+                rl_prev = float(getattr(self, "_preview_rate_limit_until", 0.0) or 0.0)
+                last_pos = float(getattr(self, "_last_pos_call_ts", 0.0) or 0.0)
+                if rl_pos > (now_p + 10.0):
+                    rl_pos = t_start + 2.5
+                if rl_prev > (now_p + 10.0):
+                    rl_prev = t_start + 2.5
+                if last_pos > now_p:
+                    last_pos = 0.0
+                last_due = (last_pos + min_gap) if last_pos > 0.0 else 0.0
+                due = max(now_p, rl_pos, rl_prev, last_due)
+                wait_s = due - now_p
+            if wait_s <= 0.005 or waited_s >= max_total_wait_s:
+                return
+            chunk_s = min(wait_s, 0.25, max(0.0, max_total_wait_s - waited_s))
+            if chunk_s <= 0.005:
+                return
+            t_pre = time.time()
+            time.sleep(chunk_s)
+            t_post = time.time()
+            if chunk_s >= 0.10 and (t_post - t_pre) < (chunk_s * 0.4):
+                return
+            waited_s += max(chunk_s, max(0.0, t_post - t_pre))
 
     def _prune_pending_flatten_cids(self, acct_id, live_qty_map):
         if not acct_id or not self._pending_flatten_cids:
@@ -22591,49 +22765,45 @@ class WebullAdapter:
         }
 
         def _invoke_webull_preview():
-            self._pace_position_verify_call()
-            try:
-                r = None
-                if (
-                    self.api_client is not None
-                    and hasattr(self.api_client, "get_response")
-                    and "webull" in type(self.api_client).__module__.lower()
-                ):
-                    try:
-                        from webull.trade.request.v3.preview_order_request import (
-                            PreviewOrderRequest,
-                        )
+            self._pace_preview_call()
+            r = None
+            if (
+                self.api_client is not None
+                and hasattr(self.api_client, "get_response")
+                and "webull" in type(self.api_client).__module__.lower()
+            ):
+                try:
+                    from webull.trade.request.v3.preview_order_request import (
+                        PreviewOrderRequest,
+                    )
 
-                        req = PreviewOrderRequest()
-                        req.set_account_id(account_id=acct)
-                        req.set_new_orders(new_orders=[preview_item])
-                        req.add_header("category", "US_EQUITY")
-                        r = self.api_client.get_response(req)
-                    except Exception as inner_v3_req_e:
-                        if hasattr(inner_v3_req_e, "http_status") or hasattr(
-                            inner_v3_req_e, "error_code"
-                        ):
-                            raise
-                        r = None
-                if r is None:
-                    if hasattr(self.trade_client, "order_v3") and hasattr(
-                        self.trade_client.order_v3, "preview_order"
+                    req = PreviewOrderRequest()
+                    req.set_account_id(account_id=acct)
+                    req.set_new_orders(new_orders=[preview_item])
+                    req.add_header("category", "US_EQUITY")
+                    r = self.api_client.get_response(req)
+                except Exception as inner_v3_req_e:
+                    if hasattr(inner_v3_req_e, "http_status") or hasattr(
+                        inner_v3_req_e, "error_code"
                     ):
-                        r = self.trade_client.order_v3.preview_order(
-                            acct, [preview_item]
-                        )
-                    elif hasattr(self.trade_client, "order_v2") and hasattr(
-                        self.trade_client.order_v2, "preview_order"
-                    ):
-                        r = self.trade_client.order_v2.preview_order(
-                            acct, [preview_item]
-                        )
-                    else:
-                        return ("_NO_METHOD_", None)
-                return ("_OK_", r)
-            finally:
-                with self._pos_pace_lock:
-                    self._last_pos_call_ts = time.time()
+                        raise
+                    r = None
+            if r is None:
+                if hasattr(self.trade_client, "order_v3") and hasattr(
+                    self.trade_client.order_v3, "preview_order"
+                ):
+                    r = self.trade_client.order_v3.preview_order(
+                        acct, [preview_item]
+                    )
+                elif hasattr(self.trade_client, "order_v2") and hasattr(
+                    self.trade_client.order_v2, "preview_order"
+                ):
+                    r = self.trade_client.order_v2.preview_order(
+                        acct, [preview_item]
+                    )
+                else:
+                    return ("_NO_METHOD_", None)
+            return ("_OK_", r)
 
         try:
             try:
@@ -22669,9 +22839,16 @@ class WebullAdapter:
                     )
             code = c_resp_code(resp)
             if code == 429:
+                self._ensure_pos_bucket_attrs()
                 with self._pos_pace_lock:
-                    self._rate_limit_until = max(
-                        self._rate_limit_until, time.time() + 2.5
+                    now_p429 = time.time()
+                    cur_prev_rl = float(
+                        getattr(self, "_preview_rate_limit_until", 0.0) or 0.0
+                    )
+                    if cur_prev_rl > (now_p429 + 10.0):
+                        cur_prev_rl = 0.0
+                    self._preview_rate_limit_until = max(
+                        cur_prev_rl, now_p429 + 2.5
                     )
             txt = ""
             try:
@@ -22693,9 +22870,16 @@ class WebullAdapter:
                 or "too_many_requests" in low_e
                 or "too many requests" in low_e
             ):
+                self._ensure_pos_bucket_attrs()
                 with self._pos_pace_lock:
-                    self._rate_limit_until = max(
-                        self._rate_limit_until, time.time() + 2.5
+                    now_pe429 = time.time()
+                    cur_prev_rl_e = float(
+                        getattr(self, "_preview_rate_limit_until", 0.0) or 0.0
+                    )
+                    if cur_prev_rl_e > (now_pe429 + 10.0):
+                        cur_prev_rl_e = 0.0
+                    self._preview_rate_limit_until = max(
+                        cur_prev_rl_e, now_pe429 + 2.5
                     )
             state, detail = _classify_preview_order_result(
                 http_status=http_st, body_text=full_txt, error_code=err_cd
@@ -22838,6 +23022,7 @@ class WebullAdapter:
         self._preferred_wb_history_ep = None
         self._orders_rate_limit_until = 0.0
         self._bal_rate_limit_until = 0.0
+        self._preview_rate_limit_until = 0.0
         try:
             from webull.data.data_client import DataClient
             self.data_client = DataClient(self.api_client)
@@ -22957,6 +23142,7 @@ class WebullAdapter:
             self._preferred_wb_history_ep = None
             self._orders_rate_limit_until = 0.0
             self._bal_rate_limit_until = 0.0
+            self._preview_rate_limit_until = 0.0
             self._trade_perm_cache.pop(self.account_id, None)
             self._market_data_unsubscribed_until = 0.0
             return True
@@ -24006,9 +24192,14 @@ class WebullAdapter:
             )
         if hit is not None:
             return hit
-        if time.time() < float(
+        now_ord_pre = time.time()
+        ord_rl_pre = float(
             getattr(self, "_orders_rate_limit_until", 0.0) or 0.0
-        ):
+        )
+        if ord_rl_pre > (now_ord_pre + 10.0):
+            ord_rl_pre = now_ord_pre + 2.5
+            self._orders_rate_limit_until = ord_rl_pre
+        if now_ord_pre < ord_rl_pre:
             return None
         if _is_wb_fail_cooldown_active(fail_m_pre, now_mono_pre):
             return None
@@ -24053,9 +24244,14 @@ class WebullAdapter:
                 )
             if hit2 is not None:
                 return hit2
-            if time.time() < float(
+            now_ord_in = time.time()
+            ord_rl_in = float(
                 getattr(self, "_orders_rate_limit_until", 0.0) or 0.0
-            ):
+            )
+            if ord_rl_in > (now_ord_in + 10.0):
+                ord_rl_in = now_ord_in + 2.5
+                self._orders_rate_limit_until = ord_rl_in
+            if now_ord_in < ord_rl_in:
                 return None
             if _is_wb_fail_cooldown_active(fail_m2, time.monotonic()):
                 return None
@@ -24146,11 +24342,15 @@ class WebullAdapter:
                         low_msg,
                     )
                 ):
+                    now_ord_429 = time.time()
+                    cur_ord_rl = float(
+                        getattr(self, "_orders_rate_limit_until", 0.0) or 0.0
+                    )
+                    if cur_ord_rl > (now_ord_429 + 10.0):
+                        cur_ord_rl = 0.0
                     self._orders_rate_limit_until = max(
-                        float(
-                            getattr(self, "_orders_rate_limit_until", 0.0) or 0.0
-                        ),
-                        time.time() + 2.5,
+                        cur_ord_rl,
+                        now_ord_429 + 2.5,
                     )
                     return True
                 if st_i in (401, 403):
@@ -25320,10 +25520,11 @@ class WebullAdapter:
         snap_gen_at_start = self._snapshot_gen
         with self._cache_lock:
             cached = self._last_open_eq.get(self.account_id)
+        now_eq_wb = time.time()
         if (
             allow_stale_cache
             and cached
-            and (time.time() - cached[0]) < 0.45
+            and 0.0 <= (now_eq_wb - cached[0]) < 0.45
             and (cached[1] or cache_empty_ok)
         ):
             return [
@@ -25337,9 +25538,9 @@ class WebullAdapter:
         if (
             not pace_for_verify
             and allow_stale_cache
-            and time.time() < self._rate_limit_until
+            and now_eq_wb < self._rate_limit_until
             and cached
-            and (time.time() - cached[0]) <= 2.5
+            and 0.0 <= (now_eq_wb - cached[0]) <= 2.5
             and (cached[1] or cache_empty_ok)
         ):
             return [
@@ -25423,7 +25624,7 @@ class WebullAdapter:
                 log_event(
                     "ERROR",
                     f"Webull get_open_equity_positions HTTP {res.status_code} "
-                    f"(pos_calls_10s={c10}, pos_calls_60s={c60})",
+                    f"{self._format_pos_429_stats_suffix(c10, c60)}",
                 )
             else:
                 log_event(
@@ -25437,7 +25638,7 @@ class WebullAdapter:
                 log_event(
                     "ERROR",
                     f"Webull get_open_equity_positions exception: {e} "
-                    f"(pos_calls_10s={c10}, pos_calls_60s={c60})",
+                    f"{self._format_pos_429_stats_suffix(c10, c60)}",
                 )
             else:
                 log_event(
@@ -25452,7 +25653,7 @@ class WebullAdapter:
                     if self._snapshot_gen == snap_gen_at_start
                     else None
                 )
-            if cached and (time.time() - cached[0]) <= 10.0 and cached[1]:
+            if cached and 0.0 <= (time.time() - cached[0]) <= 10.0 and cached[1]:
                 log_event(
                     "FLATTEN",
                     "Using cached Webull open equity snapshot (<10s) after API error."
@@ -25478,10 +25679,11 @@ class WebullAdapter:
         snap_gen_at_start = self._snapshot_gen
         with self._cache_lock:
             cached = self._last_open_opt.get(self.account_id)
+        now_opt_wb = time.time()
         if (
             (allow_stale_cache or reuse_paired_eq_read)
             and cached
-            and (time.time() - cached[0]) < 0.50
+            and 0.0 <= (now_opt_wb - cached[0]) < 0.50
         ):
             return [
                 item
@@ -25491,9 +25693,9 @@ class WebullAdapter:
         if (
             not pace_for_verify
             and allow_stale_cache
-            and time.time() < self._rate_limit_until
+            and now_opt_wb < self._rate_limit_until
             and cached
-            and (time.time() - cached[0]) <= 2.5
+            and 0.0 <= (now_opt_wb - cached[0]) <= 2.5
         ):
             return [
                 item
@@ -25573,7 +25775,7 @@ class WebullAdapter:
                 log_event(
                     "ERROR",
                     f"Webull get_open_option_positions HTTP {res.status_code} "
-                    f"(pos_calls_10s={c10}, pos_calls_60s={c60})",
+                    f"{self._format_pos_429_stats_suffix(c10, c60)}",
                 )
             else:
                 log_event(
@@ -25587,7 +25789,7 @@ class WebullAdapter:
                 log_event(
                     "ERROR",
                     f"Webull get_open_option_positions exception: {e} "
-                    f"(pos_calls_10s={c10}, pos_calls_60s={c60})",
+                    f"{self._format_pos_429_stats_suffix(c10, c60)}",
                 )
             else:
                 log_event(
@@ -25602,7 +25804,7 @@ class WebullAdapter:
                     if self._snapshot_gen == snap_gen_at_start
                     else None
                 )
-            if cached and (time.time() - cached[0]) <= 10.0 and cached[1]:
+            if cached and 0.0 <= (time.time() - cached[0]) <= 10.0 and cached[1]:
                 log_event(
                     "FLATTEN",
                     "Using cached Webull open option snapshot (<10s) after API error."
@@ -26208,6 +26410,23 @@ class WebullAdapter:
         bal_rl_until = float(
             getattr(self, "_bal_rate_limit_until", 0.0) or 0.0
         )
+        ver_until = float(
+            getattr(self, "_verify_active_until", 0.0) or 0.0
+        )
+        if (
+            self._rate_limit_until > (now_ts + 10.0)
+            or bal_rl_until > (now_ts + 10.0)
+            or ver_until > (now_ts + 10.0)
+            or float(getattr(self, "_last_429_log_ts", 0.0) or 0.0) > now_ts
+        ):
+            with self._pos_pace_lock:
+                now_ts = time.time()
+                self._clamp_pos_pacing_for_clock_step_unlocked(
+                    now_ts, WEBULL_POS_MIN_INTERVAL_SEC
+                )
+                bal_rl_until = float(
+                    getattr(self, "_bal_rate_limit_until", 0.0) or 0.0
+                )
         if now_ts < self._rate_limit_until or (
             not pace_as_verify and now_ts < bal_rl_until
         ):
@@ -26217,7 +26436,7 @@ class WebullAdapter:
                     if self._snapshot_gen == snap_gen_at_start
                     else None
                 )
-            if cached_snap and (now_ts - cached_snap[0]) <= 15.0:
+            if cached_snap and 0.0 <= (now_ts - cached_snap[0]) <= 15.0:
                 self.last_snapshot_was_cached = True
                 return cached_snap[1]
             self.last_error = "HTTP 429"
@@ -26233,7 +26452,7 @@ class WebullAdapter:
                         if self._snapshot_gen == snap_gen_at_start
                         else None
                     )
-                if cached_snap and (now_ts - cached_snap[0]) <= 15.0:
+                if cached_snap and 0.0 <= (now_ts - cached_snap[0]) <= 15.0:
                     self.last_snapshot_was_cached = True
                     return cached_snap[1]
 
@@ -26336,12 +26555,19 @@ class WebullAdapter:
                 return None, True, 0.0, {}, False
             if p_res.status_code == 429:
                 c10, c60 = self._record_pos_429_and_stats()
-                if (time.time() - self._last_429_log_ts) >= 30.0:
-                    self._last_429_log_ts = time.time()
+                now_p429 = time.time()
+                should_log_p429 = False
+                with self._pos_pace_lock:
+                    if self._last_429_log_ts > now_p429:
+                        self._last_429_log_ts = 0.0
+                    if (now_p429 - self._last_429_log_ts) >= 30.0:
+                        self._last_429_log_ts = now_p429
+                        should_log_p429 = True
+                if should_log_p429:
                     log_event(
                         "WARN",
                         f"Webull rate limit (HTTP 429) — backing off 2.5s and holding last snapshot "
-                        f"(pos_calls_10s={c10}, pos_calls_60s={c60})."
+                        f"{self._format_pos_429_stats_suffix(c10, c60)}."
                     )
                 with self._cache_lock:
                     cached_snap = (
@@ -26349,7 +26575,7 @@ class WebullAdapter:
                         if self._snapshot_gen == snap_gen_at_start
                         else None
                     )
-                if cached_snap and (time.time() - cached_snap[0]) <= 15.0:
+                if cached_snap and 0.0 <= (time.time() - cached_snap[0]) <= 15.0:
                     self.last_snapshot_was_cached = True
                     return cached_snap[1]
                 self.last_error = "HTTP 429"
@@ -26531,7 +26757,7 @@ class WebullAdapter:
                         if self._snapshot_gen == snap_gen_at_start
                         else None
                     )
-                if cached_snap and (time.time() - cached_snap[0]) <= 15.0:
+                if cached_snap and 0.0 <= (time.time() - cached_snap[0]) <= 15.0:
                     self.last_snapshot_was_cached = True
                     return cached_snap[1]
                 self.last_error = "HTTP 429"
@@ -26543,11 +26769,23 @@ class WebullAdapter:
             if self.account_id != start_acct_id or broker_reconfig_in_progress:
                 return None, True, 0.0, {}, False
             if b_res.status_code == 429:
-                now_b429 = time.time()
-                self._bal_rate_limit_until = max(
-                    float(getattr(self, "_bal_rate_limit_until", 0.0) or 0.0),
-                    now_b429 + 2.5,
-                )
+                should_log_b429 = False
+                with self._pos_pace_lock:
+                    now_b429 = time.time()
+                    cur_bal_rl = float(
+                        getattr(self, "_bal_rate_limit_until", 0.0) or 0.0
+                    )
+                    if cur_bal_rl > (now_b429 + 10.0):
+                        cur_bal_rl = 0.0
+                    self._bal_rate_limit_until = max(
+                        cur_bal_rl,
+                        now_b429 + 2.5,
+                    )
+                    if self._last_429_log_ts > now_b429:
+                        self._last_429_log_ts = 0.0
+                    if (now_b429 - self._last_429_log_ts) >= 30.0:
+                        self._last_429_log_ts = now_b429
+                        should_log_b429 = True
                 prev_b_ts = float(
                     getattr(self, "_prev_bal_call_ts", 0.0) or 0.0
                 )
@@ -26556,8 +26794,7 @@ class WebullAdapter:
                     if prev_b_ts > 0.0
                     else ""
                 )
-                if (now_b429 - self._last_429_log_ts) >= 30.0:
-                    self._last_429_log_ts = now_b429
+                if should_log_b429:
                     log_event(
                         "WARN",
                         f"Webull balance rate limit (HTTP 429){bal_dt_sfx} — backing off 2.5s and holding last snapshot.",
@@ -26571,7 +26808,7 @@ class WebullAdapter:
                         if self._snapshot_gen == snap_gen_at_start
                         else None
                     )
-                if cached_snap and (time.time() - cached_snap[0]) <= 15.0:
+                if cached_snap and 0.0 <= (time.time() - cached_snap[0]) <= 15.0:
                     self.last_snapshot_was_cached = True
                     return cached_snap[1]
                 self.last_error = "HTTP 429"
@@ -26766,22 +27003,39 @@ class WebullAdapter:
         except Exception as e:
             err_s = str(e)
             if "429" in err_s or "too many requests" in err_s.lower():
-                now_ex429 = time.time()
                 if call_stage == "positions":
                     c10_ex, c60_ex = self._record_pos_429_and_stats()
-                    if (now_ex429 - self._last_429_log_ts) >= 30.0:
-                        self._last_429_log_ts = now_ex429
+                    should_log_pex = False
+                    with self._pos_pace_lock:
+                        now_ex429 = time.time()
+                        if self._last_429_log_ts > now_ex429:
+                            self._last_429_log_ts = 0.0
+                        if (now_ex429 - self._last_429_log_ts) >= 30.0:
+                            self._last_429_log_ts = now_ex429
+                            should_log_pex = True
+                    if should_log_pex:
                         log_event(
                             "WARN",
-                            f"Webull rate limit (HTTP 429) — backing off 2.5s and holding last snapshot (pos_calls_10s={c10_ex}, pos_calls_60s={c60_ex})."
+                            f"Webull rate limit (HTTP 429) — backing off 2.5s and holding last snapshot {self._format_pos_429_stats_suffix(c10_ex, c60_ex)}."
                         )
                 elif call_stage == "balance":
-                    self._bal_rate_limit_until = max(
-                        float(
+                    should_log_bex = False
+                    with self._pos_pace_lock:
+                        now_ex429 = time.time()
+                        cur_bex_rl = float(
                             getattr(self, "_bal_rate_limit_until", 0.0) or 0.0
-                        ),
-                        now_ex429 + 2.5,
-                    )
+                        )
+                        if cur_bex_rl > (now_ex429 + 10.0):
+                            cur_bex_rl = 0.0
+                        self._bal_rate_limit_until = max(
+                            cur_bex_rl,
+                            now_ex429 + 2.5,
+                        )
+                        if self._last_429_log_ts > now_ex429:
+                            self._last_429_log_ts = 0.0
+                        if (now_ex429 - self._last_429_log_ts) >= 30.0:
+                            self._last_429_log_ts = now_ex429
+                            should_log_bex = True
                     prev_b_ex = float(
                         getattr(self, "_prev_bal_call_ts", 0.0) or 0.0
                     )
@@ -26790,8 +27044,7 @@ class WebullAdapter:
                         if prev_b_ex > 0.0
                         else ""
                     )
-                    if (now_ex429 - self._last_429_log_ts) >= 30.0:
-                        self._last_429_log_ts = now_ex429
+                    if should_log_bex:
                         log_event(
                             "WARN",
                             f"Webull balance rate limit (HTTP 429){bal_ex_sfx} — backing off 2.5s and holding last snapshot."
@@ -26800,11 +27053,23 @@ class WebullAdapter:
                     if syn_ex is not None:
                         return syn_ex
                 else:
-                    self._rate_limit_until = max(
-                        self._rate_limit_until, now_ex429 + 2.5
-                    )
-                    if (now_ex429 - self._last_429_log_ts) >= 30.0:
-                        self._last_429_log_ts = now_ex429
+                    should_log_gex = False
+                    with self._pos_pace_lock:
+                        now_ex429 = time.time()
+                        cur_gex_rl = float(
+                            getattr(self, "_rate_limit_until", 0.0) or 0.0
+                        )
+                        if cur_gex_rl > (now_ex429 + 10.0):
+                            cur_gex_rl = 0.0
+                        self._rate_limit_until = max(
+                            cur_gex_rl, now_ex429 + 2.5
+                        )
+                        if self._last_429_log_ts > now_ex429:
+                            self._last_429_log_ts = 0.0
+                        if (now_ex429 - self._last_429_log_ts) >= 30.0:
+                            self._last_429_log_ts = now_ex429
+                            should_log_gex = True
+                    if should_log_gex:
                         log_event(
                             "WARN",
                             "Webull rate limit (HTTP 429) — backing off 2.5s and holding last snapshot."
@@ -26815,7 +27080,7 @@ class WebullAdapter:
                         if self._snapshot_gen == snap_gen_at_start
                         else None
                     )
-                if cached_snap and (time.time() - cached_snap[0]) <= 15.0:
+                if cached_snap and 0.0 <= (time.time() - cached_snap[0]) <= 15.0:
                     self.last_snapshot_was_cached = True
                     return cached_snap[1]
                 self.last_error = "HTTP 429"
@@ -30471,6 +30736,7 @@ def sound_alarm_loop(my_gen=None):
             _settings_suppresses_alarms()
             or is_audio_effectively_silent(config)
             or _straggler_burst_playing
+            or _is_audible_standalone_sting_on_screen()
         ):
             time.sleep(0.20)
             continue
@@ -30481,6 +30747,7 @@ def sound_alarm_loop(my_gen=None):
                 or _settings_suppresses_alarms()
                 or is_audio_effectively_silent(config)
                 or _straggler_burst_playing
+                or _is_audible_standalone_sting_on_screen()
                 or is_disconnect_alarm_reason(last_alarm_reason)
                 or (my_gen is not None and my_gen != _alarm_loop_gen)
             ):
@@ -30591,6 +30858,8 @@ def trigger_alarm(reason, ui_button, context_str="", force_repeat=False):
         )
         return False
 
+    stop_active_lockout_sting(mode_filter="standalone")
+
     hum_ui = _humanize_alarm_reason(reason, for_tts=False)
     disp_sfx = f" [{hum_ui}]" if hum_ui and hum_ui != str(reason).strip() else ""
     log_event("ALARM", f"Triggered: {reason}{disp_sfx}{extra}")
@@ -30687,14 +30956,20 @@ def check_alarm_rearm(reason, current_val, threshold_val):
             )
 
 
-def _prompt_daily_breach_settings_on_unlock(ui_button=None):
+def _prompt_daily_breach_settings_on_unlock(
+    ui_button=None, _deadline_mono=None, _from_retry=False
+):
     """Automatically opens Pre-Flight Settings with the Post-Daily-Breach
     Review prompt once a Daily Stop lockout finishes, so the trader can either
-    raise their Daily Max Loss / Re-Zero Baseline or leave it disarmed."""
-    global daily_breach_settings_prompted
+    raise their Daily Max Loss / Re-Zero Baseline or leave it disarmed.
+    Waits cleanly (bounded <= 15s) while flat settlement or an active standalone
+    lockout video sting finishes before popping the Settings review."""
+    global daily_breach_settings_prompted, _daily_breach_prompt_retry_guard
+    if _from_retry:
+        _daily_breach_prompt_retry_guard = (None, 0.0)
     if daily_breach_settings_prompted:
         return
-    if not is_locked_down or not current_is_flat or settings_win_open:
+    if not is_locked_down or settings_win_open:
         return
     if is_demo_mode_active():
         # In Demo Mode, keep the user on the live HUD + Demo Simulator Pad
@@ -30702,7 +30977,40 @@ def _prompt_daily_breach_settings_on_unlock(ui_button=None):
         # would block clicks on the Demo Simulator Controls window.
         daily_breach_settings_prompted = True
         return
-    if hud_root is None or not hud_root.winfo_exists():
+    h_cur = hud_root
+    if h_cur is None:
+        return
+    try:
+        if not h_cur.winfo_exists():
+            return
+    except Exception:
+        return
+    now_m = time.monotonic()
+    eff_deadline = (
+        (now_m + 15.0) if _deadline_mono is None else float(_deadline_mono)
+    )
+    if now_m < eff_deadline and (
+        not current_is_flat or is_standalone_lockout_sting_active()
+    ):
+        prev_h, guard_until = _daily_breach_prompt_retry_guard
+        retry_active = (prev_h is h_cur) and (now_m < float(guard_until or 0.0))
+        if not retry_active:
+            _daily_breach_prompt_retry_guard = (h_cur, now_m + 1.0)
+            try:
+                h_cur.after(
+                    250,
+                    lambda: _prompt_daily_breach_settings_on_unlock(
+                        ui_button,
+                        _deadline_mono=eff_deadline,
+                        _from_retry=True,
+                    ),
+                )
+                return
+            except Exception:
+                _daily_breach_prompt_retry_guard = (None, 0.0)
+        else:
+            return
+    if not current_is_flat:
         return
     daily_breach_settings_prompted = True
     log_event(
@@ -30711,7 +31019,7 @@ def _prompt_daily_breach_settings_on_unlock(ui_button=None):
         "for limit review."
     )
     show_preflight_window(
-        parent=hud_root,
+        parent=h_cur,
         mute_btn=ui_button,
         post_daily_breach_prompt=True,
     )
@@ -32315,7 +32623,6 @@ LOCKOUT_STING_TTS_MAX_HOLD_SEC = 13.0
 LOCKOUT_STING_ASSET_TAG = "sting-assets-v1"
 LOCKOUT_STING_REMOTE_BASES = (
     f"https://github.com/DBCodez/pnl-enforcer-beta/releases/download/{LOCKOUT_STING_ASSET_TAG}/",
-    f"https://raw.githubusercontent.com/DBCodez/pnl-enforcer-beta/{LOCKOUT_STING_ASSET_TAG}/assets/lockout_videos/",
 )
 LOCKOUT_STING_BUNDLED_DIR = os.path.join(SCRIPT_DIR, "assets", "lockout_videos")
 LOCKOUT_STING_CLIPS = (
@@ -32402,6 +32709,9 @@ _sting_state_lock = threading.Lock()
 _active_sting_state = None
 _sting_circuit_broken = False
 _sting_verified_memo = {}
+LOCKOUT_STING_STANDALONE_COOLDOWN_SEC = 20.0
+_last_standalone_sting_mono = 0.0
+_daily_breach_prompt_retry_guard = (None, 0.0)
 _sting_download_lock = threading.Lock()
 _sting_download_in_flight = False
 _sting_download_callbacks = []
@@ -32971,7 +33281,7 @@ def _build_lockout_sting_ps_cmd():
         "$win.WindowStartupLocation = [System.Windows.WindowStartupLocation]::Manual; "
         "$win.Left = -32000; $win.Top = -32000; "
         "$win.Width = [Math]::Max(120.0, $dipW); $win.Height = [Math]::Max(120.0, $dipH); "
-        "if ($mode -eq 'preview' -or $mode -eq 'demo') { $win.Cursor = [System.Windows.Input.Cursors]::Hand }; "
+        "if ($mode -eq 'preview' -or $mode -eq 'demo' -or $mode -eq 'standalone') { $win.Cursor = [System.Windows.Input.Cursors]::Hand }; "
         "$border = New-Object System.Windows.Controls.Border; "
         "$border.Background = $bgBrush; "
         "$border.BorderBrush = $rimBrush; "
@@ -33047,6 +33357,57 @@ def _spawn_lockout_sting_helper(ps_cmd, child_env):
         encoding="utf-8",
         errors="replace",
     )
+
+
+def is_any_lockout_sting_active():
+    """Returns True while any lockout sting helper (`live`, `demo`, `preview`,
+    or `standalone`) is actively starting (within 2.0s launch grace) or running."""
+    now_m = time.monotonic()
+    with _sting_state_lock:
+        st = _active_sting_state
+        if st is None or st.get("cancelled"):
+            return False
+        proc = st.get("proc")
+        if proc is None:
+            return (now_m - float(st.get("launched_mono", 0.0) or 0.0)) < 2.0
+        return proc.poll() is None
+
+
+def is_standalone_lockout_sting_active():
+    """Returns True while a non-OS-lock standalone HUD lockout sting is
+    actively starting or playing on screen."""
+    now_m = time.monotonic()
+    with _sting_state_lock:
+        st = _active_sting_state
+        if st is None or st.get("cancelled") or st.get("mode") != "standalone":
+            return False
+        proc = st.get("proc")
+        if proc is None:
+            return (now_m - float(st.get("launched_mono", 0.0) or 0.0)) < 2.0
+        return proc.poll() is None
+
+
+def _is_audible_standalone_sting_on_screen():
+    """Dedicated siren-yield predicate: True ONLY once an audible `standalone`
+    clip has emitted `HWND:` (`MediaOpened` Frame 1 on screen), its helper
+    process is alive, and its monotonic deadline has not elapsed."""
+    now_m = time.monotonic()
+    with _sting_state_lock:
+        st = _active_sting_state
+        if (
+            st is None
+            or st.get("cancelled")
+            or st.get("mode") != "standalone"
+            or float(st.get("gain", 0.0) or 0.0) <= 0.0
+            or int(st.get("hwnd") or 0) == 0
+        ):
+            return False
+        if now_m >= float(st.get("audible_until_mono", 0.0) or 0.0):
+            return False
+        proc = st.get("proc")
+        if proc is None or proc.poll() is not None:
+            return False
+        return True
 
 
 def stop_active_lockout_sting(owner=None, mode_filter=None, release_tts=True):
@@ -33127,6 +33488,59 @@ def compute_paired_sting_overlay_layout(
     }
 
 
+def compute_docked_sting_placement(
+    clip_fname, anchor_box=None, work_rect=None, prefer="below"
+):
+    """Computes DPI/multi-monitor/portrait-safe `(x, y, width, height)` for a
+    standalone HUD sting (`prefer='below'`) or Preferences preview (`prefer='above'`),
+    respecting negative monitor coordinates and clamping width to portrait bounds."""
+    is_wide = (
+        _LOCKOUT_STING_ASPECT_RATIOS.get(str(clip_fname or ""), (1, 1))[0]
+        != _LOCKOUT_STING_ASPECT_RATIOS.get(str(clip_fname or ""), (1, 1))[1]
+    )
+    base_h = 288 if is_wide else 320
+    wa_l, wa_t, wa_r, wa_b = [int(v) for v in (work_rect or (0, 0, 1920, 1032))]
+    work_w = max(260, wa_r - wa_l)
+    eff_max_w = max(240, min(512, work_w - 16))
+    gap = LOCKOUT_STING_MARQUEE_GAP_PX
+
+    if anchor_box is None:
+        pw, ph = compute_sting_box_dims(clip_fname, base_h, max_w=eff_max_w)
+        px = wa_l + max(8, (work_w - pw) // 2)
+        py = wa_t + 28
+        return (int(px), int(py), int(pw), int(ph))
+
+    ax, ay, aw, ah = [int(v) for v in anchor_box]
+    pw_cand, ph_cand = compute_sting_box_dims(
+        clip_fname, base_h, max_w=eff_max_w
+    )
+    cx_x = max(wa_l + 6, min(wa_r - pw_cand - 6, ax + ((aw - pw_cand) // 2)))
+
+    if str(prefer or "below").lower() == "below":
+        if (ay + ah + gap) >= (wa_t + 6) and (ay + ah + gap + ph_cand) <= (wa_b - 6):
+            return (int(cx_x), int(ay + ah + gap), int(pw_cand), int(ph_cand))
+        if (ay - gap - ph_cand) >= (wa_t + 6) and (ay - gap) <= (wa_b - 6):
+            return (int(cx_x), int(ay - gap - ph_cand), int(pw_cand), int(ph_cand))
+        py_c = max(wa_t + 8, min(wa_b - ph_cand - 8, ay + ah + gap))
+        return (int(cx_x), int(py_c), int(pw_cand), int(ph_cand))
+
+    if (ay - gap - ph_cand) >= (wa_t + 6) and (ay - gap) <= (wa_b - 6):
+        return (int(cx_x), int(ay - gap - ph_cand), int(pw_cand), int(ph_cand))
+    right_avail = (wa_r - 8) - (ax + aw + gap)
+    left_avail = (ax - gap) - (wa_l + 8)
+    best_side_w = max(right_avail, left_avail)
+    if best_side_w >= 280:
+        pw, ph = compute_sting_box_dims(
+            clip_fname, base_h, max_w=min(eff_max_w, best_side_w)
+        )
+        px = (ax + aw + gap) if right_avail >= pw else (ax - gap - pw)
+        py = max(wa_t + 8, min(wa_b - ph - 8, ay + ((ah - ph) // 2)))
+        return (int(px), int(py), int(pw), int(ph))
+    px_fb = max(wa_l + 8, wa_r - pw_cand - 24)
+    py_fb = max(wa_t + 8, min(wa_b - ph_cand - 8, ay + 16))
+    return (int(px_fb), int(py_fb), int(pw_cand), int(ph_cand))
+
+
 def launch_lockout_sting_async(
     *,
     phys_x,
@@ -33141,12 +33555,14 @@ def launch_lockout_sting_async(
     owner=None,
     clip_choice=None,
     tts_hold_token=None,
+    arm_tts_hold_sec=None,
     on_demo_dismiss=None,
     on_finished=None,
 ):
     """Launches a single 5-second lockout video clip in an isolated background
     process and coordinates physical-pixel placement, Z-order, click reporting,
     and automatic teardown. Strictly non-blocking and swallows all errors."""
+    eff_mode = str(mode or "live")
     if os.name != "nt" or _sting_circuit_broken:
         if tts_hold_token is not None:
             _release_sting_tts_hold(expected_token=tts_hold_token)
@@ -33163,12 +33579,13 @@ def launch_lockout_sting_async(
         return False
 
     clip_fname, clip_path, clip_lbl = chosen
-    stop_active_lockout_sting(
-        release_tts=(
-            tts_hold_token is None
-            and (mode == "preview" or float(volume_gain or 0.0) <= 0.0)
+    if eff_mode != "standalone":
+        stop_active_lockout_sting(
+            release_tts=(
+                tts_hold_token is None
+                and (eff_mode == "preview" or float(volume_gain or 0.0) <= 0.0)
+            )
         )
-    )
 
     eff_pw = max(120, int(phys_w if phys_w is not None else phys_sz))
     eff_ph = max(120, int(phys_h if phys_h is not None else phys_sz))
@@ -33179,18 +33596,56 @@ def launch_lockout_sting_async(
     clip_dur_s = get_sting_clip_duration_sec(clip_fname)
     max_wd_s = max(8.0, float(clip_dur_s) + 3.5)
 
+    now_launch_m = time.monotonic()
     state_entry = {
         "proc": None,
         "hwnd": 0,
-        "mode": str(mode or "live"),
+        "mode": eff_mode,
         "owner": owner,
         "clip": clip_fname,
         "tts_token": tts_hold_token,
+        "gain": eff_gain,
+        "launched_mono": now_launch_m,
+        "audible_until_mono": 0.0,
         "cancelled": False,
     }
     with _sting_state_lock:
         global _active_sting_state
-        _active_sting_state = state_entry
+        slot_conflict = False
+        if eff_mode == "standalone":
+            prev_st = _active_sting_state
+            if prev_st is not None and not prev_st.get("cancelled"):
+                prev_proc = prev_st.get("proc")
+                prev_active = (
+                    (now_launch_m - float(prev_st.get("launched_mono", 0.0) or 0.0)) < 2.0
+                    if prev_proc is None
+                    else (prev_proc.poll() is None)
+                )
+                if prev_active:
+                    slot_conflict = True
+        if not slot_conflict:
+            _active_sting_state = state_entry
+    if slot_conflict:
+        if tts_hold_token is not None:
+            _release_sting_tts_hold(expected_token=tts_hold_token)
+        return False
+
+    if (
+        tts_hold_token is None
+        and arm_tts_hold_sec is not None
+        and float(arm_tts_hold_sec) > 0.0
+        and eff_gain > 0.0
+    ):
+        armed_t = _arm_sting_tts_hold(max_hold_sec=float(arm_tts_hold_sec))
+        release_armed_now = False
+        with _sting_state_lock:
+            if state_entry["cancelled"] or _active_sting_state is not state_entry:
+                release_armed_now = True
+            else:
+                state_entry["tts_token"] = armed_t
+                tts_hold_token = armed_t
+        if release_armed_now:
+            _release_sting_tts_hold(expected_token=armed_t)
 
     def _sting_runner():
         global _sting_circuit_broken, _active_sting_state
@@ -33281,10 +33736,25 @@ def launch_lockout_sting_async(
                             phys_y,
                             eff_pw,
                             eff_ph,
-                            no_activate=(str(mode or "live") == "live"),
+                            no_activate=(str(mode or "live") in ("live", "standalone")),
                         ):
                             with _sting_state_lock:
                                 state_entry["hwnd"] = hwnd_val
+                                if (
+                                    str(mode or "live") == "standalone"
+                                    and eff_gain > 0.0
+                                ):
+                                    state_entry["audible_until_mono"] = (
+                                        time.monotonic() + float(clip_dur_s) + 1.5
+                                    )
+                            if (
+                                str(mode or "live") == "standalone"
+                                and eff_gain > 0.0
+                            ):
+                                try:
+                                    winsound.PlaySound(None, winsound.SND_PURGE)
+                                except Exception:
+                                    pass
                             if owner is not None:
                                 try:
                                     owner._run_on_ui(
@@ -33362,6 +33832,193 @@ def launch_lockout_sting_async(
 
     threading.Thread(target=_sting_runner, daemon=True).start()
     return True
+
+
+def request_standalone_flat_sting(
+    *,
+    rim_hex="#92400e",
+    adapter=None,
+    expected_epoch=None,
+    trigger_label="Auto-Flatten Stop",
+):
+    """Schedules a non-blocking, non-focus-stealing HUD-docked lockout video
+    sting strictly AFTER 100% flat confirmation on non-OS-lock primary stops
+    (`CoolDown=OFF` / `LockOS=OFF`). All Tk geometry, guard re-validation, clip
+    selection, TTS hold arming, and spawn happen on the UI thread via
+    `hud_root.after(0, ...)` so data_loop safety paths are never delayed."""
+    if not bool(config.get("enable_lockout_sting", False)):
+        return False
+    if os.name != "nt":
+        return False
+    if _sting_circuit_broken:
+        log_event(
+            "SESSION",
+            f"Lockout video sting skipped for {trigger_label} (media circuit breaker active).",
+        )
+        return False
+    if bool(apply_commit_week_action_clamps(config)[0]):
+        log_event(
+            "SESSION",
+            f"Lockout video sting skipped for {trigger_label} (Alarms Only Mode active).",
+        )
+        return False
+    h_r = globals().get("hud_root")
+    if h_r is None:
+        return False
+
+    def _ui_try_launch(retry_idx=0):
+        global _last_standalone_sting_mono
+        if (
+            not bool(config.get("enable_lockout_sting", False))
+            or _sting_circuit_broken
+            or bool(apply_commit_week_action_clamps(config)[0])
+        ):
+            return
+        if _is_breach_epoch_superseded(adapter, expected_epoch):
+            return
+        ov_cur = globals().get("_active_penalty_box_overlay")
+        if (
+            cooldown_active
+            or dry_run_lock_active
+            or settings_win_open
+            or _hud_hidden_by_overlay
+            or (ov_cur is not None and not getattr(ov_cur, "closed", True))
+        ):
+            log_event(
+                "SESSION",
+                f"Lockout video sting skipped for {trigger_label} (Penalty Box / Settings modal active).",
+            )
+            return
+        if is_any_lockout_sting_active():
+            log_event(
+                "SESSION",
+                f"Lockout video sting skipped for {trigger_label} (another sting clip is already active).",
+            )
+            return
+        now_m = time.monotonic()
+        if (
+            _last_standalone_sting_mono > 0.0
+            and (now_m - _last_standalone_sting_mono)
+            < LOCKOUT_STING_STANDALONE_COOLDOWN_SEC
+        ):
+            log_event(
+                "SESSION",
+                f"Lockout video sting skipped for {trigger_label} "
+                f"({int(LOCKOUT_STING_STANDALONE_COOLDOWN_SEC)}s anti-spam cooldown active).",
+            )
+            return
+        h_cur = globals().get("hud_root")
+        if h_cur is None:
+            return
+        try:
+            if not h_cur.winfo_exists():
+                return
+        except Exception:
+            return
+
+        hud_ready = False
+        hx = hy = hw = hh = 0
+        try:
+            if not _is_hud_minimized(h_cur) and str(h_cur.state()) != "withdrawn":
+                h_cur.update_idletasks()
+                hx, hy = int(h_cur.winfo_rootx()), int(h_cur.winfo_rooty())
+                hw, hh = int(h_cur.winfo_width()), int(h_cur.winfo_height())
+                if hx > -30000 and hy > -30000 and hw > 40 and hh > 30:
+                    hud_ready = True
+        except Exception:
+            hud_ready = False
+        if not hud_ready and retry_idx == 0:
+            try:
+                h_cur.after(220, lambda: _ui_try_launch(1))
+                return
+            except Exception:
+                pass
+
+        ready_clips = get_verified_lockout_sting_clips()
+        if not ready_clips:
+            log_event(
+                "SESSION",
+                f"Lockout video sting skipped for {trigger_label} "
+                f"(0/{len(LOCKOUT_STING_CLIPS)} clips cached — starting background cache).",
+            )
+            ensure_lockout_sting_clips_async()
+            return
+        chosen = pick_next_lockout_sting_clip(ready_clips)
+        if chosen is None:
+            return
+
+        if hud_ready:
+            wa_rect = get_monitor_work_area(
+                x=hx + (hw // 2), y=hy + (hh // 2)
+            )
+            px, py, pw, ph = compute_docked_sting_placement(
+                chosen[0],
+                anchor_box=(hx, hy, hw, hh),
+                work_rect=wa_rect,
+                prefer="below",
+            )
+            ref_h = _get_toplevel_root_hwnd(h_cur)
+        else:
+            wa_rect = get_monitor_work_area()
+            px, py, pw, ph = compute_docked_sting_placement(
+                chosen[0],
+                anchor_box=None,
+                work_rect=wa_rect,
+                prefer="below",
+            )
+            ref_h = 0
+
+        # Re-check all guards immediately before atomic launch so any concurrent
+        # data_loop cooldown/Penalty Box/Settings transition during disk I/O wins.
+        ov_now2 = globals().get("_active_penalty_box_overlay")
+        if (
+            not bool(config.get("enable_lockout_sting", False))
+            or _sting_circuit_broken
+            or bool(apply_commit_week_action_clamps(config)[0])
+            or _is_breach_epoch_superseded(adapter, expected_epoch)
+            or cooldown_active
+            or dry_run_lock_active
+            or settings_win_open
+            or _hud_hidden_by_overlay
+            or (ov_now2 is not None and not getattr(ov_now2, "closed", True))
+        ):
+            return
+
+        muted = bool(config.get("mute_all_audio", False))
+        vol_pct = _clamp_alarm_volume_pct(
+            config.get("alarm_volume_pct", DEFAULT_ALARM_VOLUME_PCT)
+        )
+        st_gain = (
+            0.0 if (muted or vol_pct <= 0) else float(_alarm_volume_gain(vol_pct))
+        )
+        hold_sec = (
+            min(
+                LOCKOUT_STING_TTS_MAX_HOLD_SEC,
+                max(4.5, float(get_sting_clip_duration_sec(chosen[0])) + 2.2),
+            )
+            if st_gain > 0.0
+            else None
+        )
+        if launch_lockout_sting_async(
+            phys_x=px,
+            phys_y=py,
+            phys_sz=ph,
+            phys_w=pw,
+            phys_h=ph,
+            volume_gain=st_gain,
+            mode="standalone",
+            rim_hex=rim_hex,
+            ref_hwnd=ref_h,
+            clip_choice=chosen,
+            arm_tts_hold_sec=hold_sec,
+        ):
+            _last_standalone_sting_mono = time.monotonic()
+
+    try:
+        h_r.after(0, _ui_try_launch)
+        return True
+    except Exception:
+        return False
 
 
 class PenaltyBoxBriefingOverlay:
@@ -33580,6 +34237,7 @@ class PenaltyBoxBriefingOverlay:
 
         def _build():
             global _hud_hidden_by_overlay, _hud_was_minimized_before_overlay
+            stop_active_lockout_sting(mode_filter="standalone")
             master = self._get_tk_master()
             if master is None:
                 return
@@ -34743,6 +35401,7 @@ def start_cooldown_lock(
     cooldown_30s_announced = (duration_sec <= 35)
     cooldown_announced_mins = set(init_announced_mins)
     _promote_hud_for_urgent_alert(restore_if_minimized=True)
+    stop_active_lockout_sting(mode_filter="standalone")
     alarm_active = False
     if (
         prev_ov is not None
@@ -35077,6 +35736,7 @@ def flatten_equities(
     settlement delay) that 0 open positions remain."""
     global last_data_loop_heartbeat, _flatten_in_flight_count
     last_data_loop_heartbeat = time.time()
+    stop_active_lockout_sting(mode_filter="standalone")
     alarms_only = config.get("alarms_only_mode", False)
     should_exec = bool(manual_panic or done_for_today) or (
         (not alarms_only)
@@ -38090,14 +38750,21 @@ def _handle_pending_halt_breach(
                         hb.get("halted_with_working_exit", False)
                     ),
                 )
-            elif not alarm_active and not cooldown_active and mute_btn is not None:
-                try:
-                    mute_btn.after(
-                        0,
-                        lambda: apply_idle_button_config(mute_btn),
-                    )
-                except Exception:
-                    pass
+            else:
+                if not alarm_active and not cooldown_active and mute_btn is not None:
+                    try:
+                        mute_btn.after(
+                            0,
+                            lambda: apply_idle_button_config(mute_btn),
+                        )
+                    except Exception:
+                        pass
+                request_standalone_flat_sting(
+                    rim_hex="#92400e",
+                    adapter=eff_adapter,
+                    expected_epoch=get_adapter_epoch(),
+                    trigger_label="Deferred Open PnL Stop",
+                )
         elif hb_type == "CONSEC_LOSS":
             _purge_manual_options_deferred_alarms()
             if config.get("enable_open_cooldown", False):
@@ -38114,14 +38781,21 @@ def _handle_pending_halt_breach(
                         hb.get("halted_with_working_exit", False)
                     ),
                 )
-            elif not alarm_active and not cooldown_active and mute_btn is not None:
-                try:
-                    mute_btn.after(
-                        0,
-                        lambda: apply_idle_button_config(mute_btn),
-                    )
-                except Exception:
-                    pass
+            else:
+                if not alarm_active and not cooldown_active and mute_btn is not None:
+                    try:
+                        mute_btn.after(
+                            0,
+                            lambda: apply_idle_button_config(mute_btn),
+                        )
+                    except Exception:
+                        pass
+                request_standalone_flat_sting(
+                    rim_hex="#92400e",
+                    adapter=eff_adapter,
+                    expected_epoch=get_adapter_epoch(),
+                    trigger_label="Deferred Tilt Streak Stop",
+                )
         return True
 
     opt_armed_now = bool(
@@ -38564,7 +39238,7 @@ def trigger_open_pnl_flatten(
     context_str="",
     breach_epoch=None,
 ):
-    global alarm_active, pending_halt_breach
+    global alarm_active, pending_halt_breach, current_is_flat
     eff_epoch = (
         get_adapter_epoch() if breach_epoch is None else breach_epoch
     )
@@ -38711,6 +39385,7 @@ def trigger_open_pnl_flatten(
                 return
             if all_flat:
                 pending_halt_breach = None
+                current_is_flat = True
         if all_flat:
             log_event(
                 "GUARDRAIL",
@@ -38729,6 +39404,13 @@ def trigger_open_pnl_flatten(
                     reason_text=reason,
                     context_str=context_str,
                     expected_epoch=eff_epoch,
+                )
+            else:
+                request_standalone_flat_sting(
+                    rim_hex="#92400e",
+                    adapter=adapter,
+                    expected_epoch=eff_epoch,
+                    trigger_label="Open PnL Stop",
                 )
         else:
             if _is_breach_epoch_superseded(adapter, eff_epoch):
@@ -38768,7 +39450,7 @@ def trigger_open_loss_cooldown(
     - Defers via `pending_halt_breach` (`manual_options_only=False`) if another
       held ticker is halted or is an un-armed / after-hours option.
     """
-    global alarm_active, pending_halt_breach
+    global alarm_active, pending_halt_breach, current_is_flat
     eff_epoch = (
         get_adapter_epoch() if breach_epoch is None else breach_epoch
     )
@@ -38919,6 +39601,7 @@ def trigger_open_loss_cooldown(
                 return
             if all_flat:
                 pending_halt_breach = None
+                current_is_flat = True
         if all_flat:
             log_event(
                 "GUARDRAIL",
@@ -38969,7 +39652,7 @@ def trigger_consec_loss_cooldown(
     cancels working orders, flattens any open positions (if the trader flipped
     rather than closing flat), verifies 100% flat, and engages the Penalty Box
     OS Lock for open_cooldown_mins."""
-    global alarm_active, recent_loss_timestamps, pending_halt_breach
+    global alarm_active, recent_loss_timestamps, pending_halt_breach, current_is_flat
     eff_epoch = (
         get_adapter_epoch() if breach_epoch is None else breach_epoch
     )
@@ -39111,6 +39794,7 @@ def trigger_consec_loss_cooldown(
                 return
             if all_flat:
                 pending_halt_breach = None
+                current_is_flat = True
         if all_flat:
             log_event(
                 "GUARDRAIL",
@@ -39127,6 +39811,13 @@ def trigger_consec_loss_cooldown(
                     reason_text=reason,
                     context_str=context_str,
                     expected_epoch=eff_epoch,
+                )
+            else:
+                request_standalone_flat_sting(
+                    rim_hex="#92400e",
+                    adapter=adapter,
+                    expected_epoch=eff_epoch,
+                    trigger_label="Tilt Streak Stop",
                 )
         else:
             if _is_breach_epoch_superseded(adapter, eff_epoch):
@@ -39274,7 +39965,7 @@ def trigger_lockdown(
 ):
     global is_locked_down, active_breach_source, last_breach_trigger_net_pnl
     global _breach_pin_rt_pending, _breach_pin_retired, _lock_from_presync_save
-    global alarm_active, pending_halt_breach
+    global alarm_active, pending_halt_breach, current_is_flat
     global daily_breach_settings_prompted, recent_loss_timestamps
     global _active_penalty_box_overlay, cooldown_active, cooldown_label, _cooldown_seq_id
     eff_epoch = (
@@ -39532,6 +40223,8 @@ def trigger_lockdown(
 
         kill_status = terminate_selected_apps(adapter=adapter)
         if kill_status in ("ABORT_OPEN", "ABORT_UNVERIFIED"):
+            with _in_flight_poll_lock:
+                current_is_flat = False
             log_event(
                 "CRITICAL",
                 f"Daily OS Lock DEFERRED because pre-kill verification reported {kill_status} "
@@ -39552,8 +40245,32 @@ def trigger_lockdown(
             )
             return
 
+        with _in_flight_poll_lock:
+            if _is_breach_epoch_superseded(adapter, eff_epoch):
+                return
+            current_is_flat = True
+
         if not lock_on:
             trigger_alarm(reason, ui_button, context_str)
+            lock_rim_hex = (
+                "#059669"
+                if (
+                    not is_weekly_breach
+                    and trig_net_captured is not None
+                    and float(trig_net_captured) > 0.0
+                )
+                else "#991b1b"
+            )
+            request_standalone_flat_sting(
+                rim_hex=lock_rim_hex,
+                adapter=adapter,
+                expected_epoch=eff_epoch,
+                trigger_label=(
+                    "Weekly Breach Lockout"
+                    if is_weekly_breach
+                    else "Daily Stop Lockout"
+                ),
+            )
 
         if lock_on:
             alarm_active = False
@@ -47028,6 +47745,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             _wk_seed_sk, mark_warn_fired=True, persist=False
                         )
 
+                lockdown_fired_this_poll = False
                 for act in dec["actions"]:
                     if not _poll_still_valid():
                         break
@@ -47146,6 +47864,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             )
                     elif act_type == "LOCKDOWN":
                         if pending_halt_breach is None and not is_locked_down:
+                            lockdown_fired_this_poll = True
                             _commit_act_seeds(act)
                             pp_sfx = (
                                 f", PrevPoll(Open={format_dollar(_prev_poll_diag['open'])}, "
@@ -47221,7 +47940,11 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             cooldown_s=60.0,
                         )
                     elif act_type == "CONSEC_LOSS_COOLDOWN":
-                        if not cooldown_active and pending_halt_breach is None:
+                        if (
+                            not cooldown_active
+                            and pending_halt_breach is None
+                            and not lockdown_fired_this_poll
+                        ):
                             trigger_consec_loss_cooldown(
                                 poll_ad,
                                 act["reason"],
@@ -49672,6 +50395,7 @@ def show_preflight_window(
                 "BLOCKED: Attempted to open Settings during an active lockout cooldown!",
             )
             return False
+        stop_active_lockout_sting(mode_filter="standalone")
         if alarm_active:
             if mute_btn is not None:
                 try:
@@ -65727,6 +66451,12 @@ def show_preflight_window(
                 rf_rev()
             except Exception:
                 pass
+        rf_sh = _prefs_modal_refs.get("refresh_sting_hint_fn")
+        if callable(rf_sh):
+            try:
+                rf_sh()
+            except Exception:
+                pass
 
     def _confirm_dry_run_lockout():
         hide_all_tooltips()
@@ -67160,14 +67890,18 @@ def show_preflight_window(
                 return (
                     f"└─ Caching bouncer clips in background ({d_cnt}/{t_cnt})..."
                 )
+            if bool(var_lockout_sting.get()) and bool(var_alarms_only.get()):
+                return (
+                    "└─ Note: Alarms Only Mode is ON (observation only — clips play on active stops/lockouts once flat)."
+                )
             if r_cnt >= t_cnt:
                 return (
-                    f"└─ Optional gag clip docked 14px above Penalty Box once flat "
+                    f"└─ Optional gag clip plays on Penalty Box lockouts & Auto-Flatten stops once flat "
                     f"(OFF by default · {r_cnt}/{t_cnt} clips ready)."
                 )
             if r_cnt > 0:
                 return (
-                    f"└─ Optional gag clip docked 14px above Penalty Box once flat "
+                    f"└─ Optional gag clip plays on Penalty Box lockouts & Auto-Flatten stops once flat "
                     f"(OFF by default · {r_cnt}/{t_cnt} clips cached)."
                 )
             if _sting_download_progress.get("failed"):
@@ -67175,7 +67909,7 @@ def show_preflight_window(
                     "└─ Offline / clips not yet cached — guardrails & Penalty Box work 100% normally."
                 )
             return (
-                "└─ Optional gag clip docked 14px above Penalty Box once flat "
+                "└─ Optional gag clip plays on Penalty Box lockouts & Auto-Flatten stops once flat "
                 "(OFF by default · downloads only if enabled)."
             )
 
@@ -67210,6 +67944,11 @@ def show_preflight_window(
         )
         lbl_sting_hint.pack(fill="x", padx=(22, 0), pady=(0, 3))
         _prefs_modal_refs["lbl_sting_hint"] = lbl_sting_hint
+        _prefs_modal_refs["refresh_sting_hint_fn"] = (
+            lambda: lbl_sting_hint.config(text=_format_sting_hint_text())
+            if lbl_sting_hint.winfo_exists()
+            else None
+        )
 
         def _refresh_sting_ui_labels():
             try:
@@ -67242,30 +67981,12 @@ def show_preflight_window(
             picked = pick_next_lockout_sting_clip(ready_c)
             if picked is None:
                 return
-            is_wide_pv = _LOCKOUT_STING_ASPECT_RATIOS.get(picked[0], (1, 1))[0] != _LOCKOUT_STING_ASPECT_RATIOS.get(picked[0], (1, 1))[1]
-            base_pv_h = 288 if is_wide_pv else 320
-            gap = LOCKOUT_STING_MARQUEE_GAP_PX
-            pw_cand, ph_cand = compute_sting_box_dims(picked[0], base_pv_h, max_w=512)
-            right_avail = (wa_r - 8) - (dx + dw + gap)
-            left_avail = (dx - gap) - (wa_l + 8)
-            best_side_w = max(right_avail, left_avail)
-            if (dy - gap - ph_cand) >= (wa_t + 6):
-                pw, ph = pw_cand, ph_cand
-                px = max(wa_l + 6, min(wa_r - pw - 6, dx + ((dw - pw) // 2)))
-                py = dy - gap - ph
-            elif best_side_w >= 280:
-                pw, ph = compute_sting_box_dims(
-                    picked[0], base_pv_h, max_w=min(512, best_side_w)
-                )
-                if right_avail >= pw:
-                    px = dx + dw + gap
-                else:
-                    px = dx - gap - pw
-                py = max(wa_t + 8, min(wa_b - ph - 8, dy + ((dh - ph) // 2)))
-            else:
-                pw, ph = pw_cand, ph_cand
-                px = max(wa_l + 8, wa_r - pw - 24)
-                py = max(wa_t + 24, dy + 16)
+            px, py, pw, ph = compute_docked_sting_placement(
+                picked[0],
+                anchor_box=(dx, dy, dw, dh),
+                work_rect=(wa_l, wa_t, wa_r, wa_b),
+                prefer="above",
+            )
             pv_vol = _clamp_alarm_volume_pct(var_alarm_volume.get())
             pv_gain = 0.0 if pv_vol <= 0 else float(_alarm_volume_gain(pv_vol))
             launch_lockout_sting_async(
@@ -67336,9 +68057,10 @@ def show_preflight_window(
             'Lockout Video Sting ("Bouncer" Clip — Optional Easter Egg, Default OFF):\n'
             "• Zero Download Unless Enabled: Stays completely OFF and downloads 0 video files\n"
             "  onto your PC unless you check this box or click '▶ Preview Clip'.\n"
-            "• Post-Execution Only: Plays 1 of 8 lockout clips (shuffle bag, zero back-to-back repeats)\n"
-            "  docked 14px above the Penalty Box card ONLY after open orders are canceled and 0 shares\n"
-            "  are confirmed flat by your broker API.\n"
+            "• Post-Execution Only (OS Lock & Non-OS-Lock Stops): Plays 1 of 8 lockout clips (shuffle bag,\n"
+            "  zero back-to-back repeats) ONLY after open orders are canceled and 0 shares are confirmed flat:\n"
+            "  docked 14px above the Penalty Box briefing card when OS Lock / Cool-Down is ON, or docked\n"
+            "  beside the HUD (non-focus-stealing, click clip to dismiss) on Auto-Flatten / Daily Breach stops.\n"
             "• Respects Volume & Silent Mode: Scales with Master Alarm Volume (plays silently when\n"
             "  Silent Mode or 0% Volume is active; '▶ Preview Clip' plays at your slider level — click\n"
             "  the clip or press Esc to close)."
