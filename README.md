@@ -117,4 +117,17 @@ Real session logs from fellow traders are what make edge-case fixes fast and roc
 
 ---
 
-If you end up enjoying this tool, feel welcome to buy me a coffee (or beer): [https://buymeacoffee.com/dbcodez](https://buymeacoffee.com/dbcodez)
+## Support Free Development
+
+PnL Enforcer is 100% free, local-first, and open source — with zero subscriptions, ads, or remote tracking badges. If it helps protect your account and you'd like to support continued development:
+
+* **Buy Me a Coffee:** https://buymeacoffee.com/dbcodez
+* **Also Check Out PnL Journal:** If you enjoy PnL Enforcer, check out my other free, local-first trading project — **PnL Journal**: https://github.com/DBCodez/pnl-journal
+
+---
+
+## License, Disclaimer & Trademark Notice
+
+* **License:** Source code is licensed under the [MIT License](LICENSE.txt) (`SPDX-License-Identifier: MIT`).
+* **Disclaimer:** Please review [LICENSE.txt](LICENSE.txt) (and the Beta Disclaimer above) regarding non-financial/non-tax advice, no guarantee of loss prevention, and independent non-affiliation with Charles Schwab, Thinkorswim, or Webull.
+* **Trademark Notice:** This license does not grant permission to use the **PnL Enforcer™** or **PnL Journal™** project names, logos, or branding for endorsement or redistribution of modified versions. Public forks or redistributed modified builds should use a distinct name and update the updater repository URLs in `enforcer.py` and `Launch_Enforcer.bat` so their users do not receive upstream OTA updates; factual attribution to this repository is always welcome.
