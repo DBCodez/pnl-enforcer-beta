@@ -5,7 +5,7 @@ Not financial advice; no guarantee of loss prevention; not affiliated with Schwa
 See LICENSE.txt for full terms, limitation of liability, and indemnification.
 """
 
-APP_VERSION = "0.9.103"
+APP_VERSION = "0.9.104"
 
 import os
 import io
@@ -5062,6 +5062,17 @@ _off_session_pending_boundary = None
 SCHWAB_ORDERS_58D_READ_TIMEOUT_SEC = 12.0
 SCHWAB_ORDERS_DEFAULT_MAX_RESULTS = 3000
 WEBULL_ORDER_HISTORY_CASCADE_BUDGET_SEC = 2.0
+WEBULL_ORDER_HISTORY_PAGE_GAP_SEC = 0.35
+WEBULL_ORDER_HISTORY_ADAPTIVE_GAP_SEC = 1.10
+WEBULL_ORDER_HISTORY_429_RETRY_SEC = 2.10
+WEBULL_ORDER_HISTORY_429_MAX_RETRIES = 2
+WEBULL_ORDER_HISTORY_DL_BUDGET_SEC = 3.0
+WEBULL_ORDER_HISTORY_BG_BUDGET_SEC = 10.0
+WEBULL_ORDER_HISTORY_DL_LOCK_WAIT_SEC = 0.4
+WEBULL_ORDER_HISTORY_MAX_PAGES = 50
+WEBULL_ORDER_HISTORY_RESUME_TTL_SEC = 30.0
+WEBULL_OPEN_ORDERS_PAGE_GAP_SEC = 0.25
+WEBULL_OPEN_ORDERS_429_RETRY_SEC = 1.10
 WEBULL_CONNECT_TIMEOUT_SEC = 4.0
 WEBULL_READ_TIMEOUT_SEC = 4.5
 _logged_webull_sdk_info = False
@@ -5542,9 +5553,14 @@ _adapter_epoch_lock = threading.Lock()
 
 
 def _touch_data_loop_heartbeat():
-    """Updates both wall-clock and monotonic data_loop heartbeats together so
-    stall detection never triggers falsely on Windows/NTP clock adjustments."""
+    """Updates both wall-clock and monotonic data_loop heartbeats strictly when
+    called from the active `data_loop` thread (or when `_data_loop_thread_ident`
+    is unbound), preventing background Pre-Flight/watchdog threads from masking
+    real `data_loop` stalls while remaining immune to Windows/NTP clock jumps."""
     global last_data_loop_heartbeat, _last_data_loop_hb_mono
+    dl_ident = _data_loop_thread_ident
+    if dl_ident is not None and threading.get_ident() != dl_ident:
+        return
     last_data_loop_heartbeat = time.time()
     _last_data_loop_hb_mono = time.monotonic()
 
@@ -13799,6 +13815,8 @@ def restore_account_session(broker_name, account_id, log_restore=False):
     _feed_clock_probe["mono"] = 0.0
     _last_live_hud_snapshot = None
     recent_loss_timestamps.clear()
+    triggered_alarms.clear()
+    _deferred_alarms.clear()
     ignored_positions.clear()
     pending_halt_breach = None
     active_non_breach_halted_syms.clear()
@@ -17920,6 +17938,21 @@ def _extract_sdk_http_status(code_v=None, exc_v=None):
     return None
 
 
+def _is_wb_429(code_v=None, exc_v=None):
+    """Pure HTTP 429 / TOO_MANY_REQUESTS classifier for Webull SDK responses
+    and ServerExceptions with zero rate-limit state side effects."""
+    st_i = _extract_sdk_http_status(code_v=code_v, exc_v=exc_v)
+    if st_i == 429:
+        return True
+    low_msg = str(exc_v or code_v or "").lower()
+    return bool(
+        re.search(
+            r"(?<![a-z0-9])429(?![a-z0-9])|too[_\s]+many[_\s]+requests",
+            low_msg,
+        )
+    )
+
+
 def _format_safe_sdk_order_err(exc_v=None, code_v=None, ep_name=None):
     """Formats a privacy-safe, allowlisted broker order-history error token
     (`<ep>:<ExcType> HTTP <status> <ERROR_CODE>`) without ever emitting raw
@@ -20246,7 +20279,11 @@ class SchwabAdapter:
             if (
                 cached[3] == gen_cur
                 and cached[4] == inv_sig_cur
-                and (now_ts - c_ts) < 30.0
+                and 0.0 <= (now_ts - c_ts) < 30.0
+                and (
+                    len(cached) < 6
+                    or 0.0 <= (time.monotonic() - float(cached[5])) < 30.0
+                )
             ):
                 return False
         # Zero-network fast check: if a fresh 36h window is already cached and has a fill today, short-circuit immediately
@@ -22012,6 +22049,7 @@ class WebullAdapter:
         self._pos_tokens = 2.0
         self._bucket_last_ts = 0.0
         self._pos_call_timestamps = []
+        self._pos_call_events = []
         self._verify_active_until = 0.0
         self._cache_lock = threading.Lock()
         self._orders_fetch_lock = threading.Lock()
@@ -22034,6 +22072,11 @@ class WebullAdapter:
         self._filled_since_cache = {}
         self._filled_today_cache = {}
         self._raw_orders_window_cache = {}
+        self._wb_orders_resume_cursor = {}
+        self._orders_budget_paused_ts = {}
+        self._last_wb_orders_page0_ts = {}
+        self._wb_history_sort_diag_logged = set()
+        self._wb_history_adaptive_gap_active = False
         self.last_preserved_close_qty = {}
         self.last_cancel_failed_syms = set()
         self.last_pending_cancel_syms = set()
@@ -22293,6 +22336,16 @@ class WebullAdapter:
             self._snapshot_gen = 0
         if not isinstance(getattr(self, "_raw_orders_window_cache", None), dict):
             self._raw_orders_window_cache = {}
+        if not isinstance(getattr(self, "_wb_orders_resume_cursor", None), dict):
+            self._wb_orders_resume_cursor = {}
+        if not isinstance(getattr(self, "_orders_budget_paused_ts", None), dict):
+            self._orders_budget_paused_ts = {}
+        if not isinstance(getattr(self, "_last_wb_orders_page0_ts", None), dict):
+            self._last_wb_orders_page0_ts = {}
+        if not isinstance(getattr(self, "_wb_history_sort_diag_logged", None), set):
+            self._wb_history_sort_diag_logged = set()
+        if not hasattr(self, "_wb_history_adaptive_gap_active"):
+            self._wb_history_adaptive_gap_active = False
         if not isinstance(getattr(self, "_filled_since_cache", None), dict):
             self._filled_since_cache = {}
         if not isinstance(getattr(self, "_filled_today_cache", None), dict):
@@ -22340,6 +22393,10 @@ class WebullAdapter:
             self._filled_since_cache.clear()
             self._filled_today_cache.clear()
             self._raw_orders_window_cache.clear()
+            self._wb_orders_resume_cursor.clear()
+            self._orders_budget_paused_ts.clear()
+            self._last_wb_orders_page0_ts.clear()
+            self._wb_history_adaptive_gap_active = False
             self._orders_window_fail_ts.clear()
             self._last_orders_cooldown_skipped.clear()
             self._demoted_wb_history_eps.clear()
@@ -22379,6 +22436,8 @@ class WebullAdapter:
             self._bucket_last_ts = 0.0
         if not isinstance(getattr(self, "_pos_call_timestamps", None), list):
             self._pos_call_timestamps = []
+        if not isinstance(getattr(self, "_pos_call_events", None), list):
+            self._pos_call_events = []
         if not hasattr(self, "_verify_active_until"):
             self._verify_active_until = 0.0
 
@@ -22406,6 +22465,10 @@ class WebullAdapter:
             self._orders_rate_limit_until = now_ts + 2.5
         if float(getattr(self, "_last_429_log_ts", 0.0) or 0.0) > now_ts:
             self._last_429_log_ts = 0.0
+        if float(getattr(self, "_last_bal_call_ts", 0.0) or 0.0) > now_ts:
+            self._last_bal_call_ts = 0.0
+        if float(getattr(self, "_prev_bal_call_ts", 0.0) or 0.0) > now_ts:
+            self._prev_bal_call_ts = 0.0
         if self._verify_active_until > (now_ts + 10.0):
             self._verify_active_until = now_ts + 4.0
         if self._pos_call_timestamps:
@@ -22414,12 +22477,20 @@ class WebullAdapter:
                 for t in self._pos_call_timestamps
                 if 0.0 <= (now_ts - t) <= 65.0
             ]
+        if self._pos_call_events:
+            self._pos_call_events = [
+                ev
+                for ev in self._pos_call_events
+                if isinstance(ev, tuple)
+                and len(ev) >= 2
+                and 0.0 <= (now_ts - float(ev[0])) <= 65.0
+            ]
 
     def _record_pos_429_and_stats(self):
         """Drains the Webull positions token bucket on `/account/positions` HTTP 429
         (never balance 429s), captures short-window diagnostic counts (`c2`, `c10`,
-        `c60`, and newest up to 6 relative call ages), and returns
-        `(pos_calls_10s, pos_calls_60s)`."""
+        `c60`, newest up to 6 relative call ages, per-call owner tags, and last
+        balance call age), and returns `(pos_calls_10s, pos_calls_60s)`."""
         self._ensure_pos_bucket_attrs()
         with self._pos_pace_lock:
             now_429 = time.time()
@@ -22435,6 +22506,17 @@ class WebullAdapter:
                 if 0.0 <= (now_429 - t) <= 60.0
             )
             self._pos_call_timestamps = ts_list
+            ev_list = sorted(
+                (
+                    ev
+                    for ev in self._pos_call_events
+                    if isinstance(ev, tuple)
+                    and len(ev) >= 2
+                    and 0.0 <= (now_429 - float(ev[0])) <= 60.0
+                ),
+                key=lambda x: float(x[0]),
+            )
+            self._pos_call_events = ev_list
             c2 = sum(1 for t in ts_list if (now_429 - t) <= 2.0)
             c10 = sum(1 for t in ts_list if (now_429 - t) <= 10.0)
             c60 = len(ts_list)
@@ -22442,11 +22524,23 @@ class WebullAdapter:
                 round(max(0.0, now_429 - t), 2)
                 for t in reversed(ts_list[-6:])
             ]
+            recent_owners = [
+                str(ev[1]).replace("-", "_")
+                for ev in reversed(ev_list[-6:])
+            ]
+            last_bal_ts = float(getattr(self, "_last_bal_call_ts", 0.0) or 0.0)
+            bal_age = (
+                round(max(0.0, now_429 - last_bal_ts), 2)
+                if (last_bal_ts > 0.0 and 0.0 <= (now_429 - last_bal_ts) <= 65.0)
+                else None
+            )
             diag = {
                 "c2": c2,
                 "c10": c10,
                 "c60": c60,
                 "ages": recent_ages,
+                "owners": recent_owners,
+                "bal_age": bal_age,
             }
             self._last_pos_429_diag = diag
             try:
@@ -22475,10 +22569,20 @@ class WebullAdapter:
             c2 = int(diag.get("c2", 0) or 0)
             ages = diag.get("ages") or []
             ages_str = ",".join(f"{float(a):.2f}s" for a in ages)
-            return (
-                f"(pos_calls_2s={c2}, pos_calls_10s={c10}, "
-                f"pos_calls_60s={c60}, ages=[{ages_str}])"
-            )
+            parts = [
+                f"pos_calls_2s={c2}",
+                f"pos_calls_10s={c10}",
+                f"pos_calls_60s={c60}",
+                f"ages=[{ages_str}]",
+            ]
+            owners = diag.get("owners") or []
+            if owners:
+                owners_str = ",".join(str(o).replace("-", "_") for o in owners)
+                parts.append(f"owners=[{owners_str}]")
+            bal_age = diag.get("bal_age")
+            if bal_age is not None:
+                parts.append(f"bal_age={max(0.0, float(bal_age)):.2f}s")
+            return "(" + ", ".join(parts) + ")"
         return f"(pos_calls_10s={c10}, pos_calls_60s={c60})"
 
     def _debit_unpaced_pos_token(self):
@@ -22514,6 +22618,14 @@ class WebullAdapter:
                 if 0.0 <= (now_u - t) <= 65.0
             ]
             self._pos_call_timestamps.append(now_u)
+            self._pos_call_events = [
+                ev
+                for ev in self._pos_call_events
+                if isinstance(ev, tuple)
+                and len(ev) >= 2
+                and 0.0 <= (now_u - float(ev[0])) <= 65.0
+            ]
+            self._pos_call_events.append((now_u, "unpaced"))
 
     def _reserve_pos_slot(self, own_gap=None, owner="verify"):
         """Serializes Webull `/account/position` requests across `data_loop`
@@ -22533,6 +22645,7 @@ class WebullAdapter:
                     self._last_dl_pos_call_ts = 0.0
                     self._pos_tokens = 2.0
                     self._bucket_last_ts = now_p
+                    self._pos_call_events.clear()
                 else:
                     if self._bucket_last_ts <= 0.0 or now_p < self._bucket_last_ts:
                         self._bucket_last_ts = now_p
@@ -22583,6 +22696,16 @@ class WebullAdapter:
                         if 0.0 <= (now_p - t) <= 65.0
                     ]
                     self._pos_call_timestamps.append(now_p)
+                    self._pos_call_events = [
+                        ev
+                        for ev in self._pos_call_events
+                        if isinstance(ev, tuple)
+                        and len(ev) >= 2
+                        and 0.0 <= (now_p - float(ev[0])) <= 65.0
+                    ]
+                    self._pos_call_events.append(
+                        (now_p, "dl" if owner == "dl" else "verify")
+                    )
                     return
             chunk_s = min(wait_s, 0.25)
             t_pre_sl = time.time()
@@ -22607,6 +22730,16 @@ class WebullAdapter:
                         if 0.0 <= (now_f - t) <= 65.0
                     ]
                     self._pos_call_timestamps.append(now_f)
+                    self._pos_call_events = [
+                        ev
+                        for ev in self._pos_call_events
+                        if isinstance(ev, tuple)
+                        and len(ev) >= 2
+                        and 0.0 <= (now_f - float(ev[0])) <= 65.0
+                    ]
+                    self._pos_call_events.append(
+                        (now_f, "dl" if owner == "dl" else "verify")
+                    )
                     return
 
     def _pace_position_verify_call(self):
@@ -23019,6 +23152,11 @@ class WebullAdapter:
         with self._cache_lock:
             self._demoted_wb_history_eps.clear()
             self._last_good_balance_anchor.clear()
+            self._wb_orders_resume_cursor.clear()
+            self._orders_budget_paused_ts.clear()
+            self._last_wb_orders_page0_ts.clear()
+            self._wb_history_sort_diag_logged.clear()
+            self._wb_history_adaptive_gap_active = False
         self._preferred_wb_history_ep = None
         self._orders_rate_limit_until = 0.0
         self._bal_rate_limit_until = 0.0
@@ -23077,6 +23215,10 @@ class WebullAdapter:
                 self._ensure_orders_cache_infra()
                 with self._cache_lock:
                     self._demoted_wb_history_eps.clear()
+                    self._wb_orders_resume_cursor.clear()
+                    self._orders_budget_paused_ts.clear()
+                    self._last_wb_orders_page0_ts.clear()
+                    self._wb_history_adaptive_gap_active = False
                 if not self.api_client.get_token():
                     tok_file = os.path.join(WEBULL_TOKEN_DIR, "token.txt")
                     saved_tok = _validate_webull_token_file(tok_file)
@@ -23135,6 +23277,11 @@ class WebullAdapter:
             with self._cache_lock:
                 self._snapshot_gen += 1
                 self._raw_orders_window_cache.clear()
+                self._wb_orders_resume_cursor.clear()
+                self._orders_budget_paused_ts.clear()
+                self._last_wb_orders_page0_ts.clear()
+                self._wb_history_sort_diag_logged.clear()
+                self._wb_history_adaptive_gap_active = False
                 self._filled_since_cache.clear()
                 self._filled_today_cache.clear()
                 self._demoted_wb_history_eps.clear()
@@ -23290,17 +23437,55 @@ class WebullAdapter:
                 seen_page_keys = set()
                 exhausted_with_more = False
                 for p_idx in range(10):
+                    if p_idx >= 1:
+                        oo_gap = max(0.0, float(WEBULL_OPEN_ORDERS_PAGE_GAP_SEC))
+                        if oo_gap > 0.0:
+                            _touch_data_loop_heartbeat()
+                            time.sleep(oo_gap)
+                            _touch_data_loop_heartbeat()
                     if page_key:
                         if page_key in seen_page_keys:
                             break
                         seen_page_keys.add(page_key)
-                        r_p = self.trade_client.order_v3.list_order_open(
-                            self.account_id, pagination_key=page_key
+                    r_p = None
+                    oo_exc = None
+                    for _oo_try in range(2):
+                        r_p = None
+                        oo_exc = None
+                        try:
+                            if page_key:
+                                r_p = self.trade_client.order_v3.list_order_open(
+                                    self.account_id, pagination_key=page_key
+                                )
+                            else:
+                                r_p = self.trade_client.order_v3.list_order_open(
+                                    self.account_id
+                                )
+                        except Exception as _oe:
+                            oo_exc = _oe
+                        oo_st = (
+                            getattr(r_p, "status_code", None)
+                            if r_p is not None
+                            else None
                         )
-                    else:
-                        r_p = self.trade_client.order_v3.list_order_open(
-                            self.account_id
-                        )
+                        if oo_exc is None and oo_st == 200:
+                            break
+                        if (
+                            p_idx >= 1
+                            and _oo_try == 0
+                            and _is_wb_429(code_v=oo_st, exc_v=oo_exc)
+                        ):
+                            oo_retry_s = max(
+                                0.0, float(WEBULL_OPEN_ORDERS_429_RETRY_SEC)
+                            )
+                            if oo_retry_s > 0.0:
+                                _touch_data_loop_heartbeat()
+                                time.sleep(oo_retry_s)
+                                _touch_data_loop_heartbeat()
+                            continue
+                        break
+                    if oo_exc is not None:
+                        raise oo_exc
                     if r_p is None or getattr(r_p, "status_code", None) != 200:
                         if used_list_v3:
                             self._last_wb_open_orders_incomplete = True
@@ -24157,10 +24342,15 @@ class WebullAdapter:
             acct_k, gen_k, tc_obj, inv_sig, cur_snap_ep, now_t
         ):
             cand = self._raw_orders_window_cache.get((acct_k, gen_k, today_str))
+            now_m_lk = time.monotonic()
             if (
                 isinstance(cand, tuple)
                 and len(cand) >= 7
-                and (now_t - float(cand[0])) < float(ttl_sec)
+                and 0.0 <= (now_t - float(cand[0])) < float(ttl_sec)
+                and (
+                    len(cand) < 8
+                    or 0.0 <= (now_m_lk - float(cand[7])) < float(ttl_sec)
+                )
                 and cand[2] is tc_obj
                 and cand[3] is self._filled_since_cache
                 and cand[4] is self._filled_today_cache
@@ -24171,6 +24361,11 @@ class WebullAdapter:
                     or abs(cur_snap_ep - float(cand[1])) < float(ttl_sec)
                 )
             ):
+                p0_m_hit = float(cand[7]) if len(cand) >= 8 else now_m_lk
+                self._last_wb_orders_page0_ts[(acct_k, gen_k, today_str)] = (
+                    float(cand[0]),
+                    p0_m_hit,
+                )
                 return list(cand[6])
             return None
 
@@ -24179,19 +24374,33 @@ class WebullAdapter:
         snap_ep_cur = self.get_last_snapshot_epoch()
         now_mono_pre = time.monotonic()
         with self._cache_lock:
+            gen_pre = self._snapshot_gen
             hit = _lookup_wb_locked(
                 acct_cur,
-                self._snapshot_gen,
+                gen_pre,
                 self.trade_client,
                 inv_sig_cur,
                 snap_ep_cur,
                 time.time(),
             )
             fail_m_pre = self._orders_window_fail_ts.get(
-                (acct_cur, self._snapshot_gen)
+                (acct_cur, gen_pre)
             )
-        if hit is not None:
-            return hit
+            bpause_m_pre = self._orders_budget_paused_ts.get(
+                (acct_cur, gen_pre)
+            )
+            if hit is not None:
+                self._last_orders_cooldown_skipped[(acct_cur, gen_pre, "58d")] = False
+                return hit
+        if (
+            respect_fail_cooldown
+            and bpause_m_pre is not None
+            and 0.0 <= (now_mono_pre - float(bpause_m_pre)) < float(ORDERS_WINDOW_FAIL_COOLDOWN_SEC)
+        ):
+            with self._cache_lock:
+                if self._snapshot_gen == gen_pre:
+                    self._last_orders_cooldown_skipped[(acct_cur, gen_pre, "58d")] = True
+            return None
         now_ord_pre = time.time()
         ord_rl_pre = float(
             getattr(self, "_orders_rate_limit_until", 0.0) or 0.0
@@ -24200,12 +24409,29 @@ class WebullAdapter:
             ord_rl_pre = now_ord_pre + 2.5
             self._orders_rate_limit_until = ord_rl_pre
         if now_ord_pre < ord_rl_pre:
+            with self._cache_lock:
+                if self._snapshot_gen == gen_pre:
+                    self._last_orders_cooldown_skipped[(acct_cur, gen_pre, "58d")] = True
             return None
         if _is_wb_fail_cooldown_active(fail_m_pre, now_mono_pre):
+            with self._cache_lock:
+                if self._snapshot_gen == gen_pre:
+                    self._last_orders_cooldown_skipped[(acct_cur, gen_pre, "58d")] = True
             return None
+        with self._cache_lock:
+            if self._snapshot_gen == gen_pre:
+                self._last_orders_cooldown_skipped[(acct_cur, gen_pre, "58d")] = False
 
+        on_dl_thread = bool(
+            _data_loop_thread_ident is not None
+            and threading.get_ident() == _data_loop_thread_ident
+        )
         eff_wait = float(
-            ORDERS_FETCH_LOCK_WAIT_SEC
+            (
+                WEBULL_ORDER_HISTORY_DL_LOCK_WAIT_SEC
+                if on_dl_thread
+                else ORDERS_FETCH_LOCK_WAIT_SEC
+            )
             if lock_wait_sec is None
             else lock_wait_sec
         )
@@ -24242,8 +24468,26 @@ class WebullAdapter:
                 fail_m2 = self._orders_window_fail_ts.get(
                     (acct_before, gen_before)
                 )
-            if hit2 is not None:
-                return hit2
+                bpause_m2 = self._orders_budget_paused_ts.get(
+                    (acct_before, gen_before)
+                )
+                if hit2 is not None:
+                    self._last_orders_cooldown_skipped[
+                        (acct_before, gen_before, "58d")
+                    ] = False
+                    return hit2
+            now_mono_in = time.monotonic()
+            if (
+                respect_fail_cooldown
+                and bpause_m2 is not None
+                and 0.0 <= (now_mono_in - float(bpause_m2)) < float(ORDERS_WINDOW_FAIL_COOLDOWN_SEC)
+            ):
+                with self._cache_lock:
+                    if self._snapshot_gen == gen_before:
+                        self._last_orders_cooldown_skipped[
+                            (acct_before, gen_before, "58d")
+                        ] = True
+                return None
             now_ord_in = time.time()
             ord_rl_in = float(
                 getattr(self, "_orders_rate_limit_until", 0.0) or 0.0
@@ -24252,11 +24496,25 @@ class WebullAdapter:
                 ord_rl_in = now_ord_in + 2.5
                 self._orders_rate_limit_until = ord_rl_in
             if now_ord_in < ord_rl_in:
+                with self._cache_lock:
+                    if self._snapshot_gen == gen_before:
+                        self._last_orders_cooldown_skipped[
+                            (acct_before, gen_before, "58d")
+                        ] = True
                 return None
-            if _is_wb_fail_cooldown_active(fail_m2, time.monotonic()):
+            if _is_wb_fail_cooldown_active(fail_m2, now_mono_in):
+                with self._cache_lock:
+                    if self._snapshot_gen == gen_before:
+                        self._last_orders_cooldown_skipped[
+                            (acct_before, gen_before, "58d")
+                        ] = True
                 return None
             if not tc_before or not acct_before:
                 return None
+            with self._cache_lock:
+                self._last_orders_cooldown_skipped.pop(
+                    (acct_before, gen_before, "58d"), None
+                )
 
             wb_raw_orders = []
             wb_seen_ids = set()
@@ -24336,12 +24594,7 @@ class WebullAdapter:
             def _should_abort_wb_cascade(code_v=None, exc_v=None, call_dt_s=0.0):
                 st_i = _extract_sdk_http_status(code_v=code_v, exc_v=exc_v)
                 low_msg = str(exc_v or code_v or "").lower()
-                if st_i == 429 or bool(
-                    re.search(
-                        r"(?<![a-z0-9])429(?![a-z0-9])|too[_\s]+many[_\s]+requests",
-                        low_msg,
-                    )
-                ):
+                if _is_wb_429(code_v=code_v, exc_v=exc_v):
                     now_ord_429 = time.time()
                     cur_ord_rl = float(
                         getattr(self, "_orders_rate_limit_until", 0.0) or 0.0
@@ -24436,13 +24689,49 @@ class WebullAdapter:
                     self._demoted_wb_history_eps.clear()
                 demoted_snap = set(self._demoted_wb_history_eps)
                 pref_ep = getattr(self, "_preferred_wb_history_ep", None)
+                raw_resume_c = self._wb_orders_resume_cursor.get(
+                    (acct_before, gen_before, today_str)
+                )
+            valid_resume_c = None
+            if (
+                isinstance(raw_resume_c, tuple)
+                and len(raw_resume_c) >= 9
+                and raw_resume_c[0]
+                and raw_resume_c[7] == inv_sig_before
+            ):
+                now_rc_m = time.monotonic()
+                rc_p0_m = float(raw_resume_c[3])
+                rc_sv_m = float(raw_resume_c[4])
+                rc_ttl = max(1.0, float(WEBULL_ORDER_HISTORY_RESUME_TTL_SEC))
+                if (
+                    0.0 <= (now_rc_m - rc_sv_m) <= rc_ttl
+                    and 0.0 <= (now_rc_m - rc_p0_m) <= (rc_ttl * 2.0)
+                ):
+                    valid_resume_c = raw_resume_c
+                else:
+                    with self._cache_lock:
+                        self._wb_orders_resume_cursor.pop(
+                            (acct_before, gen_before, today_str), None
+                        )
+            elif raw_resume_c is not None:
+                with self._cache_lock:
+                    self._wb_orders_resume_cursor.pop(
+                        (acct_before, gen_before, today_str), None
+                    )
             cand_eps = [
                 e_a for e_a in avail_eps if e_a not in demoted_snap
             ]
             if pref_ep in cand_eps and pref_ep != "v1_today":
                 cand_eps = [pref_ep] + [e_n for e_n in cand_eps if e_n != pref_ep]
+            if valid_resume_c is not None and "v3_list" in cand_eps:
+                cand_eps = ["v3_list"] + [e_n for e_n in cand_eps if e_n != "v3_list"]
 
             v3_list_dispatched = False
+            commit_page0_mono = time.monotonic()
+            commit_page0_wall = time.time()
+            commit_page0_snap_ep = snap_ep_before
+            commit_page0_inv_sig = inv_sig_before
+            sort_diag_sfx = ""
             for ep_name in cand_eps:
                 if time.monotonic() >= cascade_deadline:
                     break
@@ -24455,6 +24744,16 @@ class WebullAdapter:
                 ep_exc = None
                 ep_err_body = ""
                 ep_t0 = time.monotonic()
+                ep_page0_mono = ep_t0
+                ep_page0_wall = time.time()
+                ep_page0_snap_ep = snap_ep_before
+                ep_page0_inv_sig = inv_sig_before
+                ep_fail_page_sfx = ""
+                budget_paused = False
+                rate_paused = False
+                pages_succeeded_this_call = 0
+                cur_page_num = 1
+                pg_key = None
                 try:
                     if ep_name == "v3_get":
                         if not (
@@ -24516,32 +24815,192 @@ class WebullAdapter:
                             continue
                         pg_key = None
                         seen_pg = set()
-                        for _ in range(10):
-                            v3_list_dispatched = True
+                        resumed_from_cursor = False
+                        if valid_resume_c is not None:
+                            pg_key = str(valid_resume_c[0])
+                            ep_orders = list(valid_resume_c[1])
+                            ep_seen = set(valid_resume_c[2])
+                            ep_page0_mono = float(valid_resume_c[3])
+                            ep_page0_wall = float(valid_resume_c[5])
+                            ep_page0_snap_ep = float(valid_resume_c[6])
+                            ep_page0_inv_sig = valid_resume_c[7]
+                            cur_page_num = max(2, int(valid_resume_c[8]))
+                            resumed_from_cursor = True
+                        max_pages = max(1, int(WEBULL_ORDER_HISTORY_MAX_PAGES))
+                        page_budget_s = max(
+                            0.05,
+                            float(
+                                WEBULL_ORDER_HISTORY_DL_BUDGET_SEC
+                                if on_dl_thread
+                                else WEBULL_ORDER_HISTORY_BG_BUDGET_SEC
+                            ),
+                        )
+                        max_429_retries = max(
+                            0, int(WEBULL_ORDER_HISTORY_429_MAX_RETRIES)
+                        )
+                        pages_dispatched_this_call = 0
+                        while cur_page_num <= max_pages:
                             if pg_key:
                                 if pg_key in seen_pg:
                                     ep_complete = True
                                     break
                                 seen_pg.add(pg_key)
-                                res_lh = tc_before.order_v3.list_order_history(
-                                    acct_before, pagination_key=pg_key
+                            if pages_dispatched_this_call >= 1:
+                                gap_s = max(
+                                    0.0,
+                                    float(
+                                        WEBULL_ORDER_HISTORY_ADAPTIVE_GAP_SEC
+                                        if getattr(
+                                            self,
+                                            "_wb_history_adaptive_gap_active",
+                                            False,
+                                        )
+                                        else WEBULL_ORDER_HISTORY_PAGE_GAP_SEC
+                                    ),
                                 )
-                            else:
-                                res_lh = tc_before.order_v3.list_order_history(
-                                    acct_before
-                                )
-                            st_lh = (
-                                getattr(res_lh, "status_code", None)
-                                if res_lh is not None
-                                else None
-                            )
-                            if st_lh != 200:
+                                if (
+                                    pages_succeeded_this_call >= 1
+                                    and pg_key
+                                    and ((time.monotonic() - ep_t0) + gap_s)
+                                    >= page_budget_s
+                                ):
+                                    budget_paused = True
+                                    break
+                                if gap_s > 0.0:
+                                    _touch_data_loop_heartbeat()
+                                    time.sleep(gap_s)
+                                    _touch_data_loop_heartbeat()
+                                if (
+                                    pages_succeeded_this_call >= 1
+                                    and pg_key
+                                    and (time.monotonic() - ep_t0) >= page_budget_s
+                                ):
+                                    budget_paused = True
+                                    break
+                            v3_list_dispatched = True
+                            pages_dispatched_this_call += 1
+                            if cur_page_num == 1 and not resumed_from_cursor:
+                                ep_page0_mono = time.monotonic()
+                                ep_page0_wall = time.time()
+                            res_lh = None
+                            st_lh = None
+                            pg_exc = None
+                            pg_err_body = ""
+                            pg_429_exhausted = False
+                            for _r_idx in range(max_429_retries + 1):
+                                res_lh = None
+                                st_lh = None
+                                pg_exc = None
+                                pg_err_body = ""
+                                try:
+                                    if pg_key:
+                                        res_lh = tc_before.order_v3.list_order_history(
+                                            acct_before, pagination_key=pg_key
+                                        )
+                                    else:
+                                        res_lh = tc_before.order_v3.list_order_history(
+                                            acct_before
+                                        )
+                                    st_lh = (
+                                        getattr(res_lh, "status_code", None)
+                                        if res_lh is not None
+                                        else None
+                                    )
+                                    if st_lh == 200:
+                                        break
+                                    pg_err_body = str(
+                                        getattr(res_lh, "text", "") or ""
+                                    )[:240]
+                                except Exception as _pe:
+                                    pg_exc = _pe
+                                if _is_wb_429(code_v=st_lh, exc_v=pg_exc):
+                                    self._wb_history_adaptive_gap_active = True
+                                    retry_sl = max(
+                                        0.0,
+                                        float(WEBULL_ORDER_HISTORY_429_RETRY_SEC),
+                                    )
+                                    can_retry_in_place = _r_idx < max_429_retries and (
+                                        (not pg_key or not ep_orders)
+                                        or not on_dl_thread
+                                        or ((time.monotonic() - ep_t0) + retry_sl)
+                                        <= (page_budget_s + 0.5)
+                                    )
+                                    if can_retry_in_place:
+                                        if retry_sl > 0.0:
+                                            _touch_data_loop_heartbeat()
+                                            time.sleep(retry_sl)
+                                            _touch_data_loop_heartbeat()
+                                        continue
+                                    pg_429_exhausted = True
+                                break
+                            if pg_exc is not None or st_lh != 200:
                                 ep_code = st_lh
-                                ep_err_body = str(
-                                    getattr(res_lh, "text", "") or ""
-                                )[:240]
+                                ep_exc = pg_exc
+                                ep_err_body = pg_err_body
+                                if cur_page_num >= 2 or len(ep_orders) > 0:
+                                    ep_fail_page_sfx = (
+                                        f" [p{cur_page_num},rows={len(ep_orders)}]"
+                                    )
+                                if pg_429_exhausted and pg_key and ep_orders:
+                                    rate_paused = True
+                                else:
+                                    with self._cache_lock:
+                                        self._wb_orders_resume_cursor.pop(
+                                            (acct_before, gen_before, today_str),
+                                            None,
+                                        )
                                 break
                             b_items, next_pg = _extract_wb_items(res_lh.json())
+                            pages_succeeded_this_call += 1
+                            if (
+                                cur_page_num == 1
+                                and len(b_items) >= 2
+                                and acct_before not in self._wb_history_sort_diag_logged
+                            ):
+                                c_eps = [
+                                    self._webull_ts_to_epoch(
+                                        self._wb_first_nonempty_str(
+                                            it_d,
+                                            ("create_time", "placed_time"),
+                                            skip_zero=True,
+                                        )
+                                    )
+                                    for it_d in b_items
+                                    if isinstance(it_d, dict)
+                                ]
+                                c_eps = [v for v in c_eps if v > 0.0]
+                                u_eps = [
+                                    self._webull_ts_to_epoch(
+                                        self._wb_first_nonempty_str(
+                                            it_d,
+                                            ("filled_time", "update_time"),
+                                            skip_zero=True,
+                                        )
+                                    )
+                                    for it_d in b_items
+                                    if isinstance(it_d, dict)
+                                ]
+                                u_eps = [v for v in u_eps if v > 0.0]
+                                c_desc = len(c_eps) >= 2 and all(
+                                    c_eps[i] >= c_eps[i + 1]
+                                    for i in range(len(c_eps) - 1)
+                                )
+                                u_desc = len(u_eps) >= 2 and all(
+                                    u_eps[i] >= u_eps[i + 1]
+                                    for i in range(len(u_eps) - 1)
+                                )
+                                sort_lbl = (
+                                    "create+update_desc"
+                                    if (c_desc and u_desc)
+                                    else (
+                                        "create_desc"
+                                        if c_desc
+                                        else ("update_desc" if u_desc else "mixed")
+                                    )
+                                )
+                                sort_diag_sfx = (
+                                    f" [p1_rows={len(b_items)}, sort={sort_lbl}]"
+                                )
                             if not b_items:
                                 ep_complete = True
                                 break
@@ -24572,6 +25031,24 @@ class WebullAdapter:
                                 ep_complete = True
                                 break
                             pg_key = str(next_pg)
+                            cur_page_num += 1
+                            if cur_page_num > max_pages:
+                                log_event(
+                                    "WARN",
+                                    f"Webull order_history reached {max_pages}-page safety cap "
+                                    f"({len(ep_orders)} rows) — treating snapshot as incomplete.",
+                                )
+                                with self._cache_lock:
+                                    self._wb_orders_resume_cursor.pop(
+                                        (acct_before, gen_before, today_str),
+                                        None,
+                                    )
+                                ep_complete = False
+                                ep_code = "MAX_PAGES"
+                                ep_fail_page_sfx = (
+                                    f" [p{max_pages}_cap,rows={len(ep_orders)}]"
+                                )
+                                break
                         if ep_complete and ep_orders:
                             filtered_ep = []
                             for it_f in ep_orders:
@@ -24677,10 +25154,52 @@ class WebullAdapter:
                     ep_complete = False
 
                 ep_dt_s = time.monotonic() - ep_t0
+                if budget_paused and pg_key and ep_orders:
+                    now_bp_m = time.monotonic()
+                    with self._cache_lock:
+                        if (
+                            self._snapshot_gen == gen_before
+                            and self.trade_client is tc_before
+                            and str(self.account_id or "") == acct_before
+                        ):
+                            if len(self._wb_orders_resume_cursor) > 16:
+                                self._wb_orders_resume_cursor.clear()
+                            self._wb_orders_resume_cursor[
+                                (acct_before, gen_before, today_str)
+                            ] = (
+                                str(pg_key),
+                                list(ep_orders),
+                                set(ep_seen),
+                                float(ep_page0_mono),
+                                float(now_bp_m),
+                                float(ep_page0_wall),
+                                float(ep_page0_snap_ep),
+                                ep_page0_inv_sig,
+                                int(cur_page_num),
+                            )
+                            self._orders_budget_paused_ts[
+                                (acct_before, gen_before)
+                            ] = float(now_bp_m)
+                            if pages_succeeded_this_call > 0:
+                                self._last_orders_cooldown_skipped[
+                                    (acct_before, gen_before, "58d")
+                                ] = True
+                    log_event(
+                        "PERF",
+                        f"Webull order_history paused at page {cur_page_num} "
+                        f"({len(ep_orders)} order(s) buffered in {(now_bp_m - t0) * 1000.0:.0f}ms; "
+                        f"resuming next poll).",
+                    )
+                    return None
+
                 if ep_complete:
                     wb_raw_orders = ep_orders
                     wb_seen_ids = ep_seen
                     wb_fetch_ok = True
+                    commit_page0_mono = float(ep_page0_mono)
+                    commit_page0_wall = float(ep_page0_wall)
+                    commit_page0_snap_ep = float(ep_page0_snap_ep)
+                    commit_page0_inv_sig = ep_page0_inv_sig
                     if ep_name != "v1_today":
                         with self._cache_lock:
                             if (
@@ -24690,18 +25209,57 @@ class WebullAdapter:
                                 self._preferred_wb_history_ep = ep_name
                     break
 
+                if rate_paused and pg_key and ep_orders:
+                    now_rp_m = time.monotonic()
+                    with self._cache_lock:
+                        if (
+                            self._snapshot_gen == gen_before
+                            and self.trade_client is tc_before
+                            and str(self.account_id or "") == acct_before
+                        ):
+                            if len(self._wb_orders_resume_cursor) > 16:
+                                self._wb_orders_resume_cursor.clear()
+                            self._wb_orders_resume_cursor[
+                                (acct_before, gen_before, today_str)
+                            ] = (
+                                str(pg_key),
+                                list(ep_orders),
+                                set(ep_seen),
+                                float(ep_page0_mono),
+                                float(now_rp_m),
+                                float(ep_page0_wall),
+                                float(ep_page0_snap_ep),
+                                ep_page0_inv_sig,
+                                int(cur_page_num),
+                            )
+                            if pages_succeeded_this_call > 0:
+                                self._last_orders_cooldown_skipped[
+                                    (acct_before, gen_before, "58d")
+                                ] = True
+
                 last_fail_code = ep_code
                 last_fail_exc = ep_exc
                 st_ep_fail = _extract_sdk_http_status(
                     code_v=ep_code, exc_v=ep_exc
                 )
                 err_ep_u = f"{ep_exc or ''} {ep_err_body} {ep_code or ''}".upper()
-                if st_ep_fail == 417 or (
-                    st_ep_fail == 400
-                    and any(
-                        tok in err_ep_u
-                        for tok in ("PARAM", "INVALID", "UNSUPPORTED", "NOT_FOUND")
+                if (
+                    st_ep_fail == 417
+                    or (
+                        st_ep_fail == 400
+                        and any(
+                            tok in err_ep_u
+                            for tok in (
+                                "PARAM",
+                                "INVALID",
+                                "UNSUPPORTED",
+                                "NOT_FOUND",
+                            )
+                        )
                     )
+                ) and not (
+                    ep_name == "v3_list"
+                    and (cur_page_num >= 2 or len(ep_orders) > 0)
                 ):
                     with self._cache_lock:
                         if (
@@ -24718,6 +25276,8 @@ class WebullAdapter:
                     _format_safe_sdk_order_err(
                         exc_v=ep_exc, code_v=ep_code, ep_name=ep_name
                     )
+                    + ep_fail_page_sfx
+                    + (" (cursor saved)" if rate_paused else "")
                 )
                 if _should_abort_wb_cascade(
                     code_v=ep_code, exc_v=ep_exc, call_dt_s=ep_dt_s
@@ -24755,11 +25315,20 @@ class WebullAdapter:
                 dt_ms >= 250.0
                 or first_poll_of_launch
                 or not _initial_positions_verified
+                or bool(sort_diag_sfx)
             ):
+                if sort_diag_sfx:
+                    self._wb_history_sort_diag_logged.add(acct_before)
                 log_event(
                     "PERF",
-                    f"Webull order_history fetched {len(wb_raw_orders)} order(s) in {dt_ms:.0f}ms.",
+                    f"Webull order_history fetched {len(wb_raw_orders)} order(s) in {dt_ms:.0f}ms{sort_diag_sfx}.",
                 )
+            now_c_wall = time.time()
+            now_c_mono = time.monotonic()
+            anchored_p0_wall = min(
+                float(commit_page0_wall),
+                now_c_wall - max(0.0, now_c_mono - float(commit_page0_mono)),
+            )
             with self._cache_lock:
                 if (
                     self._snapshot_gen == gen_before
@@ -24769,17 +25338,32 @@ class WebullAdapter:
                     self._orders_window_fail_ts.pop(
                         (acct_before, gen_before), None
                     )
+                    self._orders_budget_paused_ts.pop(
+                        (acct_before, gen_before), None
+                    )
+                    self._wb_orders_resume_cursor.pop(
+                        (acct_before, gen_before, today_str), None
+                    )
+                    self._last_orders_cooldown_skipped.pop(
+                        (acct_before, gen_before, "58d"), None
+                    )
                     if len(self._raw_orders_window_cache) > 24:
                         self._raw_orders_window_cache.clear()
                     self._raw_orders_window_cache[(acct_before, gen_before, today_str)] = (
-                        time.time(),
-                        snap_ep_before,
+                        anchored_p0_wall,
+                        commit_page0_snap_ep,
                         tc_before,
                         fs_before,
                         ft_before,
-                        inv_sig_before,
+                        commit_page0_inv_sig,
                         list(wb_raw_orders),
+                        float(commit_page0_mono),
                     )
+                    if len(self._last_wb_orders_page0_ts) > 24:
+                        self._last_wb_orders_page0_ts.clear()
+                    self._last_wb_orders_page0_ts[
+                        (acct_before, gen_before, today_str)
+                    ] = (anchored_p0_wall, float(commit_page0_mono))
             return wb_raw_orders
         except Exception as e:
             if tc_before is not None and acct_before:
@@ -24836,11 +25420,15 @@ class WebullAdapter:
             if (
                 cached[3] == gen_cur
                 and cached[4] == inv_sig_cur
-                and (now_ts - c_ts) < 30.0
+                and 0.0 <= (now_ts - c_ts) < 30.0
+                and (
+                    len(cached) < 6
+                    or 0.0 <= (time.monotonic() - float(cached[5])) < 30.0
+                )
             ):
                 return False
         try:
-            orders = self._get_orders_window_cached()
+            orders = self._get_orders_window_cached(respect_fail_cooldown=True)
             if not isinstance(orders, list):
                 return True
             for o in orders:
@@ -24861,29 +25449,45 @@ class WebullAdapter:
                     or not re.search(r"\d{4}-\d{2}-\d{2}", raw_t)
                     or SchwabAdapter._order_ts_to_eastern_date(raw_t) == today_str
                 ):
-                    if (
-                        self.trade_client is tc_cur
-                        and int(getattr(self, "_snapshot_gen", 0)) == gen_cur
-                    ):
-                        cache_map[c_key] = (
-                            now_ts,
-                            True,
-                            tc_cur,
-                            gen_cur,
-                            inv_sig_cur,
-                        )
+                    with self._cache_lock:
+                        if (
+                            self.trade_client is tc_cur
+                            and int(getattr(self, "_snapshot_gen", 0)) == gen_cur
+                        ):
+                            cache_map[c_key] = (
+                                now_ts,
+                                True,
+                                tc_cur,
+                                gen_cur,
+                                inv_sig_cur,
+                            )
                     return True
-            if (
-                self.trade_client is tc_cur
-                and int(getattr(self, "_snapshot_gen", 0)) == gen_cur
-            ):
-                cache_map[c_key] = (
-                    now_ts,
-                    False,
-                    tc_cur,
-                    gen_cur,
-                    inv_sig_cur,
-                )
+            with self._cache_lock:
+                if (
+                    self.trade_client is tc_cur
+                    and int(getattr(self, "_snapshot_gen", 0)) == gen_cur
+                ):
+                    p0_ft = self._last_wb_orders_page0_ts.get(
+                        (str(self.account_id), gen_cur, today_str)
+                    )
+                    ft_wall_ts = (
+                        float(p0_ft[0])
+                        if (isinstance(p0_ft, tuple) and len(p0_ft) >= 2)
+                        else now_ts
+                    )
+                    ft_mono_ts = (
+                        float(p0_ft[1])
+                        if (isinstance(p0_ft, tuple) and len(p0_ft) >= 2)
+                        else time.monotonic()
+                    )
+                    cache_map[c_key] = (
+                        ft_wall_ts,
+                        False,
+                        tc_cur,
+                        gen_cur,
+                        inv_sig_cur,
+                        ft_mono_ts,
+                    )
             return False
         except Exception:
             return True
@@ -25228,12 +25832,17 @@ class WebullAdapter:
             inv_sig,
         )
         now_ts = time.time()
+        now_fs_mono = time.monotonic()
         fs_hit = fs_cache.get(fs_key)
         if (
             fs_hit is not None
             and len(fs_hit) >= 3
             and fs_hit[2] is self.trade_client
-            and (now_ts - float(fs_hit[0])) < 6.0
+            and 0.0 <= (now_ts - float(fs_hit[0])) < 6.0
+            and (
+                len(fs_hit) < 4
+                or 0.0 <= (now_fs_mono - float(fs_hit[3])) < 6.0
+            )
         ):
             return json.loads(json.dumps(fs_hit[1]))
 
@@ -25391,10 +26000,24 @@ class WebullAdapter:
                     int(getattr(self, "_snapshot_gen", 0)) == gen_start
                     and self.trade_client is tc_start
                 ):
+                    p0_fs = self._last_wb_orders_page0_ts.get(
+                        (str(self.account_id), gen_start, today_str)
+                    )
+                    fs_wall_ts = (
+                        float(p0_fs[0])
+                        if (isinstance(p0_fs, tuple) and len(p0_fs) >= 2)
+                        else time.time()
+                    )
+                    fs_mono_ts = (
+                        float(p0_fs[1])
+                        if (isinstance(p0_fs, tuple) and len(p0_fs) >= 2)
+                        else time.monotonic()
+                    )
                     self._filled_since_cache[fs_key] = (
-                        time.time(),
+                        fs_wall_ts,
                         json.loads(json.dumps(wb_out)),
                         tc_start,
+                        fs_mono_ts,
                     )
             return wb_out
         except Exception:
@@ -30796,6 +31419,7 @@ def trigger_alarm(reason, ui_button, context_str="", force_repeat=False):
                     "ALARM",
                     f"Deferred siren during OS Cool-Down Lock (queued for post-lock check): {reason}{extra}",
                 )
+            triggered_alarms.pop(reason, None)
             _deferred_alarms[reason] = (ui_button, context_str, time.time())
         else:
             triggered_alarms[reason] = time.time()
@@ -30808,6 +31432,7 @@ def trigger_alarm(reason, ui_button, context_str="", force_repeat=False):
     if _settings_suppresses_alarms():
         already_deferred = reason in _deferred_alarms
         if "INTERNAL POLL ERROR" not in r_up:
+            triggered_alarms.pop(reason, None)
             _deferred_alarms[reason] = (ui_button, context_str, time.time())
         else:
             triggered_alarms[reason] = time.time()
@@ -30954,6 +31579,36 @@ def check_alarm_rearm(reason, current_val, threshold_val):
                 "REARM",
                 f"Alarm re-armed after recovery & cooldown: {reason}"
             )
+
+
+def _is_daily_or_weekly_breach_alarm_key(reason_key):
+    """Returns True for daily/weekly stop-breach alarm reasons while leaving
+    early-warning keys (`Hit ...`, `Ext-Hours ... Warn ...`, `Weekly ... Warning`)
+    untouched so their own recovery+cooldown rules stay intact."""
+    rk = str(reason_key or "").strip()
+    return (
+        rk.startswith("Breached ")
+        or rk.endswith(" Breach")
+        or rk
+        in (
+            "DAILY STOP BREACHED — CLOSE OPTIONS MANUALLY!",
+            "WEEKLY LOSS LIMIT BREACHED — CLOSE OPTIONS MANUALLY!",
+        )
+    )
+
+
+def _clear_daily_breach_alarm_latches():
+    """Purges latched daily/weekly floor breach alarm keys from `triggered_alarms`
+    and `_deferred_alarms` whenever Daily/Weekly Stop transitions back to armed."""
+    for d_map in (triggered_alarms, _deferred_alarms):
+        if isinstance(d_map, dict):
+            for k in list(d_map.keys()):
+                if _is_daily_or_weekly_breach_alarm_key(k):
+                    d_map.pop(k, None)
+        elif isinstance(d_map, set):
+            for k in list(d_map):
+                if _is_daily_or_weekly_breach_alarm_key(k):
+                    d_map.discard(k)
 
 
 def _prompt_daily_breach_settings_on_unlock(
@@ -32450,7 +33105,9 @@ def _run_post_lock_watchdog(
                     config["active_cooldown_label"] = ""
                     save_config(config)
                 trigger_alarm(
-                    "POST-LOCK POSITION CHECK UNVERIFIED — CHECK BROKER!", ui_button
+                    "POST-LOCK POSITION CHECK UNVERIFIED — CHECK BROKER!",
+                    ui_button,
+                    force_repeat=True,
                 )
                 return False
 
@@ -36155,11 +36812,14 @@ def flatten_equities(
                     or getattr(adapter, "last_cancel_sweep_incomplete", False)
                 )
                 if need_live_post_cancel_refetch:
+                    _pace_wb_post_cancel = bool(
+                        getattr(adapter, "name", "") == "WEBULL"
+                    )
                     open_pos = _clean_pos(
                         _call_adapter_open_eq(
                             adapter,
                             allow_stale_cache=False,
-                            pace_for_verify=False,
+                            pace_for_verify=_pace_wb_post_cancel,
                         )
                     )
                     if open_pos is None:
@@ -36174,7 +36834,7 @@ def flatten_equities(
                         _call_adapter_open_opt(
                             adapter,
                             allow_stale_cache=False,
-                            pace_for_verify=False,
+                            pace_for_verify=_pace_wb_post_cancel,
                             reuse_paired_eq_read=(open_pos is not None),
                         )
                         if include_options
@@ -39350,7 +40010,7 @@ def trigger_open_pnl_flatten(
         return
 
     if not cd_on:
-        trigger_alarm(reason, ui_button, context_str)
+        trigger_alarm(reason, ui_button, context_str, force_repeat=True)
     else:
         alarm_active = False
 
@@ -39465,7 +40125,7 @@ def trigger_open_loss_cooldown(
     )
     ao_open, _, _, _, _, _ = apply_commit_week_action_clamps(config)
     if ao_open:
-        trigger_alarm(reason, ui_button, context_str)
+        trigger_alarm(reason, ui_button, context_str, force_repeat=True)
         log_event(
             "GUARDRAIL",
             f"Closed single-trade Open PnL Stop reached ({reason}), but Alarms Only Mode is ON "
@@ -39669,7 +40329,7 @@ def trigger_consec_loss_cooldown(
     )
     ao_consec, _, _, _, _, _ = apply_commit_week_action_clamps(config)
     if ao_consec:
-        trigger_alarm(reason, ui_button, context_str)
+        trigger_alarm(reason, ui_button, context_str, force_repeat=True)
         log_event(
             "GUARDRAIL",
             f"Consecutive Loss Stop reached ({reason}), but Alarms Only Mode is ON "
@@ -39760,7 +40420,7 @@ def trigger_consec_loss_cooldown(
         return
 
     if not cd_on:
-        trigger_alarm(reason, ui_button, context_str)
+        trigger_alarm(reason, ui_button, context_str, force_repeat=True)
     else:
         alarm_active = False
 
@@ -40034,7 +40694,7 @@ def trigger_lockdown(
         _lock_from_presync_save = False
         daily_breach_settings_prompted = False
         save_session_state()
-        trigger_alarm(reason, ui_button, context_str)
+        trigger_alarm(reason, ui_button, context_str, force_repeat=True)
         mode_desc = (
             "Alarms Only Mode is ON"
             if alarms_only
@@ -40251,7 +40911,7 @@ def trigger_lockdown(
             current_is_flat = True
 
         if not lock_on:
-            trigger_alarm(reason, ui_button, context_str)
+            trigger_alarm(reason, ui_button, context_str, force_repeat=True)
             lock_rim_hex = (
                 "#059669"
                 if (
@@ -41642,6 +42302,7 @@ def _reconcile_off_session_activity(
                                     else:
                                         raw_fills = None
                     else:
+                        reconcile_58d_cd_skipped = _did_58d_skip_on_cooldown()
                         raw_fills = None
                 else:
                     raw_fills = _call_fetch_filled_orders_since(
@@ -42161,6 +42822,7 @@ def _recheck_presync_save_lock_after_sync(
             _breach_pin_rt_pending = False
             _breach_pin_retired = False
             daily_breach_settings_prompted = False
+            _clear_daily_breach_alarm_latches()
             save_session_state()
             log_event(
                 "SESSION",
@@ -42225,6 +42887,7 @@ def _recheck_presync_save_lock_after_sync(
         _breach_pin_retired = False
         _lock_from_presync_save = False
         daily_breach_settings_prompted = False
+        _clear_daily_breach_alarm_latches()
         save_session_state()
         log_event(
             "SESSION",
@@ -44427,6 +45090,7 @@ def evaluate_stop_decisions(
         _breach_pin_retired = False
         _lock_from_presync_save = False
         daily_breach_settings_prompted = False
+        _clear_daily_breach_alarm_latches()
         actions.append(
             {
                 "action": "REARM_DAILY_STOP",
@@ -45403,6 +46067,7 @@ def _apply_pending_baseline_revert(
     _lock_from_presync_save = False
     _presync_rearm_token = None
     daily_breach_settings_prompted = False
+    _clear_daily_breach_alarm_latches()
     flat_desync_streak = 0
     in_trade_desync_streak = 0
     pending_scale_out_tol = 0.0
@@ -45600,6 +46265,7 @@ def _apply_rulebook_boundary_lock_state(
     _breach_pin_retired = False
     _lock_from_presync_save = False
     daily_breach_settings_prompted = False
+    _clear_daily_breach_alarm_latches()
     return False
 
 
@@ -48038,6 +48704,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                 manual_options_only=True,
                             )
                     elif act_type == "REARM_DAILY_STOP":
+                        _clear_daily_breach_alarm_latches()
                         save_session_state(
                             expected_epoch=poll_epoch, adapter_override=poll_ad
                         )
@@ -59390,6 +60057,7 @@ def show_preflight_window(
                         ):
                             is_locked_down = False
                             active_breach_source = ""
+                            _clear_daily_breach_alarm_latches()
                         log_event(
                             "GUARDRAIL",
                             f"[WEEKLY] Cleared Weekly Breach latch on {_format_acct_mask_for_log(s_key_sl)} "
@@ -59940,6 +60608,8 @@ def show_preflight_window(
                     if parent is not None:
                         _launch_grace_syms.clear()
                     daily_breach_settings_prompted = False
+                    if was_ld:
+                        _clear_daily_breach_alarm_latches()
                     if (
                         was_ld
                         and ref_eq is not None
