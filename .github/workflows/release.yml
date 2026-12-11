@@ -1,0 +1,327 @@
+name: Publish Verified Release Bundle
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to publish (e.g. v0.9.104)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve & Validate Semver Tag
+        id: tag_check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            RAW_TAG="$INPUT_TAG"
+          else
+            RAW_TAG="$REF_NAME"
+          fi
+          TAG_NAME="$(printf '%s' "$RAW_TAG" | tr -d '\r\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+
+          if [[ "$TAG_NAME" =~ ^v((0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3}))$ ]]; then
+            BASE_VER="${BASH_REMATCH[1]}"
+            PRE_SUFFIX=""
+            IS_PRERELEASE="false"
+            echo "Validated Beta release tag (will be marked Latest): $TAG_NAME"
+          elif [[ "$TAG_NAME" =~ ^v((0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3}))-([0-9A-Za-z.-]+)$ ]]; then
+            BASE_VER="${BASH_REMATCH[1]}"
+            PRE_SUFFIX="${BASH_REMATCH[5]}"
+            IS_PRERELEASE="true"
+            echo "Validated pre-release tag (excluded from Latest): $TAG_NAME"
+          else
+            echo "::error::Tag '$TAG_NAME' must match vX.Y.Z (e.g. v0.9.104) or vX.Y.Z-prerelease (e.g. v0.9.105-rc1)."
+            exit 1
+          fi
+
+          {
+            echo "tag_name=$TAG_NAME"
+            echo "base_version=$BASE_VER"
+            echo "prerelease_suffix=$PRE_SUFFIX"
+            echo "is_prerelease=$IS_PRERELEASE"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout Target Release Tag
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: refs/tags/${{ steps.tag_check.outputs.tag_name }}
+          fetch-depth: 0
+
+      - name: Set Up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify APP_VERSION, Syntax & Automated Verification Suite
+        env:
+          TAG_NAME: ${{ steps.tag_check.outputs.tag_name }}
+          BASE_VERSION: ${{ steps.tag_check.outputs.base_version }}
+          PRERELEASE_SUFFIX: ${{ steps.tag_check.outputs.prerelease_suffix }}
+          IS_PRERELEASE: ${{ steps.tag_check.outputs.is_prerelease }}
+        run: |
+          python -m py_compile enforcer.py
+          python - <<'PY'
+          import ast
+          import os
+          import re
+          import sys
+
+          tag_name = os.environ["TAG_NAME"]
+          base_ver = os.environ["BASE_VERSION"]
+          pre_suffix = os.environ.get("PRERELEASE_SUFFIX", "")
+          is_pre = os.environ.get("IS_PRERELEASE") == "true"
+
+          with open("enforcer.py", "r", encoding="utf-8") as f:
+              src = f.read()
+
+          m = re.search(r'^APP_VERSION\s*=\s*["\']([^"\']+)["\']', src[:8192], re.MULTILINE)
+          if not m:
+              sys.exit("ERROR: Could not find APP_VERSION in enforcer.py header.")
+          app_ver = m.group(1).strip()
+
+          app_base, _, app_pre = app_ver.partition("-")
+          if app_base != base_ver:
+              sys.exit(
+                  f"ERROR: Tag '{tag_name}' base version '{base_ver}' does not match "
+                  f"enforcer.py APP_VERSION '{app_ver}'."
+              )
+          if app_pre and app_pre != pre_suffix:
+              sys.exit(
+                  f"ERROR: Tag '{tag_name}' prerelease suffix '{pre_suffix}' does not match "
+                  f"enforcer.py APP_VERSION '{app_ver}'."
+              )
+
+          ast.parse(src, filename="enforcer.py")
+          if "def data_loop" not in src:
+              sys.exit("ERROR: enforcer.py is missing core entrypoint marker 'def data_loop'.")
+
+          with open("Launch_Enforcer.bat", "r", encoding="utf-8") as f:
+              bat_txt = f.read()
+          if (
+              "raw.githubusercontent.com/DBCodez/pnl-enforcer-beta/beta/" in bat_txt
+              or "28088fe94e866e249b2c794c25eef6e9" in bat_txt
+          ):
+              sys.exit("ERROR: Launch_Enforcer.bat must point to the main release channel, not the experimental beta Gist/branch.")
+          if "raw.githubusercontent.com/DBCodez/pnl-enforcer-beta/main/" not in bat_txt:
+              sys.exit("ERROR: Launch_Enforcer.bat is missing the main GitHub raw channel URL.")
+
+          with open("CHANGELOG.md", "r", encoding="utf-8") as f:
+              chg_txt = f.read()
+          if not is_pre and re.search(r"^##\s+\[Unreleased", chg_txt, re.MULTILINE | re.IGNORECASE):
+              sys.exit("ERROR: CHANGELOG.md still contains an [Unreleased] header on a release tag.")
+
+          print(f"Verified APP_VERSION={app_ver!r} matches tag {tag_name!r}, AST clean, and launcher channel valid.")
+          PY
+
+          if [[ -f test_enforcer.py ]]; then
+            python -m py_compile test_enforcer.py
+            python test_enforcer.py --jobs auto
+          else
+            echo "Note: test_enforcer.py is gitignored (private local verification suite); skipping local GUI/mock test runner in public CI."
+          fi
+
+      - name: Build Allowlisted Release Zip, SHA256SUMS.txt & Release Notes
+        env:
+          TAG_NAME: ${{ steps.tag_check.outputs.tag_name }}
+          BASE_VERSION: ${{ steps.tag_check.outputs.base_version }}
+          IS_PRERELEASE: ${{ steps.tag_check.outputs.is_prerelease }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          python - <<'PY'
+          import hashlib
+          import io
+          import os
+          import re
+          import subprocess
+          import sys
+          import zipfile
+
+          tag_name = os.environ["TAG_NAME"]
+          base_ver = os.environ["BASE_VERSION"]
+          is_pre = os.environ.get("IS_PRERELEASE") == "true"
+          repo_slug = os.environ["REPO_SLUG"]
+
+          ALLOWLIST = (
+              "enforcer.py",
+              "Launch_Enforcer.bat",
+              "enforcer.ico",
+              "README.md",
+              "CHANGELOG.md",
+              "LICENSE.txt",
+          )
+          RAW_BINARY_OR_EXACT = {"enforcer.ico", "LICENSE.txt"}
+
+          out_dir = "release_dist"
+          os.makedirs(out_dir, exist_ok=True)
+          zip_name = f"pnl-enforcer-{tag_name}.zip"
+          zip_path = os.path.join(out_dir, zip_name)
+          sums_path = os.path.join(out_dir, "SHA256SUMS.txt")
+          notes_path = os.path.join(out_dir, "RELEASE_NOTES.md")
+
+          prepared = []
+          for fname in ALLOWLIST:
+              if not os.path.isfile(fname):
+                  sys.exit(f"ERROR: Missing required allowlisted release file: {fname}")
+              with open(fname, "rb") as rf:
+                  raw_b = rf.read()
+              if not raw_b:
+                  sys.exit(f"ERROR: Allowlisted release file is empty: {fname}")
+
+              if fname in RAW_BINARY_OR_EXACT:
+                  norm_b = raw_b
+              elif fname.lower().endswith(".bat"):
+                  lf_b = raw_b.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+                  norm_b = lf_b.replace(b"\n", b"\r\n")
+              else:
+                  norm_b = raw_b.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+
+              file_sha = hashlib.sha256(norm_b).hexdigest()
+              prepared.append((fname, norm_b, file_sha))
+
+          zip_buf = io.BytesIO()
+          with zipfile.ZipFile(zip_buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for fname, norm_b, _ in prepared:
+                  zinfo = zipfile.ZipInfo(filename=fname, date_time=(2026, 1, 1, 0, 0, 0))
+                  zinfo.compress_type = zipfile.ZIP_DEFLATED
+                  zinfo.external_attr = 0o644 << 16
+                  zf.writestr(zinfo, norm_b)
+          zip_bytes = zip_buf.getvalue()
+
+          # Verify archive integrity and strict allowlist membership
+          with zipfile.ZipFile(io.BytesIO(zip_bytes), mode="r") as zcheck:
+              bad = zcheck.testzip()
+              if bad is not None:
+                  sys.exit(f"ERROR: Built zip failed integrity check on member: {bad}")
+              if set(zcheck.namelist()) != set(ALLOWLIST):
+                  sys.exit(f"ERROR: Zip manifest mismatch: {zcheck.namelist()}")
+
+          zip_sha = hashlib.sha256(zip_bytes).hexdigest()
+          sums_lines = [f"{zip_sha}  {zip_name}"] + [f"{f_sha}  {fname}" for fname, _, f_sha in prepared]
+          sums_bytes = ("\n".join(sums_lines) + "\n").encode("utf-8")
+
+          # Extract matching CHANGELOG.md section
+          with open("CHANGELOG.md", "r", encoding="utf-8") as cf:
+              chg_md = cf.read()
+
+          sec_re = re.compile(r"^##\s+\[v?([^\]]+)\][^\r\n]*$", re.MULTILINE)
+          matches = list(sec_re.finditer(chg_md))
+          norm_tag_ver = tag_name.lstrip("vV")
+          chosen_idx = None
+          for idx, m in enumerate(matches):
+              cand = m.group(1).strip()
+              if cand == norm_tag_ver or cand == base_ver:
+                  chosen_idx = idx
+                  break
+
+          if chosen_idx is None:
+              sys.exit(f"ERROR: Could not find CHANGELOG.md section for {tag_name} ({base_ver}).")
+
+          sec_start = matches[chosen_idx].end()
+          sec_end = matches[chosen_idx + 1].start() if (chosen_idx + 1) < len(matches) else len(chg_md)
+          section_body = chg_md[sec_start:sec_end].strip()
+          section_body = re.sub(r"(?:\r?\n)+\s*---\s*$", "", section_body).strip()
+          if not section_body:
+              sys.exit(f"ERROR: Extracted CHANGELOG.md section for {tag_name} is empty.")
+
+          # Locate immediately preceding semver tag for compare link
+          prev_tag = ""
+          proc = subprocess.run(
+              ["git", "tag", "-l", "v*", "--sort=-v:refname"],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          if proc.returncode == 0:
+              stable_re = re.compile(r"^v(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$")
+              tags = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+              seen_cur = False
+              for t in tags:
+                  if t == tag_name:
+                      seen_cur = True
+                      continue
+                  if seen_cur and (is_pre or stable_re.match(t)):
+                      prev_tag = t
+                      break
+
+          notes_parts = [
+              f"Download **`{zip_name}`** below, click **Extract All**, and double-click **`Launch_Enforcer.bat`**. *(Verify archive and file integrity with `SHA256SUMS.txt`.)*",
+              "---",
+              section_body,
+          ]
+          if prev_tag:
+              notes_parts.append("---")
+              notes_parts.append(
+                  f"**Full Changelog**: https://github.com/{repo_slug}/compare/{prev_tag}...{tag_name}"
+              )
+          notes_text = "\n\n".join(notes_parts).strip() + "\n"
+
+          with open(zip_path, "wb") as wf:
+              wf.write(zip_bytes)
+          with open(sums_path, "wb") as wf:
+              wf.write(sums_bytes)
+          with open(notes_path, "w", encoding="utf-8", newline="\n") as wf:
+              wf.write(notes_text)
+
+          print(f"Built {zip_name} ({len(zip_bytes)} bytes, {len(prepared)} allowlisted files)")
+          PY
+          ls -la release_dist
+          echo "=== SHA256SUMS.txt ==="
+          cat release_dist/SHA256SUMS.txt
+          echo "=== RELEASE_NOTES.md (first 35 lines) ==="
+          head -n 35 release_dist/RELEASE_NOTES.md
+
+      - name: Create Draft Release, Upload Verified Assets & Publish Atomically
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ steps.tag_check.outputs.tag_name }}
+          IS_PRERELEASE: ${{ steps.tag_check.outputs.is_prerelease }}
+        run: |
+          ZIP_ASSET="release_dist/pnl-enforcer-${TAG_NAME}.zip"
+          SUMS_ASSET="release_dist/SHA256SUMS.txt"
+          NOTES_FILE="release_dist/RELEASE_NOTES.md"
+          RELEASE_TITLE="PnL Enforcer ${TAG_NAME} (Beta)"
+
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" "$ZIP_ASSET" "$SUMS_ASSET" --clobber
+            gh release edit "$TAG_NAME" \
+              --title "$RELEASE_TITLE" \
+              --notes-file "$NOTES_FILE"
+          else
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              gh release create "$TAG_NAME" \
+                --draft \
+                --prerelease \
+                --title "$RELEASE_TITLE" \
+                --notes-file "$NOTES_FILE" \
+                "$ZIP_ASSET" "$SUMS_ASSET"
+            else
+              gh release create "$TAG_NAME" \
+                --draft \
+                --title "$RELEASE_TITLE" \
+                --notes-file "$NOTES_FILE" \
+                "$ZIP_ASSET" "$SUMS_ASSET"
+            fi
+          fi
+
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            gh release edit "$TAG_NAME" --draft=false --prerelease --latest=false
+          else
+            gh release edit "$TAG_NAME" --draft=false --prerelease=false --latest
+          fi
