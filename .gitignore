@@ -55,3 +55,10 @@ assets/lockout_videos/
 Thumbs.db
 Desktop.ini
 .DS_Store
+gen_symbol_map.py
+SYMBOL_MAP.txt
+prep_diff_audit.py
+.diff_audit_packet.txt
+triage_logs.py
+.log_triage_digest.txt
+.geminiignore

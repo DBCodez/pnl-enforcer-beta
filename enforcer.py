@@ -5,7 +5,7 @@ Not financial advice; no guarantee of loss prevention; not affiliated with Schwa
 See LICENSE.txt for full terms, limitation of liability, and indemnification.
 """
 
-APP_VERSION = "0.9.104"
+APP_VERSION = "0.9.105"
 
 import os
 import io
@@ -102,6 +102,236 @@ if _orig_tk_var_del is not None:
             pass
 
     tk.Variable.__del__ = _safe_tk_var_del
+
+# Test-only env-gated headless Tk shim: strictly inert in production runs
+# (active ONLY when a test runner explicitly sets ENFORCER_HEADLESS_TEST=1
+# and has not already installed the test harness shim in-process).
+if (
+    os.environ.get("ENFORCER_HEADLESS_TEST") == "1"
+    and not getattr(tk.Tk, "_enforcer_headless_installed", False)
+):
+    def _install_enforcer_headless_tk_hook():
+        import weakref as _hl_weakref
+
+        _hl_tops = _hl_weakref.WeakSet()
+        _hl_grab = {}
+        _hl_focus = {}
+        _cbt_ref_box = [None, 0]
+
+        if os.name == "nt":
+            try:
+                import ctypes.wintypes as _hl_wt
+                _u32 = ctypes.windll.user32
+                _k32 = ctypes.windll.kernel32
+                _get_l = getattr(_u32, "GetWindowLongPtrW", _u32.GetWindowLongW)
+                _set_l = getattr(_u32, "SetWindowLongPtrW", _u32.SetWindowLongW)
+                _get_l.argtypes = [ctypes.c_ssize_t, ctypes.c_int]
+                _get_l.restype = ctypes.c_ssize_t
+                _set_l.argtypes = [ctypes.c_ssize_t, ctypes.c_int, ctypes.c_ssize_t]
+                _set_l.restype = ctypes.c_ssize_t
+                _HP = ctypes.WINFUNCTYPE(
+                    ctypes.c_ssize_t, ctypes.c_int, ctypes.c_ssize_t, ctypes.c_ssize_t
+                )
+                _u32.SetWindowsHookExW.argtypes = [ctypes.c_int, _HP, ctypes.c_ssize_t, _hl_wt.DWORD]
+                _u32.SetWindowsHookExW.restype = ctypes.c_ssize_t
+                _u32.CallNextHookEx.argtypes = [ctypes.c_ssize_t, ctypes.c_int, ctypes.c_ssize_t, ctypes.c_ssize_t]
+                _u32.CallNextHookEx.restype = ctypes.c_ssize_t
+                _u32.UnhookWindowsHookEx.argtypes = [ctypes.c_ssize_t]
+
+                def _cbt(code, wp, lp):
+                    if code == 3 and wp:
+                        try:
+                            if not (int(_get_l(wp, -16)) & 0x40000000):
+                                ex = int(_get_l(wp, -20))
+                                _set_l(wp, -20, (ex | 0x08000000 | 0x00000080) & ~0x00040000)
+                        except Exception:
+                            pass
+                    return _u32.CallNextHookEx(_cbt_ref_box[1], code, wp, lp)
+
+                _cbt_ref_box[0] = _HP(_cbt)
+                _cbt_ref_box[1] = int(
+                    _u32.SetWindowsHookExW(5, _cbt_ref_box[0], 0, _k32.GetCurrentThreadId()) or 0
+                )
+                if _cbt_ref_box[1]:
+                    atexit.register(lambda _h=_cbt_ref_box: _h[1] and _u32.UnhookWindowsHookEx(_h[1]))
+            except Exception:
+                pass
+
+        _hl_orig_tk_init = tk.Tk.__init__
+        _hl_orig_tl_init = tk.Toplevel.__init__
+        _hl_orig_wm_withdraw = tk.Wm.wm_withdraw
+        _hl_orig_wm_attrs = tk.Wm.wm_attributes
+        _hl_orig_lift = tk.Misc.lift
+        _hl_orig_tk_destroy = tk.Tk.destroy
+        _hl_orig_bw_destroy = tk.BaseWidget.destroy
+        _hl_orig_upd = tk.Misc.update
+        _hl_orig_updi = tk.Misc.update_idletasks
+
+        def _set_vstate(w, st, mp):
+            prev = bool(getattr(w, "_hl_mapped", False))
+            w._hl_state = st
+            w._hl_mapped = bool(mp)
+            if prev != w._hl_mapped:
+                try:
+                    if w.winfo_exists():
+                        w.event_generate("<Map>" if w._hl_mapped else "<Unmap>")
+                except Exception:
+                    pass
+
+        def _init_win(w):
+            w._hl_state = "normal"
+            w._hl_mapped = False
+            w._hl_attrs = {"-topmost": 0, "-alpha": 1.0, "-toolwindow": 0}
+            _hl_tops.add(w)
+            try:
+                _hl_orig_wm_withdraw(w)
+            except Exception:
+                pass
+
+        def _tk_init(self, *a, **kw):
+            _hl_orig_tk_init(self, *a, **kw)
+            _init_win(self)
+
+        def _tl_init(self, *a, **kw):
+            _hl_orig_tl_init(self, *a, **kw)
+            _init_win(self)
+
+        def _withdraw(self):
+            _set_vstate(self, "withdrawn", False)
+
+        def _iconify(self):
+            _set_vstate(self, "iconic", False)
+
+        def _deiconify(self):
+            _set_vstate(self, "normal", True)
+
+        def _state(self, newstate=None):
+            if newstate is None:
+                return getattr(self, "_hl_state", "normal")
+            st = str(newstate).strip().lower()
+            if st == "withdrawn":
+                _set_vstate(self, "withdrawn", False)
+            elif st == "iconic":
+                _set_vstate(self, "iconic", False)
+            else:
+                _set_vstate(self, st, True)
+            return ""
+
+        def _attrs(self, *args):
+            a_map = getattr(self, "_hl_attrs", None)
+            if a_map is None:
+                a_map = {"-topmost": 0, "-alpha": 1.0, "-toolwindow": 0}
+                self._hl_attrs = a_map
+            if len(args) == 1 and str(args[0]) == "-topmost":
+                return int(a_map.get("-topmost", 0))
+            if len(args) >= 2 and len(args) % 2 == 0:
+                rem = []
+                for i in range(0, len(args), 2):
+                    k, v = str(args[i]), args[i + 1]
+                    if k == "-topmost":
+                        a_map["-topmost"] = 1 if (v not in (False, 0, "0", "false", "False", "")) else 0
+                    else:
+                        rem.extend((k, v))
+                return _hl_orig_wm_attrs(self, *rem) if rem else ""
+            return _hl_orig_wm_attrs(self, *args)
+
+        def _ismapped(self):
+            if isinstance(self, (tk.Tk, tk.Toplevel)):
+                return 1 if (getattr(self, "_hl_state", "normal") == "normal" and getattr(self, "_hl_mapped", False)) else 0
+            try:
+                top = self.winfo_toplevel()
+                if not (getattr(top, "_hl_state", "normal") == "normal" and getattr(top, "_hl_mapped", False)):
+                    return 0
+                cur = self
+                while cur is not None and cur is not top:
+                    if not cur.winfo_manager():
+                        return 0
+                    cur = getattr(cur, "master", None)
+                return 1
+            except Exception:
+                return 0
+
+        def _lift(self, aboveThis=None):
+            if isinstance(self, (tk.Tk, tk.Toplevel)):
+                return None
+            return _hl_orig_lift(self, aboveThis)
+
+        def _focus_set(self):
+            _hl_focus[id(self.tk)] = self
+
+        def _focus_get(self):
+            w = _hl_focus.get(id(self.tk))
+            if w is not None:
+                try:
+                    if w.winfo_exists():
+                        return w
+                except Exception:
+                    pass
+                _hl_focus.pop(id(self.tk), None)
+            return None
+
+        def _grab_set(self):
+            _hl_grab[id(self.tk)] = self
+
+        def _grab_release(self):
+            if _hl_grab.get(id(self.tk)) is self:
+                _hl_grab.pop(id(self.tk), None)
+
+        def _grab_current(self):
+            w = _hl_grab.get(id(self.tk))
+            if w is not None:
+                try:
+                    if w.winfo_exists():
+                        return w
+                except Exception:
+                    pass
+                _hl_grab.pop(id(self.tk), None)
+            return None
+
+        def _clear_refs(self):
+            try:
+                ik = id(self.tk)
+                p = str(self)
+                for reg in (_hl_grab, _hl_focus):
+                    cur = reg.get(ik)
+                    if cur is not None:
+                        cp = str(cur)
+                        if cur is self or p == "." or cp == p or cp.startswith(p + "."):
+                            reg.pop(ik, None)
+            except Exception:
+                pass
+
+        def _sync_mapped_on_upd(self):
+            ik = id(self.tk)
+            for w in list(_hl_tops):
+                try:
+                    if id(w.tk) == ik and w.winfo_exists() and getattr(w, "_hl_state", "normal") == "normal" and not getattr(w, "_hl_mapped", False):
+                        _set_vstate(w, "normal", True)
+                except Exception:
+                    pass
+
+        tk.Tk.__init__ = _tk_init
+        tk.Toplevel.__init__ = _tl_init
+        tk.Wm.withdraw = tk.Wm.wm_withdraw = _withdraw
+        tk.Wm.iconify = tk.Wm.wm_iconify = _iconify
+        tk.Wm.deiconify = tk.Wm.wm_deiconify = _deiconify
+        tk.Wm.state = tk.Wm.wm_state = _state
+        tk.Wm.attributes = tk.Wm.wm_attributes = _attrs
+        tk.Misc.winfo_ismapped = _ismapped
+        tk.Misc.winfo_viewable = _ismapped
+        tk.Misc.lift = tk.Misc.tkraise = _lift
+        tk.Misc.focus_force = tk.Misc.focus_set = _focus_set
+        tk.Misc.focus_get = _focus_get
+        tk.Misc.grab_set = tk.Misc.grab_set_global = _grab_set
+        tk.Misc.grab_release = _grab_release
+        tk.Misc.grab_current = _grab_current
+        tk.Misc.update = lambda self: (_hl_orig_upd(self), _sync_mapped_on_upd(self))[0]
+        tk.Misc.update_idletasks = lambda self: (_hl_orig_updi(self), _sync_mapped_on_upd(self))[0]
+        tk.Tk.destroy = lambda self: (_clear_refs(self), _hl_orig_tk_destroy(self))[1]
+        tk.BaseWidget.destroy = lambda self: (_clear_refs(self), _hl_orig_bw_destroy(self))[1]
+        tk.Tk._enforcer_headless_installed = True
+
+    _install_enforcer_headless_tk_hook()
 
 # ==========================================
 # 1. DYNAMIC USER PATHS (NO HARDCODED KEYS)
@@ -5322,6 +5552,313 @@ def maybe_warm_schwab_cancel_memo_async(ad, expected_epoch=None):
 
     threading.Thread(target=_bg_warm, daemon=True).start()
     return True
+
+
+_postlaunch_trade_perm_lock = threading.Lock()
+_postlaunch_trade_perm_state = {}  # {(epoch, broker, acct_id): {...}}
+_postlaunch_trade_perm_warned_sessions = set()  # {(broker, acct_id)}
+_postlaunch_trade_perm_notice_win = None
+
+
+def _is_postlaunch_trade_perm_probe_blocked(ad):
+    """Returns True when background post-launch Trade API permission probing
+    must yield to Demo mode, deferred fast-auth, hard-expired tokens, active
+    flattens, cooldown/halt watches, reconfig, API disconnects, active broker
+    or preview rate limits, or post-flatten verify bursts."""
+    if ad is None or is_demo_mode_active(ad):
+        return True
+    b_name = str(getattr(ad, "name", "") or "").upper()
+    if b_name not in ("SCHWAB", "WEBULL"):
+        return True
+    if not str(getattr(ad, "account_id", "") or "").strip():
+        return True
+    if not hasattr(ad, "check_trading_permission_preview"):
+        return True
+    now_w = time.time()
+    rl_active = any(
+        0.0 < (float(getattr(ad, attr, 0.0) or 0.0) - now_w) <= 30.0
+        for attr in (
+            "_rate_limit_until",
+            "_bal_rate_limit_until",
+            "_orders_rate_limit_until",
+            "_preview_rate_limit_until",
+        )
+    )
+    return bool(
+        getattr(ad, "_fast_auth_deferred", False)
+        or getattr(ad, "_token_hard_expired", False)
+        or _manual_flatten_in_flight
+        or _flatten_in_flight_count > 0
+        or cooldown_active
+        or pending_halt_breach is not None
+        or broker_reconfig_in_progress
+        or consecutive_api_failures > 0
+        or api_disconnect_alerted
+        or rl_active
+        or time.monotonic() < float(getattr(ad, "_verify_active_until", 0.0) or 0.0)
+    )
+
+
+def _schedule_postlaunch_trade_perm_hud_notice(broker_name, acct_id, detail_txt):
+    """Displays a single-instance, non-modal HUD warning notice on the Tk UI
+    thread when two consecutive post-launch Trade API preview probes confirm
+    BLOCKED while Auto-Flatten is armed."""
+    if hud_root is None:
+        return
+
+    def _open_notice_on_ui():
+        global _postlaunch_trade_perm_notice_win
+        try:
+            if hud_root is None or not hud_root.winfo_exists():
+                return
+            if (
+                _postlaunch_trade_perm_notice_win is not None
+                and _postlaunch_trade_perm_notice_win.winfo_exists()
+            ):
+                _postlaunch_trade_perm_notice_win.lift()
+                return
+            hide_all_tooltips()
+            win = tk.Toplevel(hud_root)
+            _postlaunch_trade_perm_notice_win = win
+            win.title(f"{broker_name} Trade API Permission Warning")
+            win.configure(bg="#0d1117")
+            win.resizable(False, False)
+            try:
+                win.transient(hud_root)
+            except Exception:
+                pass
+            try:
+                win.attributes("-topmost", True)
+            except Exception:
+                pass
+
+            frame = tk.Frame(
+                win,
+                bg="#0d1117",
+                highlightbackground="#f59e0b",
+                highlightthickness=2,
+                padx=16,
+                pady=14,
+            )
+            frame.pack(fill="both", expand=True)
+
+            tk.Label(
+                frame,
+                text=f"⚠️  {broker_name} Trade API Permission Blocked",
+                font=("Arial", 11, "bold"),
+                fg="#fbbf24",
+                bg="#0d1117",
+                anchor="w",
+            ).pack(fill="x", pady=(0, 8))
+
+            acct_msk = _mask_last4(acct_id)
+            body_txt = (
+                f"Two consecutive order-preview checks for {broker_name} ({acct_msk}) "
+                f"were rejected due to trading permission/scope restrictions.\n\n"
+                f"Auto-Flatten is armed, so automated flatten orders will fail until "
+                f"trading permissions are enabled for this API key / account.\n\n"
+                f"Broker detail: {_clip_log_detail(detail_txt, 180)}"
+            )
+            tk.Label(
+                frame,
+                text=body_txt,
+                font=("Arial", 9, "bold"),
+                fg="#cbd5e1",
+                bg="#0d1117",
+                justify="left",
+                wraplength=420,
+                anchor="w",
+            ).pack(fill="x", pady=(0, 12))
+
+            def _dismiss():
+                global _postlaunch_trade_perm_notice_win
+                if _postlaunch_trade_perm_notice_win is win:
+                    _postlaunch_trade_perm_notice_win = None
+                try:
+                    if win.winfo_exists():
+                        win.destroy()
+                except Exception:
+                    pass
+
+            win.protocol("WM_DELETE_WINDOW", _dismiss)
+            btn_row = tk.Frame(frame, bg="#0d1117")
+            btn_row.pack(fill="x")
+            tk.Button(
+                btn_row,
+                text="Got It",
+                font=("Arial", 9, "bold"),
+                bg="#1a2636",
+                fg="#bae6fd",
+                activebackground="#233447",
+                activeforeground="#ffffff",
+                relief="flat",
+                padx=16,
+                pady=5,
+                cursor="hand2",
+                command=_dismiss,
+            ).pack(side="right")
+            try:
+                center_dialog_over_parent(win, hud_root)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    try:
+        hud_root.after(0, _open_notice_on_ui)
+    except Exception:
+        pass
+
+
+def maybe_run_postlaunch_trade_perm_probe_async(ad, expected_epoch=None, now_mono=None):
+    """Safely probes live Trade API order-preview permissions off the critical
+    path after fast HUD launch (Schwab + Webull parity). Bounded to at most 1
+    initial check + 1 retry >= 15s later per (epoch, broker, acct_id); latches
+    a single warning per (broker, acct_id) session only after 2 consecutive
+    BLOCKED checks >= 15s apart."""
+    if _is_postlaunch_trade_perm_probe_blocked(ad):
+        return False
+    eff_epoch = get_adapter_epoch() if expected_epoch is None else expected_epoch
+    if get_adapter_epoch() != eff_epoch or active_adapter is not ad:
+        return False
+    broker_name = str(getattr(ad, "name", "") or "").upper()
+    acct_id = str(getattr(ad, "account_id", "") or "").strip()
+    if not broker_name or not acct_id:
+        return False
+    st_key = (eff_epoch, broker_name, acct_id)
+    now_m = time.monotonic() if now_mono is None else float(now_mono)
+
+    with _postlaunch_trade_perm_lock:
+        st = _postlaunch_trade_perm_state.setdefault(
+            st_key,
+            {
+                "done": False,
+                "inflight": False,
+                "attempts": 0,
+                "first_state": "",
+                "first_mono": 0.0,
+                "blocked_strikes": 0,
+            },
+        )
+        if st["done"] or st["inflight"]:
+            return False
+        cached_st = "UNCONFIRMED"
+        if hasattr(ad, "get_cached_trading_permission"):
+            try:
+                c_res = ad.get_cached_trading_permission()
+                if isinstance(c_res, tuple) and len(c_res) >= 1:
+                    cached_st = str(c_res[0] or "UNCONFIRMED").upper()
+            except Exception:
+                cached_st = "UNCONFIRMED"
+        if cached_st == "VERIFIED":
+            st["done"] = True
+            return False
+        if st["attempts"] == 0:
+            attempt_num = 1
+            force_arg = False
+        elif st["attempts"] == 1:
+            if st["first_state"] not in ("BLOCKED", "UNCONFIRMED"):
+                st["done"] = True
+                return False
+            if (now_m - float(st["first_mono"] or 0.0)) < 15.0:
+                return False
+            attempt_num = 2
+            force_arg = True
+        else:
+            st["done"] = True
+            return False
+        st["inflight"] = True
+
+    def _bg_trade_perm_probe():
+        should_alert = False
+        res_state = "UNCONFIRMED"
+        res_detail = ""
+        ran_probe = False
+        try:
+            if (
+                _is_postlaunch_trade_perm_probe_blocked(ad)
+                or get_adapter_epoch() != eff_epoch
+                or active_adapter is not ad
+                or str(getattr(ad, "account_id", "") or "").strip() != acct_id
+            ):
+                return
+            ran_probe = True
+            res = ad.check_trading_permission_preview(
+                force=force_arg, allow_reconnect=False
+            )
+            if isinstance(res, tuple) and len(res) >= 1:
+                res_state = str(res[0] or "UNCONFIRMED").upper()
+                res_detail = str(res[1] or "") if len(res) >= 2 else ""
+        except Exception as probe_e:
+            res_state = "UNCONFIRMED"
+            res_detail = str(probe_e)
+        finally:
+            done_m = time.monotonic() if now_mono is None else float(now_mono)
+            with _postlaunch_trade_perm_lock:
+                st["inflight"] = False
+                if ran_probe:
+                    if (
+                        get_adapter_epoch() != eff_epoch
+                        or active_adapter is not ad
+                        or str(getattr(ad, "account_id", "") or "").strip() != acct_id
+                    ):
+                        st["done"] = True
+                    else:
+                        st["attempts"] = attempt_num
+                        if res_state == "VERIFIED":
+                            st["done"] = True
+                            st["blocked_strikes"] = 0
+                        elif attempt_num == 1:
+                            st["first_state"] = res_state
+                            st["first_mono"] = done_m
+                            st["blocked_strikes"] = 1 if res_state == "BLOCKED" else 0
+                            if res_state not in ("BLOCKED", "UNCONFIRMED"):
+                                st["done"] = True
+                        else:
+                            st["done"] = True
+                            if (
+                                st["first_state"] == "BLOCKED"
+                                and res_state == "BLOCKED"
+                                and (done_m - float(st["first_mono"] or 0.0)) >= 15.0
+                                and not getattr(ad, "_token_hard_expired", False)
+                                and consecutive_api_failures == 0
+                                and (broker_name, acct_id) not in _postlaunch_trade_perm_warned_sessions
+                            ):
+                                st["blocked_strikes"] = 2
+                                _postlaunch_trade_perm_warned_sessions.add(
+                                    (broker_name, acct_id)
+                                )
+                                should_alert = True
+
+        if should_alert:
+            log_event(
+                "WARN",
+                f"Post-launch {broker_name} Trade API permission probe confirmed BLOCKED "
+                f"(2/2 consecutive checks >= 15s apart; {_clip_log_detail(res_detail, 180)}). "
+                f"Auto-flatten orders will be rejected until trading scope is enabled.",
+            )
+            auto_flat_armed = bool(
+                not config.get("alarms_only_mode", False)
+                and (
+                    config.get("enable_auto_flatten", False)
+                    or config.get("enable_open_flatten", False)
+                )
+            )
+            if auto_flat_armed:
+                _schedule_postlaunch_trade_perm_hud_notice(
+                    broker_name, acct_id, res_detail
+                )
+                enqueue_mobile_push(
+                    "mobile_push_connection",
+                    f"⚠️ {broker_name} Trade API Blocked",
+                    f"Order preview confirmed BLOCKED (2/2 checks) — auto-flatten cannot submit orders until trading permission is enabled.",
+                    prio_rank=1,
+                    dedup_key=f"trade_perm_blocked_{broker_name}_{acct_id}",
+                    cooldown_s=3600.0,
+                )
+
+    threading.Thread(target=_bg_trade_perm_probe, daemon=True).start()
+    return True
 _config_load_corrupt = False
 _config_loaded_once = False
 active_session_date = None
@@ -5590,6 +6127,8 @@ def _bump_adapter_epoch():
     global _pre_lock_verify_state, _reconstructed_window_peak_eq
     with _postlaunch_auth_lock:
         _pending_postlaunch_auth = None
+    with _postlaunch_trade_perm_lock:
+        _postlaunch_trade_perm_state.clear()
     pending_baseline_revert = None
     pending_baseline_revert_done_today = False
     _manual_reanchor_pending = False
@@ -6027,6 +6566,66 @@ def _classify_preview_order_result(
         "UNCONFIRMED",
         f"Order preview returned inconclusive status ({snip}).",
     )
+
+
+def _is_preview_auth_or_token_error(http_status=None, body_text="", error_code=""):
+    """Returns True if a preview_order response/exception represents HTTP 401
+    or an OAuth/token-expiry error that should be handled exclusively by
+    data_loop() instead of being reported as a trading-scope BLOCKED result
+    when allow_reconnect=False."""
+    status_int = None
+    try:
+        if http_status is not None and str(http_status).strip() != "":
+            status_int = int(str(http_status).strip())
+    except Exception:
+        status_int = None
+    combined = f"{str(error_code or '').strip()} {str(body_text or '').strip()}".lower()
+    if status_int is None:
+        m_http = re.search(r"\bhttp(?:/\d(?:\.\d)?)?[\s:=-]+([1-5]\d{2})\b", combined)
+        if m_http:
+            try:
+                status_int = int(m_http.group(1))
+            except Exception:
+                status_int = None
+    if status_int == 401:
+        return True
+    token_only = ("invalid_token", "token_invalid")
+    perm_markers = (
+        "unauthorized_client",
+        "forbidden",
+        "permission_denied",
+        "permission denied",
+        "read-only",
+        "read_only",
+        "readonly",
+        "insufficient_scope",
+        "insufficient scope",
+        "no_trade_permission",
+        "no trade permission",
+        "trading_not_allowed",
+        "trading not allowed",
+        "not authorized to trade",
+        "not authorized for trade",
+        "not approved for trading",
+        "trade permission",
+        "no permission to trade",
+        "account_restricted_from_trading",
+        "app_not_approved",
+    )
+    has_token_only = any(tok in combined for tok in token_only)
+    has_perm_marker = any(pm in combined for pm in perm_markers)
+    if status_int == 403:
+        return bool(has_token_only and not has_perm_marker)
+    if has_perm_marker and not has_token_only:
+        return False
+    cleaned_no_uclient = combined.replace("unauthorized_client", "")
+    auth_tokens = (
+        "unauthorized",
+        "unauthenticated",
+        "invalid_token",
+        "token_invalid",
+    )
+    return any(tok in cleaned_no_uclient for tok in auth_tokens)
 
 
 def format_dollar(val):
@@ -10303,6 +10902,35 @@ def _peek_pnl_curve_points(s_key, today_str, live_tip=None):
     return tuple(vals)
 
 
+def _extract_curve_extrema(pts):
+    """Returns `(min_pnl, max_pnl)` rounded to cents across a sequence of
+    scalar PnL values or `[ts, pnl]` / `(ts, pnl, ...)` curve tuples, or
+    `(None, None)` when no finite points exist."""
+    lo_v = None
+    hi_v = None
+    for pt in pts or ():
+        raw_v = None
+        if isinstance(pt, (list, tuple)):
+            if len(pt) >= 2:
+                raw_v = pt[1]
+        elif isinstance(pt, (int, float)) and not isinstance(pt, bool):
+            raw_v = pt
+        if raw_v is None:
+            continue
+        try:
+            fv = float(raw_v)
+        except Exception:
+            continue
+        if not math.isfinite(fv):
+            continue
+        rv = _round_cents(fv)
+        if hi_v is None or rv > hi_v:
+            hi_v = rv
+        if lo_v is None or rv < lo_v:
+            lo_v = rv
+    return lo_v, hi_v
+
+
 def compute_sparkline_scale(
     pts, stop_pnl, session_high_pnl, breach_active=False
 ):
@@ -10564,10 +11192,13 @@ def _load_daily_ledger_unlocked():
         except Exception:
             loaded = None
 
-    if not isinstance(loaded, dict):
+    loaded_from_disk = isinstance(loaded, dict)
+    needs_heal_save = False
+    if not loaded_from_disk:
         loaded = {
             "schema_version": DAILY_LEDGER_SCHEMA_VERSION,
             "updated_at_epoch": round(time.time(), 2),
+            "curve_extrema_healed_v1": True,
             "accounts": {},
         }
     else:
@@ -10576,13 +11207,53 @@ def _load_daily_ledger_unlocked():
             loaded["accounts"] = {}
         for k_rm in [k for k in list(loaded["accounts"].keys()) if _is_demo_session_key(k)]:
             loaded["accounts"].pop(k_rm, None)
+        if not bool(loaded.get("curve_extrema_healed_v1", False)):
+            for av in loaded["accounts"].values():
+                if not isinstance(av, dict):
+                    continue
+                days_d = av.get("days")
+                if not isinstance(days_d, dict):
+                    continue
+                for dk, dv in days_d.items():
+                    if not (
+                        isinstance(dv, dict)
+                        and re.match(r"^\d{4}-\d{2}-\d{2}\Z", str(dk))
+                    ):
+                        continue
+                    if str(dv.get("source") or "") == "log_backfill":
+                        continue
+                    curve_c = dv.get("pnl_curve_compact")
+                    if not (isinstance(curve_c, list) and curve_c):
+                        continue
+                    c_lo, c_hi = _extract_curve_extrema(curve_c)
+                    if c_lo is None and c_hi is None:
+                        continue
+                    try:
+                        old_hi = _round_cents(float(dv.get("true_high_pnl", 0.0) or 0.0))
+                        old_lo = _round_cents(float(dv.get("true_low_pnl", 0.0) or 0.0))
+                        net_v = _round_cents(float(dv.get("true_net_pnl", 0.0) or 0.0))
+                    except Exception:
+                        continue
+                    new_hi = max(old_hi, c_hi) if c_hi is not None else old_hi
+                    new_lo = min(old_lo, c_lo) if c_lo is not None else old_lo
+                    new_gb = (
+                        min(0.0, _round_cents(net_v - new_hi))
+                        if new_hi > 0.0
+                        else 0.0
+                    )
+                    dv["true_high_pnl"] = new_hi
+                    dv["true_low_pnl"] = new_lo
+                    dv["max_giveback_pnl"] = new_gb
+            loaded["curve_extrema_healed_v1"] = True
+            needs_heal_save = True
 
     _daily_ledger_cache = loaded
-    if recovered_bak:
+    if recovered_bak or needs_heal_save:
         _save_daily_ledger_to_disk_unlocked(loaded)
-        pending_logs.append(
-            ("WARN", "Restored enforcer_daily_ledger.json from valid .bak backup.")
-        )
+        if recovered_bak:
+            pending_logs.append(
+                ("WARN", "Restored enforcer_daily_ledger.json from valid .bak backup.")
+            )
     return _daily_ledger_cache, pending_logs
 
 
@@ -11047,7 +11718,15 @@ def sync_live_day_to_ledger(
             _round_cents(float(seg_flat_high_pnl or 0.0)),
             live_real if is_flat_now else 0.0,
         )
-        live_hi = max(live_fhi, _round_cents(float(seg_high_pnl or 0.0)))
+        live_hi = (
+            max(live_fhi, _round_cents(float(seg_high_pnl or 0.0)))
+            if open_was_unknown
+            else max(
+                live_fhi,
+                live_net,
+                _round_cents(float(seg_high_pnl or 0.0)),
+            )
+        )
         live_lo = (
             min(0.0, _round_cents(float(seg_low_pnl or 0.0)))
             if open_was_unknown
@@ -11057,6 +11736,12 @@ def sync_live_day_to_ledger(
                 _round_cents(float(seg_low_pnl or 0.0)),
             )
         )
+        if seg_curve_pts:
+            sc_lo, sc_hi = _extract_curve_extrema(seg_curve_pts)
+            if sc_hi is not None:
+                live_hi = max(live_hi, sc_hi)
+            if sc_lo is not None:
+                live_lo = min(live_lo, sc_lo)
 
         day_banked_hi = max(pre_bhi, _round_cents(off_v + live_fhi))
         if is_flat_now:
@@ -11206,6 +11891,14 @@ def sync_active_session_to_ledger(
         if daily_min_equity is not None
         else min(st_f, lflat_f)
     )
+    seg_hi_val = _round_cents(dmax_f - st_f)
+    seg_lo_val = _round_cents(dmin_f - st_f)
+    peek_pts = _peek_pnl_curve_points(eff_s_key, eff_today)
+    pk_lo, pk_hi = _extract_curve_extrema(peek_pts)
+    if pk_hi is not None:
+        seg_hi_val = max(seg_hi_val, pk_hi)
+    if pk_lo is not None:
+        seg_lo_val = min(seg_lo_val, pk_lo)
     if include_curve:
         raw_exp_c = _export_pnl_curve_for_session(eff_s_key, eff_today)
         c_pts = raw_exp_c if raw_exp_c else None
@@ -11230,8 +11923,8 @@ def sync_active_session_to_ledger(
         seg_open_pnl=seg_open,
         is_flat_now=eff_flat,
         seg_flat_high_pnl=seg_flat_realized_high_pnl,
-        seg_high_pnl=_round_cents(dmax_f - st_f),
-        seg_low_pnl=_round_cents(dmin_f - st_f),
+        seg_high_pnl=seg_hi_val,
+        seg_low_pnl=seg_lo_val,
         seg_wins=win_trades,
         seg_losses=loss_trades,
         rth_open_snap=net_at_rth_open,
@@ -11294,8 +11987,19 @@ def finalize_prior_session_to_ledger(s_key, s_data, flush_disk=True):
         _round_cents(float(s_data.get("seg_flat_realized_high_pnl", 0.0) or 0.0)),
         seg_real if was_flat_sv else 0.0,
     )
-    seg_hi = max(seg_fhi, _round_cents(dmax_f - st_f))
-    seg_lo = min(0.0, seg_real, _round_cents(dmin_f - st_f))
+    raw_c = s_data.get("pnl_curve")
+    rc_lo, rc_hi = _extract_curve_extrema(raw_c if isinstance(raw_c, list) else None)
+    seg_hi = max(
+        seg_fhi,
+        _round_cents(dmax_f - st_f),
+        rc_hi if rc_hi is not None else seg_fhi,
+    )
+    seg_lo = min(
+        0.0,
+        seg_real,
+        _round_cents(dmin_f - st_f),
+        rc_lo if rc_lo is not None else 0.0,
+    )
     seg_w = max(0, int(s_data.get("win_trades", 0) or 0))
     seg_l = max(0, int(s_data.get("loss_trades", 0) or 0))
     svd_sid = str(
@@ -18047,6 +18751,7 @@ class SchwabAdapter:
         self._cancel_memo_warm_inflight = False
         self._cancel_memo_last_attempt_ts = {}
         self._cancel_memo_last_reason = {}
+        self._trade_perm_lock = threading.Lock()
         self._trade_perm_cache = {}
         self.last_error = ""
 
@@ -18227,75 +18932,105 @@ class SchwabAdapter:
                 return entry[0], entry[1]
         return ("UNCONFIRMED", "")
 
-    def check_trading_permission_preview(self, force=False):
+    def check_trading_permission_preview(self, force=False, allow_reconnect=True):
         """Runs a non-destructive 1-share DAY Limit BUY of SPY @ $1.00 preview
         probe via client.preview_order() and returns a 3-state tuple:
         ('VERIFIED' | 'BLOCKED' | 'UNCONFIRMED', detail_str)."""
-        acct = self.account_id
-        if not acct or self.client is None or not hasattr(self.client, "preview_order"):
-            return ("UNCONFIRMED", "Broker client or preview_order endpoint unavailable.")
-        if not force:
-            entry = self._trade_perm_cache.get(acct)
-            if isinstance(entry, tuple) and len(entry) >= 2:
-                if (
-                    len(entry) >= 3
-                    and entry[0] != "VERIFIED"
-                    and (time.time() - float(entry[2])) > 120.0
-                ):
-                    self._trade_perm_cache.pop(acct, None)
-                else:
-                    return entry[0], entry[1]
-        order_spec = {
-            "session": "NORMAL",
-            "duration": "DAY",
-            "orderType": "LIMIT",
-            "price": "1.00",
-            "orderLegCollection": [
-                {
-                    "instruction": "BUY",
-                    "instrument": {"assetType": "EQUITY", "symbol": "SPY"},
-                    "quantity": 1,
-                }
-            ],
-            "orderStrategyType": "SINGLE",
-        }
-        try:
+        perm_lock = getattr(self, "_trade_perm_lock", None)
+        if perm_lock is None:
+            perm_lock = threading.Lock()
+            self._trade_perm_lock = perm_lock
+        with perm_lock:
+            acct = self.account_id
+            if not acct or self.client is None or not hasattr(self.client, "preview_order"):
+                return ("UNCONFIRMED", "Broker client or preview_order endpoint unavailable.")
+            if not force:
+                entry = self._trade_perm_cache.get(acct)
+                if isinstance(entry, tuple) and len(entry) >= 2:
+                    if (
+                        len(entry) >= 3
+                        and entry[0] != "VERIFIED"
+                        and (time.time() - float(entry[2])) > 120.0
+                    ):
+                        self._trade_perm_cache.pop(acct, None)
+                    else:
+                        return entry[0], entry[1]
+            order_spec = {
+                "session": "NORMAL",
+                "duration": "DAY",
+                "orderType": "LIMIT",
+                "price": "1.00",
+                "orderLegCollection": [
+                    {
+                        "instruction": "BUY",
+                        "instrument": {"assetType": "EQUITY", "symbol": "SPY"},
+                        "quantity": 1,
+                    }
+                ],
+                "orderStrategyType": "SINGLE",
+            }
             try:
-                resp = self.client.preview_order(acct, order_spec)
-            except Exception as inner_e:
+                try:
+                    resp = self.client.preview_order(acct, order_spec)
+                except Exception as inner_e:
+                    if (
+                        allow_reconnect
+                        and "token_invalid" in str(inner_e).lower()
+                        and self.reconnect_session()
+                    ):
+                        resp = self.client.preview_order(acct, order_spec)
+                    else:
+                        raise
                 if (
-                    "token_invalid" in str(inner_e).lower()
+                    getattr(resp, "status_code", None) == 401
+                    and allow_reconnect
                     and self.reconnect_session()
                 ):
                     resp = self.client.preview_order(acct, order_spec)
-                else:
-                    raise
-            if getattr(resp, "status_code", None) == 401 and self.reconnect_session():
-                resp = self.client.preview_order(acct, order_spec)
-            code = getattr(resp, "status_code", None)
-            txt = ""
-            try:
-                txt = str(getattr(resp, "text", "") or "")
-            except Exception:
+                code = getattr(resp, "status_code", None)
                 txt = ""
-            if code == 200:
-                self._clear_hard_auth_error()
-            elif code in (400, 401, 403) and txt:
-                self._mark_hard_auth_error_if_needed(txt)
-            state, detail = _classify_preview_order_result(
-                http_status=code, body_text=txt
+                try:
+                    txt = str(getattr(resp, "text", "") or "")
+                except Exception:
+                    txt = ""
+                if code == 200:
+                    self._clear_hard_auth_error()
+                elif allow_reconnect and code in (400, 401, 403) and txt:
+                    self._mark_hard_auth_error_if_needed(txt)
+                state, detail = _classify_preview_order_result(
+                    http_status=code, body_text=txt
+                )
+                if (
+                    not allow_reconnect
+                    and state == "BLOCKED"
+                    and _is_preview_auth_or_token_error(
+                        http_status=code, body_text=txt
+                    )
+                ):
+                    state = "UNCONFIRMED"
+                    detail = f"Auth/token response deferred to live poll loop ({_clip_log_detail(detail, 140)})"
+            except Exception as e:
+                if allow_reconnect:
+                    self._mark_hard_auth_error_if_needed(e)
+                state, detail = _classify_preview_order_result(
+                    http_status=None, body_text=str(e)
+                )
+                if (
+                    not allow_reconnect
+                    and state == "BLOCKED"
+                    and _is_preview_auth_or_token_error(
+                        http_status=getattr(e, "status_code", getattr(e, "http_status", None)),
+                        body_text=str(e),
+                    )
+                ):
+                    state = "UNCONFIRMED"
+                    detail = f"Auth/token exception deferred to live poll loop ({_clip_log_detail(detail, 140)})"
+            self._trade_perm_cache[acct] = (state, detail, time.time())
+            log_event(
+                "SESSION",
+                f"Schwab Trade API permission preview check: {state} ({_clip_log_detail(detail, 200)})",
             )
-        except Exception as e:
-            self._mark_hard_auth_error_if_needed(e)
-            state, detail = _classify_preview_order_result(
-                http_status=None, body_text=str(e)
-            )
-        self._trade_perm_cache[acct] = (state, detail, time.time())
-        log_event(
-            "SESSION",
-            f"Schwab Trade API permission preview check: {state} ({_clip_log_detail(detail, 200)})",
-        )
-        return state, detail
+            return state, detail
 
     def verify_accounts_live(self):
         """Verifies live Schwab API connectivity and refreshes self.accounts."""
@@ -22103,6 +22838,7 @@ class WebullAdapter:
         self._fast_auth_deferred = False
         self._token_hard_expired = False
         self.last_cancel_sweep_incomplete = False
+        self._trade_perm_lock = threading.Lock()
         self._trade_perm_cache = {}
         self._wb_session_lock = threading.Lock()
         self._wb_http_session = None
@@ -22864,165 +23600,193 @@ class WebullAdapter:
                 return entry[0], entry[1]
         return ("UNCONFIRMED", "")
 
-    def check_trading_permission_preview(self, force=False):
+    def check_trading_permission_preview(self, force=False, allow_reconnect=True):
         """Runs a non-destructive 1-share DAY Limit BUY of SPY @ $1.00 preview
         probe via trade_client.order_v3.preview_order() (or order_v2) and
         returns a 3-state tuple:
         ('VERIFIED' | 'BLOCKED' | 'UNCONFIRMED', detail_str)."""
-        acct = self.account_id
-        if not acct or self.trade_client is None:
-            return ("UNCONFIRMED", "Webull trade_client or account_id unavailable.")
-        if not force:
-            entry = self._trade_perm_cache.get(acct)
-            if isinstance(entry, tuple) and len(entry) >= 2:
-                if (
-                    len(entry) >= 3
-                    and entry[0] != "VERIFIED"
-                    and (time.time() - float(entry[2])) > 120.0
-                ):
-                    self._trade_perm_cache.pop(acct, None)
-                else:
-                    return entry[0], entry[1]
-        preview_item = {
-            "client_order_id": uuid.uuid4().hex[:24],
-            "symbol": "SPY",
-            "instrument_type": "EQUITY",
-            "market": "US",
-            "order_type": "LIMIT",
-            "limit_price": "1.00",
-            "side": "BUY",
-            "quantity": "1",
-            "time_in_force": "DAY",
-            "support_trading_session": "CORE",
-            "entrust_type": "QTY",
-        }
-
-        def _invoke_webull_preview():
-            self._pace_preview_call()
-            r = None
-            if (
-                self.api_client is not None
-                and hasattr(self.api_client, "get_response")
-                and "webull" in type(self.api_client).__module__.lower()
-            ):
-                try:
-                    from webull.trade.request.v3.preview_order_request import (
-                        PreviewOrderRequest,
-                    )
-
-                    req = PreviewOrderRequest()
-                    req.set_account_id(account_id=acct)
-                    req.set_new_orders(new_orders=[preview_item])
-                    req.add_header("category", "US_EQUITY")
-                    r = self.api_client.get_response(req)
-                except Exception as inner_v3_req_e:
-                    if hasattr(inner_v3_req_e, "http_status") or hasattr(
-                        inner_v3_req_e, "error_code"
+        perm_lock = getattr(self, "_trade_perm_lock", None)
+        if perm_lock is None:
+            perm_lock = threading.Lock()
+            self._trade_perm_lock = perm_lock
+        with perm_lock:
+            acct = self.account_id
+            if not acct or self.trade_client is None:
+                return ("UNCONFIRMED", "Webull trade_client or account_id unavailable.")
+            if not force:
+                entry = self._trade_perm_cache.get(acct)
+                if isinstance(entry, tuple) and len(entry) >= 2:
+                    if (
+                        len(entry) >= 3
+                        and entry[0] != "VERIFIED"
+                        and (time.time() - float(entry[2])) > 120.0
                     ):
-                        raise
-                    r = None
-            if r is None:
-                if hasattr(self.trade_client, "order_v3") and hasattr(
-                    self.trade_client.order_v3, "preview_order"
-                ):
-                    r = self.trade_client.order_v3.preview_order(
-                        acct, [preview_item]
-                    )
-                elif hasattr(self.trade_client, "order_v2") and hasattr(
-                    self.trade_client.order_v2, "preview_order"
-                ):
-                    r = self.trade_client.order_v2.preview_order(
-                        acct, [preview_item]
-                    )
-                else:
-                    return ("_NO_METHOD_", None)
-            return ("_OK_", r)
+                        self._trade_perm_cache.pop(acct, None)
+                    else:
+                        return entry[0], entry[1]
+            preview_item = {
+                "client_order_id": uuid.uuid4().hex[:24],
+                "symbol": "SPY",
+                "instrument_type": "EQUITY",
+                "market": "US",
+                "order_type": "LIMIT",
+                "limit_price": "1.00",
+                "side": "BUY",
+                "quantity": "1",
+                "time_in_force": "DAY",
+                "support_trading_session": "CORE",
+                "entrust_type": "QTY",
+            }
 
-        try:
-            try:
-                tag, resp = _invoke_webull_preview()
-            except Exception as first_e:
-                err_low = str(first_e).lower()
-                st_first = getattr(first_e, "http_status", None)
+            def _invoke_webull_preview():
+                self._pace_preview_call()
+                r = None
                 if (
-                    (
-                        st_first == 401
-                        or "401" in err_low
-                        or "unauthorized" in err_low
-                        or "token" in err_low
-                    )
-                    and self.reconnect_session()
+                    self.api_client is not None
+                    and hasattr(self.api_client, "get_response")
+                    and "webull" in type(self.api_client).__module__.lower()
                 ):
-                    preview_item["client_order_id"] = uuid.uuid4().hex[:24]
+                    try:
+                        from webull.trade.request.v3.preview_order_request import (
+                            PreviewOrderRequest,
+                        )
+
+                        req = PreviewOrderRequest()
+                        req.set_account_id(account_id=acct)
+                        req.set_new_orders(new_orders=[preview_item])
+                        req.add_header("category", "US_EQUITY")
+                        r = self.api_client.get_response(req)
+                    except Exception as inner_v3_req_e:
+                        if hasattr(inner_v3_req_e, "http_status") or hasattr(
+                            inner_v3_req_e, "error_code"
+                        ):
+                            raise
+                        r = None
+                if r is None:
+                    if hasattr(self.trade_client, "order_v3") and hasattr(
+                        self.trade_client.order_v3, "preview_order"
+                    ):
+                        r = self.trade_client.order_v3.preview_order(
+                            acct, [preview_item]
+                        )
+                    elif hasattr(self.trade_client, "order_v2") and hasattr(
+                        self.trade_client.order_v2, "preview_order"
+                    ):
+                        r = self.trade_client.order_v2.preview_order(
+                            acct, [preview_item]
+                        )
+                    else:
+                        return ("_NO_METHOD_", None)
+                return ("_OK_", r)
+
+            try:
+                try:
                     tag, resp = _invoke_webull_preview()
-                else:
-                    raise
-            if tag == "_NO_METHOD_":
-                return (
-                    "UNCONFIRMED",
-                    "Webull preview_order method unavailable on trade_client.",
-                )
-            if c_resp_code(resp) == 401 and self.reconnect_session():
-                preview_item["client_order_id"] = uuid.uuid4().hex[:24]
-                tag, resp = _invoke_webull_preview()
+                except Exception as first_e:
+                    err_low = str(first_e).lower()
+                    st_first = getattr(first_e, "http_status", None)
+                    if (
+                        allow_reconnect
+                        and (
+                            st_first == 401
+                            or "401" in err_low
+                            or "unauthorized" in err_low
+                            or "token" in err_low
+                        )
+                        and self.reconnect_session()
+                    ):
+                        preview_item["client_order_id"] = uuid.uuid4().hex[:24]
+                        tag, resp = _invoke_webull_preview()
+                    else:
+                        raise
                 if tag == "_NO_METHOD_":
                     return (
                         "UNCONFIRMED",
                         "Webull preview_order method unavailable on trade_client.",
                     )
-            code = c_resp_code(resp)
-            if code == 429:
-                self._ensure_pos_bucket_attrs()
-                with self._pos_pace_lock:
-                    now_p429 = time.time()
-                    cur_prev_rl = float(
-                        getattr(self, "_preview_rate_limit_until", 0.0) or 0.0
-                    )
-                    if cur_prev_rl > (now_p429 + 10.0):
-                        cur_prev_rl = 0.0
-                    self._preview_rate_limit_until = max(
-                        cur_prev_rl, now_p429 + 2.5
-                    )
-            txt = ""
-            try:
-                txt = str(getattr(resp, "text", "") or "")
-            except Exception:
+                if (
+                    c_resp_code(resp) == 401
+                    and allow_reconnect
+                    and self.reconnect_session()
+                ):
+                    preview_item["client_order_id"] = uuid.uuid4().hex[:24]
+                    tag, resp = _invoke_webull_preview()
+                    if tag == "_NO_METHOD_":
+                        return (
+                            "UNCONFIRMED",
+                            "Webull preview_order method unavailable on trade_client.",
+                        )
+                code = c_resp_code(resp)
+                if code == 429:
+                    self._ensure_pos_bucket_attrs()
+                    with self._pos_pace_lock:
+                        now_p429 = time.time()
+                        cur_prev_rl = float(
+                            getattr(self, "_preview_rate_limit_until", 0.0) or 0.0
+                        )
+                        if cur_prev_rl > (now_p429 + 10.0):
+                            cur_prev_rl = 0.0
+                        self._preview_rate_limit_until = max(
+                            cur_prev_rl, now_p429 + 2.5
+                        )
                 txt = ""
-            state, detail = _classify_preview_order_result(
-                http_status=code, body_text=txt
-            )
-        except Exception as e:
-            http_st = getattr(e, "http_status", None)
-            err_cd = getattr(e, "error_code", "") or ""
-            err_ms = getattr(e, "error_msg", "") or ""
-            full_txt = f"{err_ms} {str(e)}".strip()
-            low_e = f"{err_cd} {full_txt}".lower()
-            if (
-                http_st == 429
-                or "429" in low_e
-                or "too_many_requests" in low_e
-                or "too many requests" in low_e
-            ):
-                self._ensure_pos_bucket_attrs()
-                with self._pos_pace_lock:
-                    now_pe429 = time.time()
-                    cur_prev_rl_e = float(
-                        getattr(self, "_preview_rate_limit_until", 0.0) or 0.0
+                try:
+                    txt = str(getattr(resp, "text", "") or "")
+                except Exception:
+                    txt = ""
+                state, detail = _classify_preview_order_result(
+                    http_status=code, body_text=txt
+                )
+                if (
+                    not allow_reconnect
+                    and state == "BLOCKED"
+                    and _is_preview_auth_or_token_error(
+                        http_status=code, body_text=txt
                     )
-                    if cur_prev_rl_e > (now_pe429 + 10.0):
-                        cur_prev_rl_e = 0.0
-                    self._preview_rate_limit_until = max(
-                        cur_prev_rl_e, now_pe429 + 2.5
+                ):
+                    state = "UNCONFIRMED"
+                    detail = f"Auth/token response deferred to live poll loop ({_clip_log_detail(detail, 140)})"
+            except Exception as e:
+                http_st = getattr(e, "http_status", None)
+                err_cd = getattr(e, "error_code", "") or ""
+                err_ms = getattr(e, "error_msg", "") or ""
+                full_txt = f"{err_ms} {str(e)}".strip()
+                low_e = f"{err_cd} {full_txt}".lower()
+                if (
+                    http_st == 429
+                    or "429" in low_e
+                    or "too_many_requests" in low_e
+                    or "too many requests" in low_e
+                ):
+                    self._ensure_pos_bucket_attrs()
+                    with self._pos_pace_lock:
+                        now_pe429 = time.time()
+                        cur_prev_rl_e = float(
+                            getattr(self, "_preview_rate_limit_until", 0.0) or 0.0
+                        )
+                        if cur_prev_rl_e > (now_pe429 + 10.0):
+                            cur_prev_rl_e = 0.0
+                        self._preview_rate_limit_until = max(
+                            cur_prev_rl_e, now_pe429 + 2.5
+                        )
+                state, detail = _classify_preview_order_result(
+                    http_status=http_st, body_text=full_txt, error_code=err_cd
+                )
+                if (
+                    not allow_reconnect
+                    and state == "BLOCKED"
+                    and _is_preview_auth_or_token_error(
+                        http_status=http_st, body_text=full_txt, error_code=err_cd
                     )
-            state, detail = _classify_preview_order_result(
-                http_status=http_st, body_text=full_txt, error_code=err_cd
+                ):
+                    state = "UNCONFIRMED"
+                    detail = f"Auth/token exception deferred to live poll loop ({_clip_log_detail(detail, 140)})"
+            self._trade_perm_cache[acct] = (state, detail, time.time())
+            log_event(
+                "SESSION",
+                f"Webull Trade API permission preview check: {state} ({_clip_log_detail(detail, 200)})",
             )
-        self._trade_perm_cache[acct] = (state, detail, time.time())
-        log_event(
-            "SESSION",
-            f"Webull Trade API permission preview check: {state} ({_clip_log_detail(detail, 200)})",
-        )
-        return state, detail
+            return state, detail
 
     def _parse_webull_accounts(self, payload):
         raw_list = (
@@ -27770,7 +28534,7 @@ class DemoBrokerAdapter:
     def get_cached_trading_permission(self):
         return ("VERIFIED", "Demo Simulator order routing active.")
 
-    def check_trading_permission_preview(self, force=False):
+    def check_trading_permission_preview(self, force=False, allow_reconnect=True):
         return ("VERIFIED", "Demo Simulator order routing active.")
 
     def get_last_raw_pos_details(self):
@@ -29642,6 +30406,32 @@ daily_breach_settings_prompted = False
 _deferred_alarms = {}
 
 
+def _merge_owed_intraday_cd(existing_cd, incoming_cd):
+    """Monotonically merges two optional `(mins, label)` owed intraday cooldown
+    tuples, keeping the larger positive duration and never clearing an existing
+    earned cooldown when `incoming_cd` is None."""
+    def _norm(val):
+        if isinstance(val, (tuple, list)) and len(val) >= 2:
+            try:
+                m_val = float(val[0] or 0.0)
+            except Exception:
+                m_val = 0.0
+            lbl_val = str(val[1] or "").strip()
+            if m_val > 0.0:
+                return (m_val, lbl_val or "PENALTY BOX LOCK")
+        return None
+
+    ex_n = _norm(existing_cd)
+    in_n = _norm(incoming_cd)
+    if ex_n is None:
+        return in_n
+    if in_n is None:
+        return ex_n
+    if in_n[0] > ex_n[0]:
+        return in_n
+    return ex_n
+
+
 def _get_halt_breach_lockout_info(hb_dict=None):
     """Returns (lock_enabled, lock_mins, lock_label) for the active
     pending_halt_breach state based on the user's configuration."""
@@ -29651,14 +30441,49 @@ def _get_halt_breach_lockout_info(hb_dict=None):
         else (pending_halt_breach or {})
     )
     b_type = str(hb_d.get("type") or "OPEN_PNL").upper()
-    ao_eff, _, _, _, los_eff, dl_m_eff = apply_commit_week_action_clamps(config)
+    s_key_info = (
+        get_session_key(active_adapter.name, active_adapter.account_id)
+        if (active_adapter is not None and getattr(active_adapter, "account_id", None))
+        else None
+    )
+    ao_eff, _, _, _, los_eff, dl_m_eff = apply_commit_week_action_clamps(
+        config, s_key=s_key_info
+    )
     if (
         b_type in ("DONE_TODAY", "COOLDOWN_STRAGGLER", "SESSION_PACING")
         or ao_eff
     ):
         return False, 0.0, ""
     if b_type == "DAILY":
-        return bool(los_eff), float(dl_m_eff), "Daily Breach OS Lockout"
+        owed_n = _merge_owed_intraday_cd(None, hb_d.get("owed_intraday_cd"))
+        owed_m = float(owed_n[0]) if owed_n is not None else 0.0
+        owed_lbl = str(owed_n[1]) if owed_n is not None else ""
+        fb_t = str(hb_d.get("fallback_intraday_cd_type") or "").upper()
+        if fb_t in ("OPEN_PNL", "CONSEC_LOSS") and bool(
+            config.get("enable_open_cooldown", False)
+        ):
+            fb_m = float(config.get("open_cooldown_mins", 1.0) or 0.0)
+            if fb_m > owed_m:
+                owed_m = fb_m
+                owed_lbl = (
+                    "TILT STREAK LOCK"
+                    if fb_t == "CONSEC_LOSS"
+                    else "PENALTY BOX LOCK"
+                )
+        base_daily_m = float(dl_m_eff) if los_eff else 0.0
+        eff_m = max(base_daily_m, owed_m)
+        eff_en = bool(los_eff or owed_m > 0.0)
+        if los_eff:
+            eff_lbl = "Daily Breach OS Lockout"
+        elif owed_m > 0.0:
+            eff_lbl = (
+                "Tilt Streak OS Lockout"
+                if "TILT" in owed_lbl.upper()
+                else "Penalty Box OS Lockout"
+            )
+        else:
+            eff_lbl = "Daily Breach OS Lockout"
+        return eff_en, eff_m, eff_lbl
     en = bool(config.get("enable_open_cooldown", False))
     mins = float(config.get("open_cooldown_mins", 1.0))
     return en, mins, "Penalty Box OS Lockout"
@@ -31624,7 +32449,16 @@ def _prompt_daily_breach_settings_on_unlock(
         _daily_breach_prompt_retry_guard = (None, 0.0)
     if daily_breach_settings_prompted:
         return
-    if not is_locked_down or settings_win_open:
+    if (
+        not is_locked_down
+        or settings_win_open
+        or cooldown_active
+        or pending_halt_breach is not None
+        or alarm_active
+        or str(active_breach_source or "").strip().upper()
+        in ("OFF_SESSION", "WEEKLY_CARRYOVER", "DONE_RESTORE")
+        or _is_done_today_display_active()
+    ):
         return
     if is_demo_mode_active():
         # In Demo Mode, keep the user on the live HUD + Demo Simulator Pad
@@ -36335,7 +37169,6 @@ def start_cooldown_lock(
                 _promote_hud_for_urgent_alert(restore_if_minimized=False)
             return
 
-        was_daily_breach_lock = "DAILY" in str(cooldown_label).upper()
         cooldown_active = False
         alarm_active = False
         if not demo_mode:
@@ -36366,7 +37199,13 @@ def start_cooldown_lock(
             _promote_hud_for_urgent_alert(restore_if_minimized=False)
         stop_active_tts()
         play_unlock_chimes()
-        if was_daily_breach_lock and is_locked_down and ui_button is not None:
+        _flush_deferred_alarms(default_ui_button=ui_button)
+        if (
+            not alarm_active
+            and is_locked_down
+            and not daily_breach_settings_prompted
+            and ui_button is not None
+        ):
             try:
                 ui_button.after(
                     350,
@@ -36374,8 +37213,6 @@ def start_cooldown_lock(
                 )
             except Exception:
                 pass
-        else:
-            _flush_deferred_alarms(default_ui_button=ui_button)
 
     threading.Thread(target=cooldown_worker, daemon=True).start()
 
@@ -38977,6 +39814,7 @@ def _enter_halt_breach_watch(
     is_weekly_breach=False,
     wtd_net_pnl=None,
     also_daily_breach=False,
+    owed_intraday_cd=None,
 ):
     """Transitions an unflattened breach (e.g. a stock stuck in an LULD volatility
     halt with a working Market close order queued, or unflattened options) into
@@ -39054,6 +39892,27 @@ def _enter_halt_breach_watch(
         if isinstance(pending_halt_breach, dict)
         else False
     )
+    prev_owed_cd = (
+        pending_halt_breach.get("owed_intraday_cd")
+        if isinstance(pending_halt_breach, dict)
+        else None
+    )
+    prev_fb_cd_type = (
+        pending_halt_breach.get("fallback_intraday_cd_type")
+        if isinstance(pending_halt_breach, dict)
+        else None
+    )
+    prev_fb_cd_reason = (
+        pending_halt_breach.get("fallback_intraday_cd_reason")
+        if isinstance(pending_halt_breach, dict)
+        else None
+    )
+    prev_fb_cd_manual_opt = bool(
+        pending_halt_breach.get("fallback_intraday_manual_opt", False)
+        if isinstance(pending_halt_breach, dict)
+        else False
+    )
+    eff_owed_cd = _merge_owed_intraday_cd(prev_owed_cd, owed_intraday_cd)
     curr_af = _is_halt_breach_auto_flatten_armed({"type": breach_type})
     auto_flatten_armed = bool(force_armed or prev_af or curr_af)
     eff_type = "DAILY" if (prev_type == "DAILY" or breach_type == "DAILY") else breach_type
@@ -39103,6 +39962,10 @@ def _enter_halt_breach_watch(
         "is_weekly_breach": bool(is_weekly_breach or prev_wk_b),
         "wtd_net_pnl": wtd_net_pnl if wtd_net_pnl is not None else prev_wtd_p,
         "also_daily_breach": bool(also_daily_breach or prev_also_d),
+        "owed_intraday_cd": eff_owed_cd,
+        "fallback_intraday_cd_type": prev_fb_cd_type,
+        "fallback_intraday_cd_reason": prev_fb_cd_reason,
+        "fallback_intraday_manual_opt": prev_fb_cd_manual_opt,
         "pre_watch_flat_realized": eff_pre_watch_flat_r,
         "saw_increase": prev_saw_inc,
         "watched_positions": watched,
@@ -39238,6 +40101,15 @@ def _handle_pending_halt_breach(
     if pending_halt_breach is None:
         return False
     eff_adapter = adapter if adapter is not None else active_adapter
+    s_key_hb = (
+        get_session_key(eff_adapter.name, eff_adapter.account_id)
+        if (eff_adapter is not None and getattr(eff_adapter, "account_id", None))
+        else (
+            get_session_key(active_adapter.name, active_adapter.account_id)
+            if (active_adapter is not None and getattr(active_adapter, "account_id", None))
+            else None
+        )
+    )
     hb = pending_halt_breach
     hb_type = hb.get("type", "DAILY")
     hb_reason = hb.get("reason", "Daily Stop Breach")
@@ -39267,6 +40139,7 @@ def _handle_pending_halt_breach(
         if (
             hb_type
             in (
+                "DAILY",
                 "OPEN_PNL",
                 "CONSEC_LOSS",
                 "COOLDOWN_STRAGGLER",
@@ -39322,15 +40195,52 @@ def _handle_pending_halt_breach(
                     pass
             return True
         if hb_type == "DAILY":
+            _purge_manual_options_deferred_alarms()
             ao_hb, flat_hb, ktos_hb, kwb_hb, los_hb, _ = (
-                apply_commit_week_action_clamps(config)
+                apply_commit_week_action_clamps(config, s_key=s_key_hb)
             )
-            daily_actions_armed = (
-                not ao_hb and (flat_hb or ktos_hb or kwb_hb or los_hb)
+            daily_actions_armed = (not ao_hb) and bool(
+                flat_hb or ktos_hb or kwb_hb or los_hb
             )
+            owed_cd_resolved = None
+            if not ao_hb:
+                raw_owed_hb = hb.get("owed_intraday_cd")
+                fb_cd_type = str(hb.get("fallback_intraday_cd_type") or "").upper()
+                fb_cd_cand = None
+                if fb_cd_type in ("OPEN_PNL", "CONSEC_LOSS") and bool(
+                    config.get("enable_open_cooldown", False)
+                ):
+                    exempt_fb = False
+                    if (
+                        fb_cd_type == "OPEN_PNL"
+                        and bool(hb.get("fallback_intraday_manual_opt", False))
+                        and not bool(hb.get("saw_increase", False))
+                    ):
+                        rec_thresh_fb = _compute_open_pnl_recovery_threshold(open_max)
+                        pre_flat_r_fb = float(
+                            hb.get("pre_watch_flat_realized", net_pnl) or 0.0
+                        )
+                        closed_delta_fb = _round_cents(float(net_pnl) - pre_flat_r_fb)
+                        if closed_delta_fb >= rec_thresh_fb:
+                            exempt_fb = True
+                            log_event(
+                                "SESSION",
+                                f"Manual-options fallback Open PnL cooldown exempted on flat recovery "
+                                f"(Trade PnL {format_dollar(closed_delta_fb)} >= "
+                                f"{format_dollar(rec_thresh_fb)} for -${open_max:,.0f} stop).",
+                            )
+                    if not exempt_fb:
+                        fb_mins = float(config.get("open_cooldown_mins", 1.0) or 0.0)
+                        if fb_mins > 0.0:
+                            fb_lbl = (
+                                "TILT STREAK LOCK"
+                                if fb_cd_type == "CONSEC_LOSS"
+                                else "PENALTY BOX LOCK"
+                            )
+                            fb_cd_cand = (fb_mins, fb_lbl)
+                owed_cd_resolved = _merge_owed_intraday_cd(raw_owed_hb, fb_cd_cand)
             if not is_locked_down and (
                 current_eq <= active_floor_now
-                or _is_halt_breach_auto_flatten_armed(hb)
                 or daily_actions_armed
             ):
                 hb_orig_ctx = hb.get("context_str") or ctx
@@ -39344,23 +40254,51 @@ def _handle_pending_halt_breach(
                     is_weekly_breach=bool(hb.get("is_weekly_breach", False)),
                     wtd_net_pnl=hb.get("wtd_net_pnl"),
                     also_daily_breach=bool(hb.get("also_daily_breach", False)),
+                    owed_intraday_cd=owed_cd_resolved,
                 )
             else:
-                alarm_active = False
-                log_event(
-                    "SESSION",
-                    f"Deferred Daily Stop watch cleared while flat "
-                    f"(Net PnL {format_dollar(net_pnl)} is above active floor "
-                    f"{format_dollar(round(active_floor_now - (start_equity or 0.0), 2))}).",
+                clr_detail_txt = (
+                    "session already locked down"
+                    if is_locked_down
+                    else (
+                        f"Net PnL {format_dollar(net_pnl)} is above active floor "
+                        f"{format_dollar(round(active_floor_now - (start_equity or 0.0), 2))}"
+                    )
                 )
-                if not cooldown_active and mute_btn is not None:
-                    try:
-                        mute_btn.after(
-                            0,
-                            lambda: apply_idle_button_config(mute_btn),
-                        )
-                    except Exception:
-                        pass
+                if owed_cd_resolved is not None and not ao_hb and not cooldown_active:
+                    alarm_active = False
+                    owed_m_fb, owed_lbl_fb = owed_cd_resolved
+                    log_event(
+                        "SESSION",
+                        f"Deferred Daily Stop watch cleared while flat "
+                        f"({clr_detail_txt}) — enforcing owed {owed_lbl_fb} ({owed_m_fb:g}m).",
+                    )
+                    start_cooldown_lock(
+                        owed_m_fb,
+                        mute_btn,
+                        label_prefix=owed_lbl_fb,
+                        adapter=eff_adapter,
+                        reason_text=hb.get("fallback_intraday_cd_reason") or hb_reason,
+                        context_str=ctx,
+                        deferred_from_halt=bool(
+                            hb.get("halted_with_working_exit", False)
+                        ),
+                    )
+                else:
+                    alarm_active = False
+                    log_event(
+                        "SESSION",
+                        f"Deferred Daily Stop watch cleared while flat "
+                        f"({clr_detail_txt}).",
+                    )
+                    if not cooldown_active and mute_btn is not None:
+                        try:
+                            mute_btn.after(
+                                0,
+                                lambda: apply_idle_button_config(mute_btn),
+                            )
+                        except Exception:
+                            pass
         elif hb_type == "OPEN_PNL":
             _purge_manual_options_deferred_alarms()
             rec_thresh = _compute_open_pnl_recovery_threshold(open_max)
@@ -39469,10 +40407,21 @@ def _handle_pending_halt_breach(
         and not is_locked_down
         and current_eq <= active_floor_now
     ):
-        _, _, _, tier_short_u, _, _ = describe_active_floor(config, rth_now)
-        d_only_fl = describe_active_floor(config, rth_now, include_weekly=False)[0]
+        ao_up, flat_up, ktos_up, kwb_up, los_up, _ = (
+            apply_commit_week_action_clamps(config, s_key=s_key_hb)
+        )
+        daily_actions_armed_up = (not ao_up) and bool(
+            flat_up or ktos_up or kwb_up or los_up
+        )
+        _, _, _, tier_short_u, _, _ = describe_active_floor(
+            config, rth_now, s_key=s_key_hb
+        )
+        d_only_fl = describe_active_floor(
+            config, rth_now, s_key=s_key_hb, include_weekly=False
+        )[0]
         wk_up_snap = get_live_weekly_status_snapshot(
             cfg=config,
+            s_key=s_key_hb,
             start_eq=start_equity,
             live_seg_net_pnl=net_pnl,
             live_seg_flat_high=seg_flat_realized_high_pnl,
@@ -39482,42 +40431,134 @@ def _handle_pending_halt_breach(
             and wk_up_snap["weekly_floor_eq"] is not None
             and current_eq <= wk_up_snap["weekly_floor_eq"] + 1e-9
         )
-        hb["type"] = "DAILY"
-        hb_type = "DAILY"
-        hb["manual_options_only"] = False
-        hb["is_weekly_breach"] = bool(hb.get("is_weekly_breach", False) or hb_wk_hit)
-        if hb_wk_hit:
-            hb["wtd_net_pnl"] = wk_up_snap["wtd_true_net_pnl"]
-            if wk_up_snap.get("s_key"):
-                sync_weekly_guard_checkpoint(
-                    wk_up_snap["s_key"],
-                    mark_breached=True,
-                    breach_wtd_pnl=wk_up_snap["wtd_true_net_pnl"],
-                )
-        if d_only_fl is not None and current_eq <= float(d_only_fl) + 1e-9:
-            hb["also_daily_breach"] = True
-        hb["reason"] = (
+        also_d_up = bool(
+            d_only_fl is not None and current_eq <= float(d_only_fl) + 1e-9
+        )
+        up_reason = (
             f"Breached {tier_short_u} "
             f"({format_dollar(round(active_floor_now - (start_equity or 0.0), 2))})"
         )
-        hb_reason = hb["reason"]
-        ao_up, flat_up, _, _, _, _ = apply_commit_week_action_clamps(config)
-        if (not ao_up) and flat_up:
-            if not _is_halt_breach_auto_flatten_armed(hb):
-                newly_armed_auto_flatten = True
-            hb["auto_flatten_armed"] = True
-        log_event(
-            "LOCKDOWN",
-            f"Upgraded active Halt Watch to DAILY ({hb['reason']}) | {ctx}",
+        wtd_ctx_up = (
+            f"{ctx}, WTD={format_dollar(wk_up_snap['wtd_true_net_pnl'])}"
+            if hb_wk_hit
+            else ctx
         )
-        if not alarm_active and not cooldown_active and mute_btn is not None:
-            try:
-                mute_btn.after(
-                    0,
-                    lambda: apply_idle_button_config(mute_btn),
+        if not daily_actions_armed_up:
+            if _initial_positions_verified:
+                if hb_wk_hit and wk_up_snap.get("s_key"):
+                    sync_weekly_guard_checkpoint(
+                        wk_up_snap["s_key"],
+                        mark_warn_fired=True,
+                        persist=False,
+                    )
+                log_event(
+                    "GUARDRAIL",
+                    f"{'Weekly' if hb_wk_hit else 'Daily'} floor crossed in Observation Mode "
+                    f"during active {hb_type} watch ({up_reason}) — latching observation breach "
+                    f"while preserving {hb_type} watch | {wtd_ctx_up}",
                 )
-            except Exception:
-                pass
+                trigger_lockdown(
+                    eff_adapter,
+                    up_reason,
+                    mute_btn,
+                    has_opt_flag,
+                    wtd_ctx_up,
+                    deferred_from_halt=False,
+                    is_weekly_breach=hb_wk_hit,
+                    wtd_net_pnl=(
+                        wk_up_snap["wtd_true_net_pnl"] if hb_wk_hit else None
+                    ),
+                    also_daily_breach=also_d_up,
+                    observation_only_expected=True,
+                )
+                if pending_halt_breach is not hb:
+                    return True
+        else:
+            prev_hb_type_up = hb_type
+            if (
+                prev_hb_type_up in ("OPEN_PNL", "CONSEC_LOSS")
+                and (not ao_up)
+                and bool(config.get("enable_open_cooldown", False))
+                and not hb.get("fallback_intraday_cd_type")
+            ):
+                hb["fallback_intraday_cd_type"] = prev_hb_type_up
+                hb["fallback_intraday_cd_reason"] = hb_reason
+                hb["fallback_intraday_manual_opt"] = bool(
+                    prev_hb_type_up == "OPEN_PNL"
+                    and hb.get("manual_options_only", False)
+                )
+            hb["type"] = "DAILY"
+            hb_type = "DAILY"
+            hb["manual_options_only"] = False
+            hb["is_weekly_breach"] = bool(
+                hb.get("is_weekly_breach", False) or hb_wk_hit
+            )
+            if hb_wk_hit:
+                hb["wtd_net_pnl"] = wk_up_snap["wtd_true_net_pnl"]
+                if wk_up_snap.get("s_key"):
+                    sync_weekly_guard_checkpoint(
+                        wk_up_snap["s_key"],
+                        mark_breached=True,
+                        breach_wtd_pnl=wk_up_snap["wtd_true_net_pnl"],
+                        mark_warn_fired=True,
+                    )
+            if also_d_up:
+                hb["also_daily_breach"] = True
+            hb["reason"] = up_reason
+            hb_reason = hb["reason"]
+            hb["context_str"] = wtd_ctx_up if hb_wk_hit else ctx
+            if (not ao_up) and flat_up:
+                if not _is_halt_breach_auto_flatten_armed(hb):
+                    newly_armed_auto_flatten = True
+                hb["auto_flatten_armed"] = True
+            log_event(
+                "LOCKDOWN",
+                f"Upgraded active Halt Watch to DAILY ({hb['reason']}) | {hb['context_str']}",
+            )
+            _up_wk_start = get_week_start_str()
+            enqueue_mobile_push(
+                "mobile_push_stops",
+                (
+                    "🔒 WEEKLY LOSS LIMIT BREACHED — Watch Upgraded"
+                    if hb_wk_hit
+                    else "🔒 DAILY STOP BREACHED — Watch Upgraded"
+                ),
+                f"{hb['reason']} | {hb['context_str']}",
+                prio_rank=0,
+                dedup_key=(
+                    f"weekly_up_{_up_wk_start}_{s_key_hb}"
+                    if hb_wk_hit
+                    else f"daily_up_{get_adapter_epoch()}"
+                ),
+                cooldown_s=30.0,
+            )
+            if (
+                not hb.get("halted_with_working_exit", False)
+                and not cooldown_active
+            ):
+                now_up_s = time.time()
+                hb["last_remind_ts"] = now_up_s
+                hb["last_hyst_remind_ts"] = now_up_s
+                up_syms_lbl = (
+                    ", ".join((hb.get("watched_positions") or {}).keys())
+                    or "OPEN POSITIONS"
+                )
+                up_siren_msg = (
+                    _format_manual_options_alarm_reason(hb_reason)
+                    if has_opt_flag
+                    else f"{hb_reason} (UNFILLED: {up_syms_lbl})"
+                )
+                trigger_alarm(
+                    up_siren_msg, mute_btn, hb["context_str"], force_repeat=True
+                )
+            if not alarm_active and not cooldown_active and mute_btn is not None:
+                try:
+                    mute_btn.after(
+                        0,
+                        lambda: apply_idle_button_config(mute_btn),
+                    )
+                except Exception:
+                    pass
 
     if not _is_halt_breach_auto_flatten_armed(hb):
         ng_hb_open = round(
@@ -39571,6 +40612,7 @@ def _handle_pending_halt_breach(
     )
     if has_eq_open_now:
         hb["manual_options_only"] = False
+        hb["fallback_intraday_manual_opt"] = False
 
     recovered_now = False
     in_open_hysteresis_band = False
@@ -40622,6 +41664,8 @@ def trigger_lockdown(
     is_weekly_breach=False,
     wtd_net_pnl=None,
     also_daily_breach=False,
+    owed_intraday_cd=None,
+    observation_only_expected=False,
 ):
     global is_locked_down, active_breach_source, last_breach_trigger_net_pnl
     global _breach_pin_rt_pending, _breach_pin_retired, _lock_from_presync_save
@@ -40635,9 +41679,6 @@ def trigger_lockdown(
         return
     if is_locked_down:
         return
-    _launch_grace_syms.clear()
-    _close_active_settings_window_on_breach(ui_button)
-    _promote_hud_for_urgent_alert(restore_if_minimized=True)
 
     s_key_lk = (
         get_session_key(adapter.name, adapter.account_id)
@@ -40656,6 +41697,21 @@ def trigger_lockdown(
     kill_tos = (not alarms_only) and ktos_raw
     kill_wb = (not alarms_only) and kwb_raw
     lock_on = (not alarms_only) and los_raw
+    owed_norm = (
+        _merge_owed_intraday_cd(None, owed_intraday_cd)
+        if not alarms_only
+        else None
+    )
+    owed_mins = float(owed_norm[0]) if owed_norm is not None else 0.0
+    owed_label = str(owed_norm[1]) if owed_norm is not None else "PENALTY BOX LOCK"
+    if observation_only_expected and (
+        flat_on or kill_tos or kill_wb or lock_on or owed_mins > 0.0
+    ):
+        return
+
+    _launch_grace_syms.clear()
+    _close_active_settings_window_on_breach(ui_button)
+    _promote_hud_for_urgent_alert(restore_if_minimized=True)
 
     trig_net_captured = _extract_breach_trigger_net_pnl(context_str, adapter=adapter)
     wk_start_lk = get_week_start_str()
@@ -40683,7 +41739,13 @@ def trigger_lockdown(
         flush_disk=True,
     )
 
-    if not flat_on and not kill_tos and not kill_wb and not lock_on:
+    if (
+        not flat_on
+        and not kill_tos
+        and not kill_wb
+        and not lock_on
+        and owed_mins <= 0.0
+    ):
         is_locked_down = True
         active_breach_source = "LIVE"
         last_breach_trigger_net_pnl = trig_net_captured
@@ -40693,7 +41755,7 @@ def trigger_lockdown(
         _breach_pin_retired = False
         _lock_from_presync_save = False
         daily_breach_settings_prompted = False
-        save_session_state()
+        save_session_state(expected_epoch=eff_epoch, adapter_override=adapter)
         trigger_alarm(reason, ui_button, context_str, force_repeat=True)
         mode_desc = (
             "Alarms Only Mode is ON"
@@ -40782,6 +41844,7 @@ def trigger_lockdown(
                 is_weekly_breach=is_weekly_breach,
                 wtd_net_pnl=wtd_net_pnl,
                 also_daily_breach=also_daily_breach,
+                owed_intraday_cd=owed_norm,
             )
             return
 
@@ -40805,6 +41868,7 @@ def trigger_lockdown(
                 is_weekly_breach=is_weekly_breach,
                 wtd_net_pnl=wtd_net_pnl,
                 also_daily_breach=also_daily_breach,
+                owed_intraday_cd=owed_norm,
             )
             return
 
@@ -40827,6 +41891,7 @@ def trigger_lockdown(
                     is_weekly_breach=is_weekly_breach,
                     wtd_net_pnl=wtd_net_pnl,
                     also_daily_breach=also_daily_breach,
+                    owed_intraday_cd=owed_norm,
                 )
                 return
             if rem_eq_final is not None and len(rem_eq_final) > 0:
@@ -40844,6 +41909,7 @@ def trigger_lockdown(
                     is_weekly_breach=is_weekly_breach,
                     wtd_net_pnl=wtd_net_pnl,
                     also_daily_breach=also_daily_breach,
+                    owed_intraday_cd=owed_norm,
                 )
                 return
             if rem_eq_final is None or rem_opts_final is None:
@@ -40862,6 +41928,7 @@ def trigger_lockdown(
                     is_weekly_breach=is_weekly_breach,
                     wtd_net_pnl=wtd_net_pnl,
                     also_daily_breach=also_daily_breach,
+                    owed_intraday_cd=owed_norm,
                 )
                 return
 
@@ -40902,6 +41969,7 @@ def trigger_lockdown(
                 is_weekly_breach=is_weekly_breach,
                 wtd_net_pnl=wtd_net_pnl,
                 also_daily_breach=also_daily_breach,
+                owed_intraday_cd=owed_norm,
             )
             return
 
@@ -40911,37 +41979,64 @@ def trigger_lockdown(
             current_is_flat = True
 
         if not lock_on:
-            trigger_alarm(reason, ui_button, context_str, force_repeat=True)
-            lock_rim_hex = (
-                "#059669"
-                if (
-                    not is_weekly_breach
-                    and trig_net_captured is not None
-                    and float(trig_net_captured) > 0.0
+            if owed_mins > 0.0:
+                alarm_active = False
+                log_event(
+                    "LOCKDOWN",
+                    f"Confirmed flat. Daily OS Lock is OFF — enforcing carried-over "
+                    f"{owed_label} for {owed_mins:g} mins...",
                 )
-                else "#991b1b"
-            )
-            request_standalone_flat_sting(
-                rim_hex=lock_rim_hex,
-                adapter=adapter,
-                expected_epoch=eff_epoch,
-                trigger_label=(
-                    "Weekly Breach Lockout"
-                    if is_weekly_breach
-                    else "Daily Stop Lockout"
-                ),
-            )
+                start_cooldown_lock(
+                    owed_mins,
+                    ui_button,
+                    label_prefix=owed_label,
+                    adapter=adapter,
+                    overlay=None,
+                    reason_text=reason,
+                    context_str=context_str,
+                    deferred_from_halt=deferred_from_halt,
+                    expected_epoch=eff_epoch,
+                )
+            else:
+                trigger_alarm(reason, ui_button, context_str, force_repeat=True)
+                lock_rim_hex = (
+                    "#059669"
+                    if (
+                        not is_weekly_breach
+                        and trig_net_captured is not None
+                        and float(trig_net_captured) > 0.0
+                    )
+                    else "#991b1b"
+                )
+                request_standalone_flat_sting(
+                    rim_hex=lock_rim_hex,
+                    adapter=adapter,
+                    expected_epoch=eff_epoch,
+                    trigger_label=(
+                        "Weekly Breach Lockout"
+                        if is_weekly_breach
+                        else "Daily Stop Lockout"
+                    ),
+                )
 
         if lock_on:
             alarm_active = False
-            if dl_mins > 0:
-                log_event(
-                    "LOCKDOWN",
-                    f"Confirmed flat. Starting persistent Daily OS Lock "
-                    f"for {dl_mins:g} mins..."
-                )
+            if dl_mins > 0.0 or owed_mins > 0.0:
+                eff_dl_mins = max(float(dl_mins), float(owed_mins))
+                if dl_mins <= 0.0 and owed_mins > 0.0:
+                    log_event(
+                        "LOCKDOWN",
+                        f"Confirmed flat. Upgrading one-shot Daily OS Lock to persistent "
+                        f"DAILY BREACH OS LOCK for {eff_dl_mins:g} mins (carried-over {owed_label})...",
+                    )
+                else:
+                    log_event(
+                        "LOCKDOWN",
+                        f"Confirmed flat. Starting persistent Daily OS Lock "
+                        f"for {eff_dl_mins:g} mins...",
+                    )
                 start_cooldown_lock(
-                    dl_mins,
+                    eff_dl_mins,
                     ui_button,
                     label_prefix="DAILY BREACH OS LOCK",
                     adapter=adapter,
@@ -41492,6 +42587,10 @@ def _maybe_absorb_untouched_flat_fee_drift(
     _pending_subpoll_consec_reason = None
     _last_flat_rt_score_ctx = None
     _reset_open_wave_state(cold_launch=True)
+    if active_adapter is not None and getattr(active_adapter, "account_id", None):
+        _clear_pnl_curve(
+            get_session_key(active_adapter.name, active_adapter.account_id)
+        )
     save_session_state()
     b_lbl = getattr(
         active_adapter, "name", config.get("active_broker", "SCHWAB")
@@ -43748,8 +44847,11 @@ def evaluate_stop_decisions(
     if eff_s_key is None and active_adapter is not None and getattr(active_adapter, "account_id", None):
         eff_s_key = get_session_key(active_adapter.name, active_adapter.account_id)
 
-    alarms_only, auto_flatten_eff, _, _, _, _ = apply_commit_week_action_clamps(
-        cfg, s_key=eff_s_key
+    alarms_only, auto_flatten_eff, kill_tos_eff, kill_wb_eff, lock_os_eff, _ = (
+        apply_commit_week_action_clamps(cfg, s_key=eff_s_key)
+    )
+    daily_actions_armed_ev = (not alarms_only) and bool(
+        auto_flatten_eff or kill_tos_eff or kill_wb_eff or lock_os_eff
     )
     open_flat_on = (not alarms_only) and cfg.get("enable_open_flatten", False)
     open_max = cfg.get("open_max_loss", 500.0)
@@ -44616,7 +45718,12 @@ def evaluate_stop_decisions(
             collected_seeds = []
             kept_pre_acts = []
             for pre_a in actions:
-                if pre_a.get("action") in ("OPEN_PNL_FLATTEN", "ALARM") and pre_a.get("ctx") == ctx:
+                if (
+                    pre_a.get("action") == "OPEN_PNL_FLATTEN"
+                    and not daily_actions_armed_ev
+                ):
+                    kept_pre_acts.append(pre_a)
+                elif pre_a.get("action") in ("OPEN_PNL_FLATTEN", "ALARM") and pre_a.get("ctx") == ctx:
                     collected_seeds.extend(pre_a.get("seed_alarms") or [])
                     if pre_a.get("action") == "ALARM" and pre_a.get("reason"):
                         collected_seeds.extend(
@@ -44625,19 +45732,29 @@ def evaluate_stop_decisions(
                 else:
                     kept_pre_acts.append(pre_a)
             actions = kept_pre_acts
-            actions.append(
-                {
-                    "action": "LOCKDOWN",
-                    "reason": f"Breached {wk_stop_label}",
-                    "has_options": has_options,
-                    "ctx": wtd_ctx,
-                    "is_weekly_breach": True,
-                    "wtd_net_pnl": wk_snap["wtd_true_net_pnl"],
-                    "also_daily_breach": False,
-                    "seed_alarms": collected_seeds,
-                    "seed_weekly_warn_skey": eff_s_key or "",
-                }
+            lk_wk_act = {
+                "action": "LOCKDOWN",
+                "reason": f"Breached {wk_stop_label}",
+                "has_options": has_options,
+                "ctx": wtd_ctx,
+                "is_weekly_breach": True,
+                "wtd_net_pnl": wk_snap["wtd_true_net_pnl"],
+                "also_daily_breach": False,
+                "seed_alarms": collected_seeds,
+                "seed_weekly_warn_skey": eff_s_key or "",
+            }
+            first_open_fl_idx = next(
+                (
+                    idx_a
+                    for idx_a, a_it in enumerate(actions)
+                    if a_it.get("action") == "OPEN_PNL_FLATTEN"
+                ),
+                None,
             )
+            if first_open_fl_idx is not None:
+                actions.insert(first_open_fl_idx, lk_wk_act)
+            else:
+                actions.append(lk_wk_act)
         elif (
             pending_halt_breach is None
             and not is_locked_down
@@ -44669,19 +45786,57 @@ def evaluate_stop_decisions(
                     }
                 )
 
+    lk_act_ev = next((a for a in actions if a.get("action") == "LOCKDOWN"), None)
+    if lk_act_ev is not None:
+        lk_act_ev["daily_actions_armed"] = bool(daily_actions_armed_ev)
+        if (
+            open_flat_on
+            and has_non_grace_open
+            and eff_open_pnl_for_stop <= -open_max
+        ):
+            if not daily_actions_armed_ev:
+                if not any(a.get("action") == "OPEN_PNL_FLATTEN" for a in actions):
+                    r_open = f"Open PnL -${open_max:,.0f} Stop"
+                    actions.append(
+                        {
+                            "action": "OPEN_PNL_FLATTEN",
+                            "reason": r_open,
+                            "has_options": ng_has_opt,
+                            "ctx": ctx,
+                            "acted_wave_syms": list(open_ng_wave_syms),
+                            "seed_alarms": [],
+                        }
+                    )
+            elif bool(cfg.get("enable_open_cooldown", False)):
+                open_cd_mins_ev = float(cfg.get("open_cooldown_mins", 1.0) or 0.0)
+                if open_cd_mins_ev > 0.0:
+                    lk_act_ev["owed_intraday_cd"] = _merge_owed_intraday_cd(
+                        lk_act_ev.get("owed_intraday_cd"),
+                        (open_cd_mins_ev, "PENALTY BOX LOCK"),
+                    )
+
     if (
         consec_reason
         and not cooldown_active
         and pending_halt_breach is None
     ):
-        actions.append(
-            {
-                "action": "CONSEC_LOSS_COOLDOWN",
-                "reason": consec_reason,
-                "has_options": has_options,
-                "ctx": ctx,
-            }
-        )
+        if lk_act_ev is not None and daily_actions_armed_ev:
+            if (not alarms_only) and bool(cfg.get("enable_open_cooldown", False)):
+                open_cd_mins_ev = float(cfg.get("open_cooldown_mins", 1.0) or 0.0)
+                if open_cd_mins_ev > 0.0:
+                    lk_act_ev["owed_intraday_cd"] = _merge_owed_intraday_cd(
+                        lk_act_ev.get("owed_intraday_cd"),
+                        (open_cd_mins_ev, "TILT STREAK LOCK"),
+                    )
+        else:
+            actions.append(
+                {
+                    "action": "CONSEC_LOSS_COOLDOWN",
+                    "reason": consec_reason,
+                    "has_options": has_options,
+                    "ctx": ctx,
+                }
+            )
 
     for _act_chk in actions:
         if _act_chk.get("action") == "OPEN_PNL_FLATTEN" and not defer_alarm_seeds:
@@ -44804,18 +45959,27 @@ def evaluate_stop_decisions(
             open_flat_on
             and not was_pending_halt_before_checks
             and pending_halt_breach is None
-            and not is_locked_down
+            and not (is_locked_down and daily_actions_armed_ev)
             and not done_for_today
         ):
-            higher_in_poll = any(
-                a.get("action")
-                in (
+            higher_acts_ev = (
+                (
                     "LOCKDOWN",
                     "OPEN_PNL_FLATTEN",
                     "CONSEC_LOSS_COOLDOWN",
                     "COOLDOWN_FLATTEN",
                     "POST_BREACH_FLATTEN",
                 )
+                if daily_actions_armed_ev
+                else (
+                    "OPEN_PNL_FLATTEN",
+                    "CONSEC_LOSS_COOLDOWN",
+                    "COOLDOWN_FLATTEN",
+                    "POST_BREACH_FLATTEN",
+                )
+            )
+            higher_in_poll = any(
+                a.get("action") in higher_acts_ev
                 for a in actions
             )
             if not higher_in_poll:
@@ -44864,6 +46028,19 @@ def evaluate_stop_decisions(
                         f"Single-trade Open PnL Stop (-${open_max:,.0f}) crossed on closed wave "
                         f"({cw_sym_lbl}: {format_dollar(cw_pnl_val)}); 0 shares remain on that wave "
                         f"and Penalty Box Cooldown is OFF | {ctx}",
+                    )
+            elif (
+                lk_act_ev is not None
+                and daily_actions_armed_ev
+                and bool(cfg.get("enable_open_cooldown", False))
+                and not cooldown_active
+            ):
+                open_cd_mins_cw = float(cfg.get("open_cooldown_mins", 1.0) or 0.0)
+                if open_cd_mins_cw > 0.0:
+                    _last_acted_wave_close_ts = time.time()
+                    lk_act_ev["owed_intraday_cd"] = _merge_owed_intraday_cd(
+                        lk_act_ev.get("owed_intraday_cd"),
+                        (open_cd_mins_cw, "PENALTY BOX LOCK"),
                     )
 
     # --- SESSION PACING: ALLOWED TRADING WINDOW & MAX TRADES PER DAY ---
@@ -45444,13 +46621,15 @@ def _build_hud_column_display_data(
 
 
 def _apply_postlaunch_preflight_auth(
-    ad, bg_ep, verified_accts, resolved_acct_id
+    ad, bg_ep, verified_accts, resolved_acct_id, auth_logged=False
 ):
     """Applies deferred Pre-Flight `verify_accounts_live()` results safely on
     the UI thread after an early SAVE & LAUNCH: saves `cached_accounts`, logs
     `API authenticated`, and if an invalid cached account resolved to a
-    different sub-account, switches with an isolated baseline + [GUARDRAIL] log."""
+    different sub-account, switches with an isolated baseline + [GUARDRAIL] log
+    (deferring cleanly while a flatten, cooldown, or halt watch is active)."""
     global force_reanchor, _initial_positions_verified, current_is_flat
+    global _pending_postlaunch_auth
     if (
         ad is None
         or active_adapter is not ad
@@ -45459,14 +46638,16 @@ def _apply_postlaunch_preflight_auth(
         return False
     b_n = getattr(ad, "name", "")
     if verified_accts and getattr(ad, "accounts", None):
-        b_map = config.setdefault("brokers", {}).setdefault(b_n, {})
-        if b_map.get("cached_accounts") != ad.accounts:
-            b_map["cached_accounts"] = [dict(a) for a in ad.accounts]
-            save_config(config)
-        log_event(
-            "SESSION",
-            f"{b_n} API authenticated ({len(ad.accounts)} account(s) found).",
-        )
+        if not auth_logged:
+            _set_broker_reauth_required(b_n, False)
+            b_map = config.setdefault("brokers", {}).setdefault(b_n, {})
+            if b_map.get("cached_accounts") != ad.accounts:
+                b_map["cached_accounts"] = [dict(a) for a in ad.accounts]
+                save_config(config)
+            log_event(
+                "SESSION",
+                f"{b_n} API authenticated ({len(ad.accounts)} account(s) found).",
+            )
         valid_ids = [
             a["id"]
             for a in ad.accounts
@@ -45479,6 +46660,26 @@ def _apply_postlaunch_preflight_auth(
             and resolved_acct_id in valid_ids
             and resolved_acct_id != cur_aid
         ):
+            if (
+                _manual_flatten_in_flight
+                or _flatten_in_flight_count > 0
+                or cooldown_active
+                or pending_halt_breach is not None
+            ):
+                with _postlaunch_auth_lock:
+                    if (
+                        _pending_postlaunch_auth is None
+                        and active_adapter is ad
+                        and get_adapter_epoch() == bg_ep
+                    ):
+                        _pending_postlaunch_auth = (
+                            ad,
+                            bg_ep,
+                            True,
+                            resolved_acct_id,
+                            True,
+                        )
+                return False
             with _in_flight_poll_lock:
                 if active_adapter is not ad or get_adapter_epoch() != bg_ep:
                     return False
@@ -45512,15 +46713,20 @@ def _apply_postlaunch_preflight_auth(
 
 
 def _enqueue_postlaunch_preflight_auth(
-    ad, bg_ep, verified_accts, resolved_acct_id
+    ad, bg_ep, verified_accts, resolved_acct_id, auth_logged=False
 ):
     global _pending_postlaunch_auth
+    if ad is None or active_adapter is not ad or get_adapter_epoch() != bg_ep:
+        return False
     with _postlaunch_auth_lock:
+        if active_adapter is not ad or get_adapter_epoch() != bg_ep:
+            return False
         _pending_postlaunch_auth = (
             ad,
             bg_ep,
             bool(verified_accts),
             str(resolved_acct_id or ""),
+            bool(auth_logged),
         )
     if hud_root is not None:
         try:
@@ -45528,6 +46734,7 @@ def _enqueue_postlaunch_preflight_auth(
                 hud_root.after(0, _flush_pending_postlaunch_auth)
         except Exception:
             pass
+    return True
 
 
 def _flush_pending_postlaunch_auth():
@@ -46982,24 +48189,32 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                 )
                                 else _export_pnl_curve_for_session(re_s_key, today_now)
                             )
-                            record_closed_rezero_segment(
-                                re_s_key,
-                                today_now,
-                                old_sid_r,
+                            rc_lo_r, rc_hi_r = _extract_curve_extrema(out_curve_r)
+                            out_fhi_r = max(
+                                old_fhi_r, out_real_r if flat_old_f else 0.0
+                            )
+                            out_hi_r = max(
+                                out_fhi_r,
+                                _round_cents(old_dmax_r - old_start_r),
                                 out_real_r,
-                                max(old_fhi_r, out_real_r if flat_old_f else 0.0),
-                                max(
-                                    old_fhi_r,
-                                    _round_cents(old_dmax_r - old_start_r),
-                                    out_real_r,
-                                ),
-                                min(
-                                    0.0,
-                                    _round_cents(old_dmin_r - old_start_r),
-                                    out_real_r,
-                                ),
-                                old_w_r,
-                                old_l_r,
+                                rc_hi_r if rc_hi_r is not None else out_fhi_r,
+                            )
+                            out_lo_r = min(
+                                0.0,
+                                _round_cents(old_dmin_r - old_start_r),
+                                out_real_r,
+                                rc_lo_r if rc_lo_r is not None else 0.0,
+                            )
+                            record_closed_rezero_segment(
+                                s_key=re_s_key,
+                                today_str=today_now,
+                                seg_id=old_sid_r,
+                                realized_pnl=out_real_r,
+                                flat_high_pnl=out_fhi_r,
+                                high_pnl=out_hi_r,
+                                low_pnl=out_lo_r,
+                                wins=old_w_r,
+                                losses=old_l_r,
                                 curve_pts=out_curve_r,
                                 provisional=False,
                             )
@@ -48530,7 +49745,8 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             )
                     elif act_type == "LOCKDOWN":
                         if pending_halt_breach is None and not is_locked_down:
-                            lockdown_fired_this_poll = True
+                            if act.get("daily_actions_armed", True) or alarms_only:
+                                lockdown_fired_this_poll = True
                             _commit_act_seeds(act)
                             pp_sfx = (
                                 f", PrevPoll(Open={format_dollar(_prev_poll_diag['open'])}, "
@@ -48558,6 +49774,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                 also_daily_breach=bool(
                                     act.get("also_daily_breach", False)
                                 ),
+                                owed_intraday_cd=act.get("owed_intraday_cd"),
                             )
                     elif act_type == "OPEN_PNL_FLATTEN":
                         if pending_halt_breach is None:
@@ -48761,6 +49978,30 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             )
 
                 if (
+                    _poll_still_valid()
+                    and not snap_was_cached
+                    and not reverify_deferred_cached
+                    and is_flat
+                    and is_locked_down
+                    and active_breach_source == "LIVE"
+                    and not alarm_active
+                    and not cooldown_active
+                    and pending_halt_breach is None
+                    and not daily_breach_settings_prompted
+                    and not settings_win_open
+                    and mute_btn is not None
+                ):
+                    try:
+                        mute_btn.after(
+                            250,
+                            lambda b=mute_btn: _prompt_daily_breach_settings_on_unlock(
+                                b
+                            ),
+                        )
+                    except Exception:
+                        pass
+
+                if (
                     not snap_was_cached
                     and not reverify_deferred_cached
                     and not is_demo_mode_active(poll_ad)
@@ -48851,7 +50092,11 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                 )
                 had_valid_live_snap = is_fresh_hud_snap
                 spark_snap_arg = None
-                if is_fresh_hud_snap and ENABLE_HUD_SPARKLINE:
+                if (
+                    is_fresh_hud_snap
+                    and _initial_positions_verified
+                    and not force_reanchor
+                ):
                     try:
                         poll_s_key = get_session_key(poll_broker, poll_acct)
                         pts_tup = _record_pnl_curve_point(
@@ -48863,7 +50108,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             base_leash=dec.get("base_leash", 1500.0),
                             force=bool(was_poll_1_launch),
                         )
-                        if pts_tup is not None:
+                        if ENABLE_HUD_SPARKLINE and pts_tup is not None:
                             s_low_pnl = round(
                                 (
                                     daily_min_equity
@@ -48891,11 +50136,13 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         spark_snap_arg = None
                 if (
                     is_fresh_hud_snap
-                    and poll_broker == "SCHWAB"
                     and (time.monotonic() - _loop_started_mono) >= 5.0
                     and not is_demo_mode_active(poll_ad)
                 ):
-                    maybe_warm_schwab_cancel_memo_async(poll_ad, poll_epoch)
+                    if poll_broker == "SCHWAB":
+                        maybe_warm_schwab_cancel_memo_async(poll_ad, poll_epoch)
+                    if poll_broker in ("SCHWAB", "WEBULL"):
+                        maybe_run_postlaunch_trade_perm_probe_async(poll_ad, poll_epoch)
                 root.after(
                     0,
                     lambda d=col_data, f=is_flat, lp=leash_pct, ep=poll_epoch, fr=is_fresh_hud_snap, sp=spark_snap_arg: (
@@ -60295,14 +61542,43 @@ def show_preflight_window(
                     )
                     if isinstance(_pre_rezero_seg_snap, dict):
                         _pre_rezero_seg_snap["seg_id"] = prov_sid
+                    prov_hi_val = float(prov_snap.get("high_pnl", 0.0))
+                    prov_lo_val = float(prov_snap.get("low_pnl", 0.0))
+                    svd_se_pv = (
+                        config.get("account_sessions", {}).get(s_key)
+                        if isinstance(config.get("account_sessions"), dict)
+                        else None
+                    )
+                    if (
+                        isinstance(svd_se_pv, dict)
+                        and svd_se_pv.get("session_date") == today_sl
+                        and (
+                            not svd_se_pv.get("seg_id")
+                            or str(svd_se_pv.get("seg_id")) == prov_sid
+                        )
+                    ):
+                        sv_c_lo, sv_c_hi = _extract_curve_extrema(
+                            svd_se_pv.get("pnl_curve")
+                        )
+                        if sv_c_hi is not None:
+                            prov_hi_val = max(prov_hi_val, sv_c_hi)
+                        if sv_c_lo is not None:
+                            prov_lo_val = min(prov_lo_val, sv_c_lo)
+                    pk_pv_lo, pk_pv_hi = _extract_curve_extrema(
+                        _peek_pnl_curve_points(s_key, today_sl)
+                    )
+                    if pk_pv_hi is not None:
+                        prov_hi_val = max(prov_hi_val, pk_pv_hi)
+                    if pk_pv_lo is not None:
+                        prov_lo_val = min(prov_lo_val, pk_pv_lo)
                     record_closed_rezero_segment(
                         s_key=s_key,
                         today_str=today_sl,
                         seg_id=prov_sid,
                         realized_pnl=float(prov_snap["realized_pnl"]),
                         flat_high_pnl=float(prov_snap.get("flat_high_pnl", 0.0)),
-                        high_pnl=float(prov_snap.get("high_pnl", 0.0)),
-                        low_pnl=float(prov_snap.get("low_pnl", 0.0)),
+                        high_pnl=prov_hi_val,
+                        low_pnl=prov_lo_val,
                         wins=int(prov_snap.get("wins", 0)),
                         losses=int(prov_snap.get("losses", 0)),
                         provisional=True,
@@ -60340,8 +61616,24 @@ def show_preflight_window(
                 _deferred_alarms.clear()
                 if active_adapter is not None:
                     active_adapter.invalidate_cached_snapshots()
+                _seed_c_rz = (
+                    _export_pnl_curve_for_session(s_key, today_sl) if s_key else []
+                )
+                if not _seed_c_rz and s_key:
+                    _svd_rz_c = (
+                        config.get("account_sessions", {}).get(s_key)
+                        if isinstance(config.get("account_sessions"), dict)
+                        else None
+                    )
+                    if (
+                        isinstance(_svd_rz_c, dict)
+                        and _svd_rz_c.get("session_date") == today_sl
+                        and isinstance(_svd_rz_c.get("pnl_curve"), list)
+                        and _svd_rz_c.get("pnl_curve")
+                    ):
+                        _seed_c_rz = list(_svd_rz_c["pnl_curve"])
                 _pending_reanchor_curve_seed = (
-                    (s_key, today_sl, _export_pnl_curve_for_session(s_key, today_sl))
+                    (s_key, today_sl, _seed_c_rz)
                     if s_key
                     else None
                 )
@@ -60710,13 +62002,13 @@ def show_preflight_window(
                     f"Settings saved; HUD refresh hiccup during apply ({type(hud_err_norm).__name__}: {hud_err_norm}).",
                 )
             finally:
+                _finalize_pf_window_close(
+                    mark_launched=True, flush_pos_disk=False
+                )
                 if parent is None:
                     bg_p_sl = pf_timer_state.pop("bg_auth_pending", None)
                     if isinstance(bg_p_sl, tuple):
                         _enqueue_postlaunch_preflight_auth(*bg_p_sl)
-                _finalize_pf_window_close(
-                    mark_launched=True, flush_pos_disk=False
-                )
             if hud_refresh_failed_norm and hud_root is not None:
                 try:
                     if hud_root.winfo_exists():
@@ -76344,9 +77636,17 @@ def show_preflight_window(
                     _bg_sync_epoch,
                 )
 
+            def _bg_verify_abort():
+                return should_abort_startup_retry(
+                    bool(pf_timer_state.get("closing") and not launched["status"]),
+                    False,
+                    get_adapter_epoch(),
+                    _bg_sync_epoch,
+                )
+
             def _bg_preflight_broker_sync():
                 ad = active_adapter
-                if ad is None or _bg_sync_abort():
+                if ad is None or _bg_verify_abort():
                     return
                 verified_accts = False
                 resolved_acct_id = str(getattr(ad, "account_id", "") or "")
@@ -76356,16 +77656,16 @@ def show_preflight_window(
                 ):
                     _max_v_tries = 6 if eff_startup_boot else 1
                     for _v_try in range(_max_v_tries):
-                        if _bg_sync_abort():
+                        if _bg_verify_abort():
                             return
                         verified_accts = bool(ad.verify_accounts_live())
-                        if _bg_sync_abort():
+                        if _bg_verify_abort():
                             return
                         if verified_accts or getattr(ad, "_token_hard_expired", False):
                             break
                         if _v_try + 1 < _max_v_tries:
                             boot_retried_net = True
-                            if sleep_with_startup_abort(3.0, _bg_sync_abort):
+                            if sleep_with_startup_abort(3.0, _bg_verify_abort):
                                 return
                     if verified_accts and ad.accounts:
                         saved_id = (
@@ -78884,6 +80184,11 @@ def update_gui(
     spark_snap=None,
 ):
     global hud_last_leash_pct, hud_last_leash_bg, _hud_last_spark_snap
+    if _pending_postlaunch_auth is not None:
+        _ep_pre_drain = get_adapter_epoch()
+        _flush_pending_postlaunch_auth()
+        if get_adapter_epoch() != _ep_pre_drain:
+            return
     if (
         _hud_built_for_demo is not None
         and _hud_built_for_demo != bool(is_demo_mode_active())
