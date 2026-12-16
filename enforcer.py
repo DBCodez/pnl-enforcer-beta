@@ -5,7 +5,7 @@ Not financial advice; no guarantee of loss prevention; not affiliated with Schwa
 See LICENSE.txt for full terms, limitation of liability, and indemnification.
 """
 
-APP_VERSION = "0.9.107"
+APP_VERSION = "0.9.108"
 
 import os
 import io
@@ -4704,7 +4704,9 @@ DEFAULT_CONFIG = {
     "mobile_push_warnings": True,
     "mobile_push_flat_recap": True,
     "mobile_push_connection": True,
+    "mobile_push_done_today": False,
     "mobile_push_armed_checkin": False,
+    "mobile_push_rth_handover": False,
     "mobile_push_hide_details": False,
     "skipped_update_version": "",
     "last_uploaded_sanitized_log": "",
@@ -6142,7 +6144,18 @@ def _bump_adapter_epoch():
     global _feed_wake_resync_until_fresh, _last_live_hud_snapshot
     global _pending_postlaunch_auth, pending_baseline_revert, pending_baseline_revert_done_today
     global _manual_reanchor_pending, _pending_flat_recap, _presync_rearm_token
+    global _pending_done_today_push, _pending_rth_handover_push, _pm_last_fresh
     global _pre_lock_verify_state, _reconstructed_window_peak_eq
+    if isinstance(_pending_done_today_push, dict):
+        if done_for_today:
+            try:
+                _flush_pending_done_today_push_fallback(reason="epoch_change")
+            except Exception:
+                _pending_done_today_push = None
+        else:
+            _pending_done_today_push = None
+    _pending_rth_handover_push = None
+    _pm_last_fresh = None
     with _postlaunch_auth_lock:
         _pending_postlaunch_auth = None
     with _postlaunch_trade_perm_lock:
@@ -8239,6 +8252,11 @@ MOBILE_PUSH_HTTP_TIMEOUT_SEC = 5.0
 MOBILE_PUSH_RETRY_DELAY_SEC = 0.75
 MOBILE_NTFY_MIN_TOPIC_LEN = 10
 MOBILE_PUSH_429_COOLDOWN_SEC = 90.0
+MOBILE_PUSH_DONE_LOCKED_PREFIX = "🔒 Done for Today"
+MOBILE_PUSH_DONE_UNLOCKED_PREFIX = "🔓 Done for Today Unlocked"
+MOBILE_PUSH_DONE_URGENT_OPT_PREFIX = "🚨 Done for Today — CLOSE OPTIONS MANUALLY!"
+MOBILE_PUSH_DONE_URGENT_VERIFY_PREFIX = "⚠️ Done for Today — Verify Flat at Broker!"
+MOBILE_PUSH_DONE_FALLBACK_TIMEOUT_SEC = 45.0
 
 _mobile_push_lock = threading.Lock()
 _mobile_push_queue = queue.PriorityQueue(maxsize=MOBILE_PUSH_MAX_QUEUE)
@@ -8253,6 +8271,10 @@ _mobile_push_rate_limited_key = ("", "")
 _mobile_push_transport_override = None
 _mobile_push_allow_sandbox_net = False
 _pending_flat_recap = None
+_pending_done_today_push = None
+_pending_rth_handover_push = None
+_pm_last_fresh = None
+_rth_handover_latched = None
 
 
 def _is_sandboxed_temp_home():
@@ -8684,6 +8706,27 @@ def _apply_mobile_push_privacy(category_key, title, body):
         )
     if cat == "mobile_push_armed_checkin":
         return ("🔒 Enforcer Armed", "Live monitoring active.")
+    if cat == "mobile_push_rth_handover":
+        return (
+            "🔔 RTH Rulebook Active",
+            "Switched from Extended-Hours to RTH Rulebook — check HUD for stop details.",
+        )
+    if cat == "mobile_push_done_today":
+        t_str = str(title or "").strip()
+        if t_str.startswith(("🚨", "⚠️")):
+            return (
+                "🚨 Done for Today — Action Needed",
+                "Flat not confirmed — check PnL Enforcer and your broker immediately.",
+            )
+        if t_str.startswith("🔓"):
+            return (
+                MOBILE_PUSH_DONE_UNLOCKED_PREFIX,
+                "Voluntary session lock-in was unlocked in Settings.",
+            )
+        return (
+            f"{MOBILE_PUSH_DONE_LOCKED_PREFIX} Active",
+            "Voluntary session lock-in active until Midnight ET — check HUD for PnL details.",
+        )
     scrub_amt = re.sub(r"[+-]?\$[0-9,]+(?:\.[0-9]+)?", "$[REDACTED]", str(body or ""))
     return str(title or ""), scrub_amt
 
@@ -8697,17 +8740,20 @@ def enqueue_mobile_push(
     cooldown_s=8.0,
     force_demo_test=False,
     cfg=None,
+    real_origin_override=False,
 ):
     """Queues an asynchronous 1-way mobile push alert without ever blocking
     the calling thread. High-priority (`prio_rank == 0`) stop/manual-exit alerts
     always preempt queued lower-priority items and are never dropped on full."""
     global _mobile_push_seq, _mobile_push_in_flight
     c = cfg if isinstance(cfg, dict) else config
-    if not force_demo_test and is_demo_mode_active():
+    if not force_demo_test and not real_origin_override and is_demo_mode_active():
         return False
     if not is_mobile_push_configured(c):
         return False
-    if category_key != "test" and not bool(c.get(category_key, True)):
+    if category_key != "test" and not bool(
+        c.get(category_key, DEFAULT_CONFIG.get(category_key, True))
+    ):
         return False
 
     eff_title = str(title or "")
@@ -8805,7 +8851,16 @@ def flush_mobile_push_queue(timeout_s=2.0):
     return bool(_mobile_push_idle_event.wait(timeout=max(0.0, float(timeout_s or 0.0))))
 
 
-atexit.register(lambda: flush_mobile_push_queue(3.5))
+def _flush_mobile_push_on_atexit():
+    try:
+        if done_for_today and isinstance(_pending_done_today_push, dict):
+            _flush_pending_done_today_push_fallback(reason="app_exit")
+    except Exception:
+        pass
+    flush_mobile_push_queue(3.5)
+
+
+atexit.register(_flush_mobile_push_on_atexit)
 
 
 def send_mobile_push_test_sync(cfg_override=None):
@@ -8893,6 +8948,260 @@ def _maybe_dispatch_pending_flat_recap(
         dedup_key=f"flat_recap_{poll_epoch}_{round(float(pend.get('ts', 0.0)), 2)}",
         cooldown_s=5.0,
         cfg=cfg,
+    )
+
+
+def _format_done_today_push_payload(
+    seg_net_pnl=None,
+    seg_wins=0,
+    seg_losses=0,
+    s_key="",
+    today_str="",
+    committed=False,
+    fallback_reason="",
+):
+    """Formats the title and body for a voluntary `Done for Today` lock-in push,
+    incorporating any closed Re-Zero segments from `enforcer_daily_ledger.json`
+    so the reported Day Net matches the Daily Journal."""
+    commit_tail = (
+        "Committed — locked until Midnight ET (no early unlock)."
+        if committed
+        else "New trades auto-flattened until Midnight ET."
+    )
+    if seg_net_pnl is None:
+        lead = (
+            "Confirmed flat"
+            if fallback_reason == "no_hud_flattened"
+            else "Voluntary lockout active"
+        )
+        return (
+            MOBILE_PUSH_DONE_LOCKED_PREFIX,
+            f"{lead} | {commit_tail} Check HUD/Journal for settled Day Net.",
+        )
+
+    closed_off, closed_w, closed_l = 0.0, 0, 0
+    if s_key and not _is_demo_session_key(s_key):
+        try:
+            closed_off, closed_w, closed_l = get_today_unmerged_segments_summary(
+                s_key, today_str=today_str
+            )[:3]
+        except Exception:
+            closed_off, closed_w, closed_l = 0.0, 0, 0
+    day_net = _round_cents(float(closed_off) + float(seg_net_pnl))
+    tot_w = max(0, int(closed_w) + int(seg_wins or 0))
+    tot_l = max(0, int(closed_l) + int(seg_losses or 0))
+    seg_note = (
+        f" (current segment {format_dollar(seg_net_pnl)})"
+        if abs(float(closed_off)) >= 0.005
+        else ""
+    )
+    title = f"{MOBILE_PUSH_DONE_LOCKED_PREFIX} ({format_dollar(day_net)})"
+    body = f"Confirmed flat{seg_note} | W:{tot_w} L:{tot_l} | {commit_tail}"
+    return title, body
+
+
+def _flush_pending_done_today_push_fallback(reason="fallback", cfg=None):
+    """Flushes an unconsumed `_pending_done_today_push` without a dollar figure
+    whenever an epoch change, Re-Zero, early unlock, 45s offline timeout, or
+    app shutdown invalidates settled-poll waiting so the lock event never drops."""
+    global _pending_done_today_push
+    pend = _pending_done_today_push
+    if not isinstance(pend, dict):
+        return False
+    _pending_done_today_push = None
+    if bool(pend.get("is_demo", False)):
+        return False
+    c = (
+        cfg
+        if isinstance(cfg, dict)
+        else (pend.get("cfg_snap") if isinstance(pend.get("cfg_snap"), dict) else config)
+    )
+    committed_now = bool(pend.get("committed", False) or is_committed_for_today())
+    title, body = _format_done_today_push_payload(
+        seg_net_pnl=None,
+        committed=committed_now,
+        fallback_reason=reason,
+    )
+    ts_tok = str(pend.get("tok") or f"{time.monotonic():.3f}")
+    return enqueue_mobile_push(
+        "mobile_push_done_today",
+        title,
+        body,
+        prio_rank=2,
+        dedup_key=f"done_lock_{ts_tok}",
+        cooldown_s=1.0,
+        cfg=c,
+        real_origin_override=True,
+    )
+
+
+def _maybe_dispatch_pending_done_today_push(
+    is_flat_now,
+    poll_epoch,
+    s_key,
+    today_str,
+    seg_net_pnl_now,
+    was_poll_1_launch=False,
+    cfg=None,
+):
+    """Dispatches a queued live-HUD `Done for Today` confirmation once the
+    post-activation flat snapshot settles (`1` fresh flat poll if already flat
+    at entry, `2` fresh non-launch flat polls if an open trade was flattened)."""
+    global _pending_done_today_push
+    pend = _pending_done_today_push
+    if not isinstance(pend, dict):
+        return False
+    if bool(pend.get("is_demo", False)):
+        _pending_done_today_push = None
+        return False
+    if int(pend.get("epoch", -1)) != int(poll_epoch) or (
+        pend.get("s_key") and s_key and str(pend.get("s_key")) != str(s_key)
+    ):
+        return _flush_pending_done_today_push_fallback(reason="epoch_change", cfg=cfg)
+    if not bool(pend.get("worker_done", False)):
+        return False
+    now_m = time.monotonic()
+    armed_m = float(pend.get("mono", 0.0) or now_m)
+    if (now_m - armed_m) >= MOBILE_PUSH_DONE_FALLBACK_TIMEOUT_SEC:
+        return _flush_pending_done_today_push_fallback(reason="timeout", cfg=cfg)
+    if not done_for_today:
+        _pending_done_today_push = None
+        return False
+    if not is_flat_now:
+        pend["flat_polls_seen"] = 0
+        return False
+    if int(flat_desync_streak or 0) > 0:
+        return False
+
+    polls_needed = max(1, int(pend.get("polls_needed", 1) or 1))
+    if not was_poll_1_launch:
+        pend["flat_polls_seen"] = int(pend.get("flat_polls_seen", 0) or 0) + 1
+    elif polls_needed <= 1 and int(pend.get("flat_polls_seen", 0) or 0) == 0:
+        pend["flat_polls_seen"] = 1
+    if int(pend.get("flat_polls_seen", 0) or 0) < polls_needed:
+        return False
+
+    _pending_done_today_push = None
+    c = cfg if isinstance(cfg, dict) else config
+    committed_now = bool(pend.get("committed", False) or is_committed_for_today())
+    title, body = _format_done_today_push_payload(
+        seg_net_pnl=seg_net_pnl_now,
+        seg_wins=win_trades,
+        seg_losses=loss_trades,
+        s_key=s_key,
+        today_str=today_str,
+        committed=committed_now,
+    )
+    ts_tok = str(pend.get("tok") or f"{now_m:.3f}")
+    return enqueue_mobile_push(
+        "mobile_push_done_today",
+        title,
+        body,
+        prio_rank=2,
+        dedup_key=f"done_lock_{ts_tok}",
+        cooldown_s=1.0,
+        cfg=c,
+    )
+
+
+def _maybe_dispatch_pending_rth_handover_push(
+    poll_epoch,
+    s_key,
+    today_str,
+    poll_broker,
+    net_pnl_now,
+    terminate_pnl_lvl,
+    dist_to_term,
+    alarms_only_now,
+    open_flat_on_now,
+    lockdown_fired_now=False,
+    cfg=None,
+):
+    """Dispatches the optional Pre-Market -> 9:30 AM RTH rulebook handover push
+    on the first fresh, non-deferred RTH poll after a live Pre-Market session."""
+    global _pending_rth_handover_push
+    pend = _pending_rth_handover_push
+    if not isinstance(pend, dict):
+        return False
+    _pending_rth_handover_push = None
+    if (
+        int(pend.get("epoch", -1)) != int(poll_epoch)
+        or str(pend.get("today", "")) != str(today_str)
+        or (pend.get("s_key") and s_key and str(pend.get("s_key")) != str(s_key))
+    ):
+        return False
+    c = cfg if isinstance(cfg, dict) else config
+    push_rth_on = is_mobile_push_configured(c) and bool(
+        c.get("mobile_push_rth_handover", False)
+    )
+    if done_for_today:
+        if push_rth_on:
+            log_event(
+                "SESSION",
+                "9:30 AM RTH Handover push suppressed (Done for Today lockout already active).",
+            )
+        return False
+    if lockdown_fired_now:
+        if push_rth_on:
+            log_event(
+                "SESSION",
+                "9:30 AM RTH Handover push suppressed (URGENT RTH stop breach push fired on transition poll).",
+            )
+        return False
+    was_locked_pre = bool(pend.get("was_locked_pre", False))
+    if was_locked_pre and is_locked_down:
+        if push_rth_on:
+            log_event(
+                "SESSION",
+                "9:30 AM RTH Handover push suppressed (session remained continuously locked across boundary).",
+            )
+        return False
+    if not push_rth_on:
+        return False
+
+    now_et = get_eastern_now()
+    late_wake = now_et.time() >= dt_time(9, 36)
+    b_lbl = str(poll_broker or pend.get("broker") or "BROKER")
+    title = (
+        f"🔔 RTH Rulebook Now Active ({b_lbl})"
+        if late_wake
+        else f"🔔 9:30 AM RTH Handover ({b_lbl})"
+    )
+    new_stop = round(float(terminate_pnl_lvl), 2)
+    prev_stop = pend.get("prev_stop_pnl")
+    if prev_stop is not None and abs(new_stop - float(prev_stop)) >= 0.005:
+        stop_clause = (
+            f"Daily Stop: {format_dollar(float(prev_stop))} -> {format_dollar(new_stop)}"
+        )
+    else:
+        stop_clause = f"Daily Stop: {format_dollar(new_stop)} (unchanged)"
+
+    s_off = 0.0
+    if s_key and not _is_demo_session_key(s_key):
+        try:
+            s_off = float(
+                get_today_unmerged_segments_summary(s_key, today_str=today_str)[0]
+                or 0.0
+            )
+        except Exception:
+            s_off = 0.0
+    day_net = _round_cents(s_off + float(net_pnl_now))
+    tail = _format_mobile_flat_recap_tail(
+        alarms_only_now, new_stop, dist_to_term
+    )
+    open_tag = "ON" if open_flat_on_now else "OFF"
+    body = (
+        f"{stop_clause} | Day Net: {format_dollar(day_net)} | "
+        f"OpenStop={open_tag} | {tail}"
+    )
+    return enqueue_mobile_push(
+        "mobile_push_rth_handover",
+        title,
+        body,
+        prio_rank=2,
+        dedup_key=f"rth_handover_{today_str}_{s_key}",
+        cooldown_s=3600.0,
+        cfg=c,
     )
 
 
@@ -40205,13 +40514,49 @@ def activate_done_for_today(
        background thread (when trigger_flatten=True).
     3. Enables Post-Breach Force-Flatten lockout so any subsequent accidental
        or tilt trade is immediately auto-flattened."""
-    global done_for_today
+    global done_for_today, _pending_done_today_push
     if ui_button is None and mute_btn is not None:
         ui_button = mute_btn
+    hud_live_at_entry = _is_live_hud_running()
+    was_flat_at_entry = bool(current_is_flat)
+    target_adapter = adapter if adapter is not None else active_adapter
+    done_is_demo = (
+        is_demo_mode_active(target_adapter)
+        if target_adapter is not None
+        else is_demo_mode_active()
+    )
+    done_epoch = get_adapter_epoch()
+    done_today_str = get_today_str()
+    done_s_key = (
+        get_session_key(
+            getattr(target_adapter, "name", ""),
+            getattr(target_adapter, "account_id", ""),
+        )
+        if target_adapter is not None
+        else ""
+    )
+    done_committed = bool(is_committed_for_today())
+    done_tok = f"{time.monotonic():.3f}_{done_epoch}"
+    done_cfg_snap = dict(config)
+    baseline_valid_today = bool(
+        was_flat_at_entry
+        and start_equity is not None
+        and float(start_equity or 0.0) > 0.0
+        and last_flat_equity is not None
+        and float(last_flat_equity or 0.0) > 0.0
+        and (active_session_date in (None, "", done_today_str))
+    )
+    entry_seg_net = (
+        _round_cents(float(last_flat_equity) - float(start_equity))
+        if baseline_valid_today
+        else None
+    )
+    entry_wins = int(win_trades or 0)
+    entry_losses = int(loss_trades or 0)
+
     done_for_today = True
     _clear_launch_grace_state()
     save_session_state()
-    target_adapter = adapter if adapter is not None else active_adapter
     sync_active_session_to_ledger(
         adapter=target_adapter,
         discipline_updates={"done_for_today": True},
@@ -40232,6 +40577,41 @@ def activate_done_for_today(
         except Exception:
             pass
     if not trigger_flatten or target_adapter is None:
+        if not done_is_demo:
+            if hud_live_at_entry and target_adapter is not None:
+                _pending_done_today_push = {
+                    "tok": done_tok,
+                    "epoch": done_epoch,
+                    "s_key": done_s_key,
+                    "is_demo": False,
+                    "committed": bool(done_committed or is_committed_for_today()),
+                    "polls_needed": 1 if was_flat_at_entry else 2,
+                    "flat_polls_seen": 0,
+                    "worker_done": True,
+                    "mono": time.monotonic(),
+                    "cfg_snap": done_cfg_snap,
+                }
+                _wake_data_loop()
+            else:
+                t_dt0, b_dt0 = _format_done_today_push_payload(
+                    seg_net_pnl=entry_seg_net,
+                    seg_wins=entry_wins,
+                    seg_losses=entry_losses,
+                    s_key=done_s_key,
+                    today_str=done_today_str,
+                    committed=bool(done_committed or is_committed_for_today()),
+                    fallback_reason="" if entry_seg_net is not None else "no_hud",
+                )
+                enqueue_mobile_push(
+                    "mobile_push_done_today",
+                    t_dt0,
+                    b_dt0,
+                    prio_rank=2,
+                    dedup_key=f"done_lock_{done_tok}",
+                    cooldown_s=1.0,
+                    cfg=done_cfg_snap,
+                    real_origin_override=True,
+                )
         if callable(on_done_cb):
             try:
                 on_done_cb(True)
@@ -40247,6 +40627,37 @@ def activate_done_for_today(
             "FLATTEN",
             "Manual flatten sweep already in flight on active account — 'Done for Today' lockout armed without duplicate sweep.",
         )
+        if not done_is_demo:
+            if hud_live_at_entry:
+                _pending_done_today_push = {
+                    "tok": done_tok,
+                    "epoch": done_epoch,
+                    "s_key": done_s_key,
+                    "is_demo": False,
+                    "committed": bool(done_committed or is_committed_for_today()),
+                    "polls_needed": 2,
+                    "flat_polls_seen": 0,
+                    "worker_done": True,
+                    "mono": time.monotonic(),
+                    "cfg_snap": done_cfg_snap,
+                }
+                _wake_data_loop()
+            else:
+                t_dup, b_dup = _format_done_today_push_payload(
+                    seg_net_pnl=None,
+                    committed=bool(done_committed or is_committed_for_today()),
+                    fallback_reason="dup_same",
+                )
+                enqueue_mobile_push(
+                    "mobile_push_done_today",
+                    t_dup,
+                    b_dup,
+                    prio_rank=2,
+                    dedup_key=f"done_lock_{done_tok}",
+                    cooldown_s=1.0,
+                    cfg=done_cfg_snap,
+                    real_origin_override=True,
+                )
         if callable(on_done_cb):
             try:
                 on_done_cb(True)
@@ -40259,99 +40670,210 @@ def activate_done_for_today(
             f"'Done for Today' flatten sweep superseding prior in-flight sweep from {done_prev_b}.",
         )
 
+    pend_obj = None
+    if not done_is_demo:
+        pend_obj = {
+            "tok": done_tok,
+            "epoch": done_epoch,
+            "s_key": done_s_key,
+            "is_demo": False,
+            "hud_live": bool(hud_live_at_entry),
+            "committed": done_committed,
+            "polls_needed": 1 if was_flat_at_entry else 2,
+            "flat_polls_seen": 0,
+            "worker_done": False,
+            "mono": time.monotonic(),
+            "cfg_snap": done_cfg_snap,
+        }
+        _pending_done_today_push = pend_obj
+
     def _worker():
+        global _pending_done_today_push
         ok = True
         done_status = "FLAT"
+        why_off = "Options Auto-Flatten is OFF"
         try:
-            opt_armed = is_options_flatten_armed(config) and is_market_hours()
-            ok = bool(
-                flatten_equities(
-                    target_adapter,
-                    force_flatten=True,
-                    include_options=opt_armed,
-                    manual_panic=True,
+            try:
+                opt_armed = is_options_flatten_armed(config) and is_market_hours()
+                ok = bool(
+                    flatten_equities(
+                        target_adapter,
+                        force_flatten=True,
+                        include_options=opt_armed,
+                        manual_panic=True,
+                    )
                 )
-            )
-            if ok and not opt_armed:
-                opt_st, opt_list = _verify_post_flatten_unarmed_options(
-                    target_adapter
-                )
-                done_status = opt_st
-                if opt_st == "OPTIONS_OPEN":
-                    ok = False
-                    why_off = (
-                        "outside 9:30 AM – 4:00 PM ET RTH"
-                        if is_options_flatten_armed(config)
-                        else "Options Auto-Flatten is OFF"
+                if ok and not opt_armed:
+                    opt_st, opt_list = _verify_post_flatten_unarmed_options(
+                        target_adapter
                     )
-                    log_event(
-                        "WARN",
-                        f"Voluntary 'Done for Today' flattened equities, but open option contract(s) remain "
-                        f"{opt_list} ({why_off}) — close options manually!",
-                    )
-                    if ui_button is not None:
-                        trigger_alarm(
-                            "DONE FOR TODAY — CLOSE OPTIONS MANUALLY!",
-                            ui_button,
-                            "Voluntary Done for Today (Options Open)",
-                            force_repeat=True,
+                    done_status = opt_st
+                    if opt_st == "OPTIONS_OPEN":
+                        ok = False
+                        why_off = (
+                            "outside 9:30 AM – 4:00 PM ET RTH"
+                            if is_options_flatten_armed(config)
+                            else "Options Auto-Flatten is OFF"
                         )
-                    speak_async(
-                        "Done for today active. Equities flat. Warning: open option contracts remain and must be closed manually."
-                    )
-                elif opt_st == "OPTIONS_UNVERIFIED":
-                    ok = False
-                    log_event(
-                        "WARN",
-                        "Voluntary 'Done for Today' flattened equities, but option position status could not be verified — check broker manually!",
-                    )
-                    if ui_button is not None:
-                        trigger_alarm(
-                            "DONE FOR TODAY — VERIFY OPTIONS AT BROKER!",
-                            ui_button,
-                            "Voluntary Done for Today (Options Unverified)",
-                            force_repeat=True,
+                        log_event(
+                            "WARN",
+                            f"Voluntary 'Done for Today' flattened equities, but open option contract(s) remain "
+                            f"{opt_list} ({why_off}) — close options manually!",
                         )
-                    speak_async(
-                        "Done for today active. Equities flat. Option status unverified, please check broker manually."
+                        if ui_button is not None:
+                            trigger_alarm(
+                                "DONE FOR TODAY — CLOSE OPTIONS MANUALLY!",
+                                ui_button,
+                                "Voluntary Done for Today (Options Open)",
+                                force_repeat=True,
+                            )
+                        speak_async(
+                            "Done for today active. Equities flat. Warning: open option contracts remain and must be closed manually."
+                        )
+                    elif opt_st == "OPTIONS_UNVERIFIED":
+                        ok = False
+                        log_event(
+                            "WARN",
+                            "Voluntary 'Done for Today' flattened equities, but option position status could not be verified — check broker manually!",
+                        )
+                        if ui_button is not None:
+                            trigger_alarm(
+                                "DONE FOR TODAY — VERIFY OPTIONS AT BROKER!",
+                                ui_button,
+                                "Voluntary Done for Today (Options Unverified)",
+                                force_repeat=True,
+                            )
+                        speak_async(
+                            "Done for today active. Equities flat. Option status unverified, please check broker manually."
+                        )
+                elif not ok:
+                    done_status = "INCOMPLETE"
+                if ok and done_status == "FLAT":
+                    ref_d = (
+                        last_flat_equity
+                        if last_flat_equity is not None
+                        else start_equity
                     )
-            elif not ok:
+                    net_d = (
+                        round(float(ref_d) - float(start_equity), 2)
+                        if (ref_d is not None and start_equity is not None)
+                        else 0.0
+                    )
+                    if config.get("enable_upside_chime", True):
+                        play_upside_tier_chime()
+                    if net_d > 0.0:
+                        speak_async(
+                            "Session locked in green. Confirmed flat — nice work today."
+                        )
+                    else:
+                        speak_async(
+                            "Done for today active. Confirmed flat — capital protected until midnight."
+                        )
+                try:
+                    setattr(target_adapter, "_last_done_today_status", done_status)
+                except Exception:
+                    pass
+            except Exception as done_err:
+                log_event("ERROR", f"'Done for Today' flatten worker exception: {done_err}")
+                ok = False
                 done_status = "INCOMPLETE"
-            if ok and done_status == "FLAT":
-                ref_d = (
-                    last_flat_equity
-                    if last_flat_equity is not None
-                    else start_equity
-                )
-                net_d = (
-                    round(float(ref_d) - float(start_equity), 2)
-                    if (ref_d is not None and start_equity is not None)
-                    else 0.0
-                )
-                if config.get("enable_upside_chime", True):
-                    play_upside_tier_chime()
-                if net_d > 0.0:
-                    speak_async(
-                        "Session locked in green. Confirmed flat — nice work today."
-                    )
-                else:
-                    speak_async(
-                        "Done for today active. Confirmed flat — capital protected until midnight."
-                    )
-            try:
-                setattr(target_adapter, "_last_done_today_status", done_status)
-            except Exception:
-                pass
-        except Exception as done_err:
-            log_event("ERROR", f"'Done for Today' flatten worker exception: {done_err}")
-            ok = False
-            done_status = "INCOMPLETE"
-            try:
-                setattr(target_adapter, "_last_done_today_status", done_status)
-            except Exception:
-                pass
+                try:
+                    setattr(target_adapter, "_last_done_today_status", done_status)
+                except Exception:
+                    pass
+
+            if not done_is_demo:
+                try:
+                    if ok and done_status == "FLAT":
+                        if hud_live_at_entry:
+                            cur_p = _pending_done_today_push
+                            if cur_p is pend_obj and done_for_today:
+                                cur_p["committed"] = bool(
+                                    done_committed or is_committed_for_today()
+                                )
+                                cur_p["mono"] = time.monotonic()
+                                cur_p["worker_done"] = True
+                        elif _pending_done_today_push is pend_obj and done_for_today:
+                            _pending_done_today_push = None
+                            t_w, b_w = _format_done_today_push_payload(
+                                seg_net_pnl=entry_seg_net if was_flat_at_entry else None,
+                                seg_wins=entry_wins,
+                                seg_losses=entry_losses,
+                                s_key=done_s_key,
+                                today_str=done_today_str,
+                                committed=bool(
+                                    done_committed or is_committed_for_today()
+                                ),
+                                fallback_reason=(
+                                    ""
+                                    if (was_flat_at_entry and entry_seg_net is not None)
+                                    else "no_hud_flattened"
+                                ),
+                            )
+                            enqueue_mobile_push(
+                                "mobile_push_done_today",
+                                t_w,
+                                b_w,
+                                prio_rank=2,
+                                dedup_key=f"done_lock_{done_tok}",
+                                cooldown_s=1.0,
+                                cfg=done_cfg_snap,
+                                real_origin_override=True,
+                            )
+                    elif done_status in ("OPTIONS_OPEN", "OPTIONS_UNVERIFIED"):
+                        if _pending_done_today_push is pend_obj:
+                            _pending_done_today_push = None
+                        urg_cat = (
+                            "mobile_push_stops"
+                            if bool(done_cfg_snap.get("mobile_push_stops", True))
+                            else "mobile_push_done_today"
+                        )
+                        if done_status == "OPTIONS_OPEN":
+                            enqueue_mobile_push(
+                                urg_cat,
+                                MOBILE_PUSH_DONE_URGENT_OPT_PREFIX,
+                                f"Equities flat, but open option contract(s) remain ({why_off}) — close options manually!",
+                                prio_rank=0,
+                                dedup_key=f"done_opt_open_{done_tok}",
+                                cooldown_s=2.0,
+                                cfg=done_cfg_snap,
+                                real_origin_override=True,
+                            )
+                        else:
+                            enqueue_mobile_push(
+                                urg_cat,
+                                MOBILE_PUSH_DONE_URGENT_VERIFY_PREFIX,
+                                "Done for Today lockout active, but option position status could not be verified — check broker manually!",
+                                prio_rank=0,
+                                dedup_key=f"done_opt_unv_{done_tok}",
+                                cooldown_s=2.0,
+                                cfg=done_cfg_snap,
+                                real_origin_override=True,
+                            )
+                    else:
+                        if _pending_done_today_push is pend_obj:
+                            _pending_done_today_push = None
+                        urg_cat_inc = (
+                            "mobile_push_stops"
+                            if bool(done_cfg_snap.get("mobile_push_stops", True))
+                            else "mobile_push_done_today"
+                        )
+                        enqueue_mobile_push(
+                            urg_cat_inc,
+                            MOBILE_PUSH_DONE_URGENT_VERIFY_PREFIX,
+                            "Done for Today lockout active, but flatten verification was incomplete — check positions at broker immediately!",
+                            prio_rank=0,
+                            dedup_key=f"done_inc_{done_tok}",
+                            cooldown_s=2.0,
+                            cfg=done_cfg_snap,
+                            real_origin_override=True,
+                        )
+                except Exception:
+                    pass
         finally:
             _release_manual_flatten_slot(done_flt_tok)
+            if hud_live_at_entry:
+                _wake_data_loop()
         if callable(on_done_cb):
             try:
                 on_done_cb(ok)
@@ -40362,11 +40884,29 @@ def activate_done_for_today(
         try:
             threading.Thread(target=_worker, daemon=True).start()
         except Exception as th_done_exc:
+            if _pending_done_today_push is pend_obj:
+                _pending_done_today_push = None
             _release_manual_flatten_slot(done_flt_tok)
             log_event(
                 "ERROR",
                 f"Failed to start 'Done for Today' flatten thread: {th_done_exc}",
             )
+            if not done_is_demo:
+                urg_cat_th = (
+                    "mobile_push_stops"
+                    if bool(done_cfg_snap.get("mobile_push_stops", True))
+                    else "mobile_push_done_today"
+                )
+                enqueue_mobile_push(
+                    urg_cat_th,
+                    MOBILE_PUSH_DONE_URGENT_VERIFY_PREFIX,
+                    "Done for Today lockout active, but background flatten thread failed to start — check positions at broker immediately!",
+                    prio_rank=0,
+                    dedup_key=f"done_th_err_{done_tok}",
+                    cooldown_s=2.0,
+                    cfg=done_cfg_snap,
+                    real_origin_override=True,
+                )
             if callable(on_done_cb):
                 try:
                     on_done_cb(False)
@@ -40380,7 +40920,7 @@ def activate_done_for_today(
 def unlock_done_for_today(ui_button=None, parent_win=None, mute_btn=None, **_ignored):
     """Disarms the voluntary 'Done for Today' state if and only if
     'Commit Rulebook for Today' is NOT active."""
-    global done_for_today, pending_halt_breach
+    global done_for_today, pending_halt_breach, _pending_done_today_push
     if ui_button is None and mute_btn is not None:
         ui_button = mute_btn
     if is_committed_for_today():
@@ -40389,6 +40929,14 @@ def unlock_done_for_today(ui_button=None, parent_win=None, mute_btn=None, **_ign
             "Blocked attempt to unlock 'Done for Today' while 'Commit Rulebook for Today' is active.",
         )
         return False
+    was_done_before_ulk = bool(
+        done_for_today or isinstance(_pending_done_today_push, dict)
+    )
+    if isinstance(_pending_done_today_push, dict):
+        try:
+            _flush_pending_done_today_push_fallback(reason="before_unlock")
+        except Exception:
+            _pending_done_today_push = None
     done_for_today = False
     if (
         isinstance(pending_halt_breach, dict)
@@ -40400,6 +40948,15 @@ def unlock_done_for_today(ui_button=None, parent_win=None, mute_btn=None, **_ign
         "GUARDRAIL",
         "User manually unlocked 'Done for Today' session lockout in Settings.",
     )
+    if was_done_before_ulk:
+        enqueue_mobile_push(
+            "mobile_push_done_today",
+            MOBILE_PUSH_DONE_UNLOCKED_PREFIX,
+            "Voluntary session lock-in was manually unlocked in Settings — standard risk guardrails resumed.",
+            prio_rank=2,
+            dedup_key=f"done_unlock_{time.monotonic():.3f}",
+            cooldown_s=1.0,
+        )
     try:
         _sync_hud_breach_banner()
     except Exception:
@@ -48169,6 +48726,7 @@ def _apply_pending_baseline_revert(
     global pending_baseline_revert, pending_baseline_revert_done_today
     global _off_session_pending_boundary, _reconstructed_window_peak_eq
     global seg_flat_realized_high_pnl, _pending_seg_flat_high_cand, _pre_rezero_seg_snap
+    global _pm_last_fresh, _pending_done_today_push
 
     req_s_key = pending_baseline_revert
     req_done_today = bool(pending_baseline_revert_done_today)
@@ -48389,12 +48947,34 @@ def _apply_pending_baseline_revert(
     first_poll_of_launch = True
     _reset_open_wave_state(cold_launch=True)
     _off_session_pending_boundary = None
+    if is_rth() or is_after_hours():
+        _pm_last_fresh = None
+    was_done_before_rev = bool(done_for_today)
     if req_done_today:
         done_for_today = True
 
     mark_reverted_segments_in_ledger(
         live_s_key, today_now, arch.get("covered_seg_ids")
     )
+    if (
+        req_done_today
+        and not was_done_before_rev
+        and not is_demo_mode_active(poll_ad)
+        and _pending_done_today_push is None
+    ):
+        _pending_done_today_push = {
+            "tok": f"{time.monotonic():.3f}_{poll_epoch}",
+            "epoch": poll_epoch,
+            "s_key": live_s_key,
+            "is_demo": False,
+            "hud_live": True,
+            "committed": bool(is_committed_for_today()),
+            "polls_needed": 1,
+            "flat_polls_seen": 0,
+            "worker_done": True,
+            "mono": time.monotonic(),
+            "cfg_snap": dict(config),
+        }
     _load_pnl_curve_for_session(live_s_key, today_now, merged["pnl_curve"])
     hwm_profit = round(max_equity - start_equity, 2)
     current_upside_tier = compute_upside_tier(is_rth(), hwm_profit, config)
@@ -49032,6 +49612,8 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
     global _reconciled_through_epoch, _reconciled_order_qty, _off_session_peak_reconstructed
     global _reconstructed_window_peak_eq
     global _last_live_hud_snapshot, _pending_flat_recap
+    global _pending_done_today_push, _pending_rth_handover_push
+    global _pm_last_fresh, _rth_handover_latched
     global _manual_flatten_pause_warned
     global active_seg_id, seg_flat_realized_high_pnl, _pending_seg_flat_high_cand
     global net_at_rth_open, net_at_rth_close, pending_weekly_carry_entry, _pre_rezero_seg_snap
@@ -49064,6 +49646,19 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
         poll_iter_t0 = time.monotonic()
         was_poll_1_launch = bool(first_poll_of_launch)
         acct_fetch_ms = 0.0
+        if isinstance(_pending_done_today_push, dict):
+            try:
+                if bool(_pending_done_today_push.get("worker_done", False)):
+                    _dt_age = poll_iter_t0 - float(
+                        _pending_done_today_push.get("mono", 0.0) or poll_iter_t0
+                    )
+                    if _dt_age >= MOBILE_PUSH_DONE_FALLBACK_TIMEOUT_SEC:
+                        if done_for_today:
+                            _flush_pending_done_today_push_fallback(reason="timeout")
+                        else:
+                            _pending_done_today_push = None
+            except Exception:
+                pass
         try:
             try:
                 poll_sec = min(
@@ -49304,6 +49899,10 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     triggered_alarms.clear()
                     _deferred_alarms.clear()
                     _pending_flat_recap = None
+                    _pending_done_today_push = None
+                    _pending_rth_handover_push = None
+                    _pm_last_fresh = None
+                    _rth_handover_latched = None
                     _deferred_breach_carry = {
                         "epoch": -1,
                         "floor": False,
@@ -49726,6 +50325,16 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     triggered_alarms.clear()
                     _deferred_alarms.clear()
                     _pending_flat_recap = None
+                    if isinstance(_pending_done_today_push, dict):
+                        if done_for_today:
+                            try:
+                                _flush_pending_done_today_push_fallback(reason="reanchor")
+                            except Exception:
+                                _pending_done_today_push = None
+                        else:
+                            _pending_done_today_push = None
+                    _pending_rth_handover_push = None
+                    _pm_last_fresh = None
                     _deferred_breach_carry = {
                         "epoch": -1,
                         "floor": False,
@@ -49901,9 +50510,40 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
 
                 reset_925 = config.get("reset_at_925", True)
                 if is_rth() and not has_reset_at_open:
+                    s_k_930 = get_session_key(poll_ad.name, poll_ad.account_id)
+                    was_locked_pre_930 = bool(is_locked_down)
+                    if (
+                        not is_demo_mode_active(poll_ad)
+                        and is_quit_check_window_open()
+                        and isinstance(_pm_last_fresh, dict)
+                        and _pm_last_fresh.get("today") == today_now
+                        and _pm_last_fresh.get("s_key") == s_k_930
+                        and _rth_handover_latched != (today_now, s_k_930)
+                    ):
+                        prev_pm_stop_930 = _pm_last_fresh.get("stop_pnl")
+                        if prev_pm_stop_930 is None:
+                            try:
+                                prev_pm_stop_930 = describe_active_floor(
+                                    config,
+                                    rth_mode=False,
+                                    start_eq=start_equity,
+                                    hwm_eq=max_equity,
+                                    s_key=s_k_930,
+                                )[1]
+                            except Exception:
+                                prev_pm_stop_930 = None
+                        _rth_handover_latched = (today_now, s_k_930)
+                        _pm_last_fresh = None
+                        _pending_rth_handover_push = {
+                            "epoch": poll_epoch,
+                            "today": today_now,
+                            "s_key": s_k_930,
+                            "broker": poll_broker,
+                            "prev_stop_pnl": prev_pm_stop_930,
+                            "was_locked_pre": was_locked_pre_930,
+                        }
                     has_reset_at_open = True
                     first_poll_of_launch = True
-                    s_k_930 = get_session_key(poll_ad.name, poll_ad.account_id)
                     t_off_930 = (
                         get_today_unmerged_segments_summary(
                             s_k_930, today_str=today_now
@@ -51140,6 +51780,12 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     )
 
                 was_ld_before_dec = bool(is_locked_down)
+                _pre_dec_lk_seq = int(_lockdown_latch_seq)
+                _pre_dec_hb_type = (
+                    pending_halt_breach.get("type")
+                    if isinstance(pending_halt_breach, dict)
+                    else None
+                )
                 dec = evaluate_stop_decisions(
                     current_eq=current_eq,
                     pos_details=pos_details,
@@ -51196,6 +51842,14 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         )
 
                 lockdown_fired_this_poll = False
+                _urgent_breach_push_fired_this_poll = bool(
+                    int(_lockdown_latch_seq) != _pre_dec_lk_seq
+                    or (
+                        _pre_dec_hb_type != "DAILY"
+                        and isinstance(pending_halt_breach, dict)
+                        and pending_halt_breach.get("type") == "DAILY"
+                    )
+                )
                 for act in dec["actions"]:
                     if not _poll_still_valid():
                         break
@@ -51316,6 +51970,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         if pending_halt_breach is None and not is_locked_down:
                             if act.get("daily_actions_armed", True) or alarms_only:
                                 lockdown_fired_this_poll = True
+                            _urgent_breach_push_fired_this_poll = True
                             _commit_act_seeds(act)
                             pp_sfx = (
                                 f", PrevPoll(Open={format_dollar(_prev_poll_diag['open'])}, "
@@ -51594,6 +52249,38 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         alarms_only_now=alarms_only,
                         cfg=config,
                     )
+                    _disp_s_key = get_session_key(poll_broker, poll_acct)
+                    try:
+                        _maybe_dispatch_pending_done_today_push(
+                            is_flat_now=is_flat,
+                            poll_epoch=poll_epoch,
+                            s_key=_disp_s_key,
+                            today_str=today_now,
+                            seg_net_pnl_now=net_pnl,
+                            was_poll_1_launch=was_poll_1_launch,
+                            cfg=config,
+                        )
+                    except Exception:
+                        pass
+                    try:
+                        _maybe_dispatch_pending_rth_handover_push(
+                            poll_epoch=poll_epoch,
+                            s_key=_disp_s_key,
+                            today_str=today_now,
+                            poll_broker=poll_broker,
+                            net_pnl_now=net_pnl,
+                            terminate_pnl_lvl=terminate_pnl_level,
+                            dist_to_term=distance_to_terminate,
+                            alarms_only_now=alarms_only,
+                            open_flat_on_now=open_flat_on,
+                            lockdown_fired_now=bool(
+                                lockdown_fired_this_poll
+                                or _urgent_breach_push_fired_this_poll
+                            ),
+                            cfg=config,
+                        )
+                    except Exception:
+                        pass
 
                 hud_breach_active = bool(
                     is_locked_down or breach_visual_sim_active
@@ -51641,6 +52328,18 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         "open_pnl": round(float(open_pnl), 2),
                     }
                     _record_fresh_hud_poll(poll_ad, poll_sec, poll_epoch)
+                    if (
+                        not has_reset_at_open
+                        and not is_rth()
+                        and not is_after_hours()
+                        and not is_demo_mode_active(poll_ad)
+                    ):
+                        _pm_last_fresh = {
+                            "today": today_now,
+                            "s_key": get_session_key(poll_broker, poll_acct),
+                            "epoch": poll_epoch,
+                            "stop_pnl": round(float(terminate_pnl_level), 2),
+                        }
                     if was_poll_1_launch and not first_poll_of_launch:
                         total_p1_ms = (time.monotonic() - poll_iter_t0) * 1000.0
                         log_event(
@@ -72107,7 +72806,9 @@ def show_preflight_window(
             var_m_flat = tk.BooleanVar(value=bool(config.get("mobile_push_flat_recap", True)))
             var_m_warn = tk.BooleanVar(value=bool(config.get("mobile_push_warnings", True)))
             var_m_conn = tk.BooleanVar(value=bool(config.get("mobile_push_connection", True)))
+            var_m_done = tk.BooleanVar(value=bool(config.get("mobile_push_done_today", False)))
             var_m_arm = tk.BooleanVar(value=bool(config.get("mobile_push_armed_checkin", False)))
+            var_m_rth = tk.BooleanVar(value=bool(config.get("mobile_push_rth_handover", False)))
             var_m_priv = tk.BooleanVar(value=bool(config.get("mobile_push_hide_details", False)))
 
             m_card = tk.Frame(
@@ -72388,7 +73089,9 @@ def show_preflight_window(
                 (var_m_flat, "Trade Closed Flat Recap (Realized PnL, Day Net & Remaining Room to Stop)"),
                 (var_m_warn, "Warning Sirens (Warn 1 / Warn 2) & Upside Profit Ratchets"),
                 (var_m_conn, "Broker Connection Lost / Reconnected Alerts"),
+                (var_m_done, "Voluntary 'Done for Today' Session Lock-In (& Unlock) Alerts"),
                 (var_m_arm, "Session Armed Check-In Once at HUD Launch (Proof of Life)"),
+                (var_m_rth, "9:30 AM Market-Open RTH Rulebook Handover (Updated RTH Stop)"),
                 (var_m_priv, "Privacy Push Text (Hide Tickers & $ Amounts on Lock Screen)"),
             ):
                 make_glass_checkbutton(
@@ -72448,7 +73151,9 @@ def show_preflight_window(
                 d_cfg["mobile_push_flat_recap"] = bool(var_m_flat.get())
                 d_cfg["mobile_push_warnings"] = bool(var_m_warn.get())
                 d_cfg["mobile_push_connection"] = bool(var_m_conn.get())
+                d_cfg["mobile_push_done_today"] = bool(var_m_done.get())
                 d_cfg["mobile_push_armed_checkin"] = bool(var_m_arm.get())
+                d_cfg["mobile_push_rth_handover"] = bool(var_m_rth.get())
                 d_cfg["mobile_push_hide_details"] = bool(var_m_priv.get())
                 return d_cfg
 
@@ -72516,7 +73221,9 @@ def show_preflight_window(
                     "mobile_push_warnings",
                     "mobile_push_flat_recap",
                     "mobile_push_connection",
+                    "mobile_push_done_today",
                     "mobile_push_armed_checkin",
+                    "mobile_push_rth_handover",
                     "mobile_push_hide_details",
                 ):
                     config[mk] = draft[mk]
@@ -72600,8 +73307,9 @@ def show_preflight_window(
             btn_mobile_push,
             "1-Way Mobile Push Alerts (Optional — OFF by default):\n"
             "• Receive push notifications on your phone via ntfy (free, zero signup) or Pushover.\n"
-            "• Sends event alerts only (Stops/Flattens, Urgent Manual-Exit notices, Trade-Closed-Flat recaps\n"
-            "  with remaining room to Daily Stop, Warnings, and Disconnects) with zero account balances.\n"
+            "• Sends event alerts only (Stops/Flattens, Urgent Manual-Exit notices, Trade-Closed-Flat recaps,\n"
+            "  Voluntary 'Done for Today' lock-ins, 9:30 AM RTH rulebook handovers, Warnings, and Disconnects)\n"
+            "  with zero account balances.\n"
             "• Editable anytime and preserved separately from Risk Presets.",
         )
 
@@ -82612,6 +83320,8 @@ def reset_demo_sandbox_state(on_done=None):
     global current_upside_tier, _cooldown_seq_id
     global daily_breach_settings_prompted
     global active_seg_id, seg_flat_realized_high_pnl, net_at_rth_open, net_at_rth_close
+    global _pending_done_today_push, _pending_rth_handover_push
+    global _pm_last_fresh, _rth_handover_latched
 
     if not isinstance(active_adapter, DemoBrokerAdapter):
         return False
@@ -82619,6 +83329,10 @@ def reset_demo_sandbox_state(on_done=None):
         if not isinstance(active_adapter, DemoBrokerAdapter):
             return False
         ad = active_adapter
+        _pending_done_today_push = None
+        _pending_rth_handover_push = None
+        _pm_last_fresh = None
+        _rth_handover_latched = None
         _bump_adapter_epoch()
         _cooldown_seq_id += 1
         ad.sim_reset_account(25000.0)
@@ -83461,8 +84175,14 @@ def open_demo_simulator_pad(parent_win=None, from_user_click=False):
         global current_is_flat, prev_pos_snapshot, _active_penalty_box_overlay
         global flat_desync_streak, in_trade_desync_streak, pending_scale_out_tol
         global first_poll_of_launch, current_upside_tier, _cooldown_seq_id
+        global _pending_done_today_push, _pending_rth_handover_push
+        global _pm_last_fresh, _rth_handover_latched
 
         with _in_flight_poll_lock:
+            _pending_done_today_push = None
+            _pending_rth_handover_push = None
+            _pm_last_fresh = None
+            _rth_handover_latched = None
             _bump_adapter_epoch()
             _cooldown_seq_id += 1
             ov_ref = _active_penalty_box_overlay
@@ -84372,6 +85092,11 @@ def start_gui():
         _flush_session_and_ledger_on_exit()
         alarm_active = False
         log_event("SESSION", "User closed Enforcer via HUD X button.")
+        if done_for_today and isinstance(_pending_done_today_push, dict):
+            try:
+                _flush_pending_done_today_push_fallback(reason="app_exit")
+            except Exception:
+                pass
         flush_mobile_push_queue(timeout_s=1.5)
         root.destroy()
         sys.exit(0)
