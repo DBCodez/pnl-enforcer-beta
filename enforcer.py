@@ -5,7 +5,7 @@ Not financial advice; no guarantee of loss prevention; not affiliated with Schwa
 See LICENSE.txt for full terms, limitation of liability, and indemnification.
 """
 
-APP_VERSION = "0.9.106"
+APP_VERSION = "0.9.107"
 
 import os
 import io
@@ -5926,8 +5926,20 @@ _pending_closed_open_wave = None
 _last_unacted_closed_wave = None
 _last_acted_wave_close_ts = 0.0
 _wave_cold_launch_pending = True
+# Strict leaf lock: NEVER acquire `_in_flight_poll_lock`, adapter `_cache_lock`,
+# or perform network/disk I/O (including `log_event`) while holding this lock.
+_intra_flatten_wave_lock = threading.Lock()
+_pending_intra_flatten_waves = {}  # (epoch, s_key) -> {tag: entry}
+_intra_flatten_flat_hold = {}      # (epoch, s_key) -> {"raw_realized": float, "ts": float}
 ignored_positions = {}
 active_adapter = None
+
+
+def _to_pos_details_tag(sym, is_opt=False):
+    s = str(sym or "").strip()
+    if not s:
+        return ""
+    return f"{s} (OPT)" if (is_opt and not s.endswith(" (OPT)")) else s
 
 
 def _reset_open_wave_state(cold_launch=True):
@@ -5944,6 +5956,10 @@ def _reset_open_wave_state(cold_launch=True):
     _last_unacted_closed_wave = None
     _last_acted_wave_close_ts = 0.0
     _wave_cold_launch_pending = bool(cold_launch)
+    if cold_launch:
+        with _intra_flatten_wave_lock:
+            _pending_intra_flatten_waves.clear()
+            _intra_flatten_flat_hold.clear()
 
 
 def mark_uncloseable_fractional_sym(account_id, symbol, qty=None):
@@ -18767,6 +18783,7 @@ class SchwabAdapter:
         self._last_bucket_residual_log_ts = 0.0
         self._last_open_eq = {}
         self._last_open_opt = {}
+        self._last_open_unit_price = {}
         self._last_intraday_cash_flow = {}
         self._cf_unwrap_state = {}
         self._last_snapshot_epoch = {}
@@ -18888,6 +18905,8 @@ class SchwabAdapter:
             self._cancel_memo_last_attempt_ts = {}
         if not isinstance(getattr(self, "_cancel_memo_last_reason", None), dict):
             self._cancel_memo_last_reason = {}
+        if not isinstance(getattr(self, "_last_open_unit_price", None), dict):
+            self._last_open_unit_price = {}
 
     def invalidate_cached_snapshots(self):
         self._ensure_orders_cache_infra()
@@ -20239,6 +20258,7 @@ class SchwabAdapter:
 
         cancelled_any = False
         preserved_any = False
+        attempted_any = False
         cancelled_oco_groups = set()
         for order, oco_gid in candidates:
             status = str(order.get("status") or "").upper()
@@ -20383,11 +20403,13 @@ class SchwabAdapter:
                 )
                 continue
 
+            attempted_any = True
             log_event(
                 "FLATTEN",
                 f"Canceling Schwab order ID: {masked_oid} ({status})"
             )
             cancel_ok = False
+            c_code = None
             try:
                 c_resp = cl.cancel_order(order_id, acct_id)
                 c_code = getattr(c_resp, "status_code", None)
@@ -20433,6 +20455,12 @@ class SchwabAdapter:
                             "FLATTEN",
                             f"Schwab order {masked_oid} already cascade-canceled via OCO sibling.",
                         )
+                if not cancel_ok:
+                    log_event(
+                        "WARN",
+                        f"Schwab cancel_order {masked_oid} returned non-2xx (HTTP {c_code}, status={status}); "
+                        f"order may still be working or already filled.",
+                    )
             except Exception as ce:
                 log_event(
                     "ERROR",
@@ -20459,7 +20487,7 @@ class SchwabAdapter:
                     )
         if cancelled_any:
             time.sleep(0.2)
-        elif not preserved_any:
+        elif not preserved_any and not attempted_any:
             log_event("FLATTEN", "No working orders found to cancel.")
         return cancelled_any
 
@@ -21519,6 +21547,32 @@ class SchwabAdapter:
         except Exception:
             return None
 
+    @staticmethod
+    def _extract_schwab_pos_unit_price(pos, qty, is_opt=False):
+        try:
+            q_abs = abs(float(qty or 0.0))
+        except Exception:
+            q_abs = 0.0
+        mult = 100.0 if is_opt else 1.0
+        unit_px = 0.0
+        if q_abs > 1e-9:
+            try:
+                mv = abs(float(pos.get("marketValue") or 0.0))
+                if mv > 0.0:
+                    unit_px = mv / (q_abs * mult)
+            except Exception:
+                unit_px = 0.0
+        if unit_px <= 0.0:
+            for fld in ("averageLongPrice", "averageShortPrice", "averagePrice"):
+                try:
+                    v = abs(float(pos.get(fld) or 0.0))
+                    if v > 0.0:
+                        unit_px = v
+                        break
+                except Exception:
+                    continue
+        return round(unit_px, 4) if unit_px > 0.0 else 0.0
+
     def get_open_equity_positions(
         self,
         allow_stale_cache=True,
@@ -21594,6 +21648,7 @@ class SchwabAdapter:
             if resp.status_code == 200:
                 open_eq = []
                 open_opt = []
+                unit_prices = {}
                 sec_acc = resp.json().get("securitiesAccount", {})
                 for pos in sec_acc.get("positions", []):
                     inst = pos.get("instrument", {})
@@ -21610,10 +21665,24 @@ class SchwabAdapter:
                             self.account_id, sym, qty
                         ):
                             open_eq.append((sym, qty))
+                            upx = self._extract_schwab_pos_unit_price(
+                                pos, qty, is_opt=False
+                            )
+                            if upx > 0.0 and sym:
+                                unit_prices[
+                                    (self.account_id, _to_pos_details_tag(sym, is_opt=False))
+                                ] = upx
                         elif a_type == "OPTION" and not is_position_ignored(
                             sym, is_opt=True
                         ):
                             open_opt.append((sym, qty))
+                            upx = self._extract_schwab_pos_unit_price(
+                                pos, qty, is_opt=True
+                            )
+                            if upx > 0.0 and sym:
+                                unit_prices[
+                                    (self.account_id, _to_pos_details_tag(sym, is_opt=True))
+                                ] = upx
                 open_opt.sort(
                     key=lambda item: (0 if item[1] < 0 else 1, str(item[0]))
                 )
@@ -21627,6 +21696,10 @@ class SchwabAdapter:
                     if self._snapshot_gen == snap_gen_at_start:
                         self._last_open_eq[self.account_id] = (now_t, list(open_eq))
                         self._last_open_opt[self.account_id] = (now_t, list(open_opt))
+                        if unit_prices:
+                            if not isinstance(getattr(self, "_last_open_unit_price", None), dict):
+                                self._last_open_unit_price = {}
+                            self._last_open_unit_price.update(unit_prices)
                 return open_eq
             if resp.status_code == 429:
                 self._record_schwab_429_backoff()
@@ -21743,6 +21816,7 @@ class SchwabAdapter:
             if resp.status_code == 200:
                 open_eq = []
                 open_opt = []
+                unit_prices = {}
                 sec_acc = resp.json().get("securitiesAccount", {})
                 for pos in sec_acc.get("positions", []):
                     inst = pos.get("instrument", {})
@@ -21759,10 +21833,24 @@ class SchwabAdapter:
                             self.account_id, sym, qty
                         ):
                             open_eq.append((sym, qty))
+                            upx = self._extract_schwab_pos_unit_price(
+                                pos, qty, is_opt=False
+                            )
+                            if upx > 0.0 and sym:
+                                unit_prices[
+                                    (self.account_id, _to_pos_details_tag(sym, is_opt=False))
+                                ] = upx
                         elif a_type == "OPTION" and not is_position_ignored(
                             sym, is_opt=True
                         ):
                             open_opt.append((inst["symbol"], qty))
+                            upx = self._extract_schwab_pos_unit_price(
+                                pos, qty, is_opt=True
+                            )
+                            if upx > 0.0 and sym:
+                                unit_prices[
+                                    (self.account_id, _to_pos_details_tag(sym, is_opt=True))
+                                ] = upx
                 open_opt.sort(
                     key=lambda item: (0 if item[1] < 0 else 1, str(item[0]))
                 )
@@ -21776,6 +21864,10 @@ class SchwabAdapter:
                     if self._snapshot_gen == snap_gen_at_start:
                         self._last_open_eq[self.account_id] = (now_t, list(open_eq))
                         self._last_open_opt[self.account_id] = (now_t, list(open_opt))
+                        if unit_prices:
+                            if not isinstance(getattr(self, "_last_open_unit_price", None), dict):
+                                self._last_open_unit_price = {}
+                            self._last_open_unit_price.update(unit_prices)
                 return open_opt
             if resp.status_code == 429:
                 self._record_schwab_429_backoff()
@@ -27046,6 +27138,42 @@ class WebullAdapter:
         else:
             display_sym = raw_sym or "UNKNOWN_OPT"
 
+        def _opt_pos_float(*vals):
+            for v in vals:
+                if v is None or v == "":
+                    continue
+                try:
+                    fv = abs(float(v))
+                    if fv > 0.0:
+                        return fv
+                except Exception:
+                    continue
+            return 0.0
+
+        unit_price = _opt_pos_float(
+            p.get("last_price"),
+            leg0.get("last_price"),
+            p.get("market_price"),
+            leg0.get("market_price"),
+        )
+        if unit_price <= 0.0 and abs(qty) > 1e-9:
+            mv_opt = _opt_pos_float(
+                p.get("market_value"),
+                leg0.get("market_value"),
+            )
+            if mv_opt > 0.0:
+                unit_price = mv_opt / (abs(qty) * 100.0)
+        if unit_price <= 0.0:
+            unit_price = _opt_pos_float(
+                p.get("cost_price"),
+                leg0.get("cost_price"),
+                p.get("avg_price"),
+                leg0.get("avg_price"),
+                p.get("average_price"),
+                leg0.get("average_price"),
+            )
+        unit_price = round(unit_price, 4) if unit_price > 0.0 else 0.0
+
         return {
             "display_sym": display_sym,
             "qty": qty,
@@ -27055,6 +27183,7 @@ class WebullAdapter:
             "strike_price": strike_str,
             "instrument_id": inst_id,
             "raw_symbol": raw_sym,
+            "unit_price": unit_price,
         }
 
     def get_open_equity_positions(
@@ -37505,6 +37634,7 @@ def flatten_equities(
     include_options=None,
     status_cb=None,
     manual_panic=False,
+    wave_acted_origin=False,
 ):
     """Cancels working orders, submits RTH Market or EXT Limit liquidations
     for EQUITIES (and RTH Market liquidations for OPTIONS when the BETA Options
@@ -37541,6 +37671,39 @@ def flatten_equities(
         return str([(x[0], x[1]) for x in opt_list])
 
     _unconfirmed_zero_stale_syms = set()
+    wave_key = None
+    wave_acct = ""
+    wave_touched_tags = set()
+
+    def _mark_intra_flatten_tags_closed(tags):
+        if wave_key is None or not tags:
+            return
+        fail_set = set(
+            getattr(adapter, "last_cancel_failed_syms", None) or set()
+        )
+        unconf_set = set(_unconfirmed_zero_stale_syms)
+        with _intra_flatten_wave_lock:
+            bucket = _pending_intra_flatten_waves.get(wave_key)
+            if not bucket:
+                return
+            for tag in tags:
+                ent = bucket.get(tag)
+                if not ent or ent.get("consumed"):
+                    continue
+                ent["closed"] = True
+                raw_sym = str(ent.get("raw_symbol") or "")
+                sym_failed = bool(
+                    (raw_sym and raw_sym in fail_set)
+                    or (tag in fail_set)
+                    or (raw_sym and raw_sym in unconf_set)
+                    or (tag in unconf_set)
+                )
+                if ent.get("accepted_submit"):
+                    ent["acted"] = True
+                elif ent.get("preserved_working") and not sym_failed:
+                    ent["acted"] = True
+                if sym_failed:
+                    ent["preserved_working"] = False
 
     def _mark_flatten_flat(save_paired_opts=True):
         if _unconfirmed_zero_stale_syms:
@@ -37598,6 +37761,7 @@ def flatten_equities(
                 pass
             if hasattr(adapter, "invalidate_cached_snapshots"):
                 adapter.invalidate_cached_snapshots()
+        _mark_intra_flatten_tags_closed(list(wave_touched_tags))
         return True
 
     with _flatten_exec_lock:
@@ -37614,6 +37778,15 @@ def flatten_equities(
             except Exception:
                 pass
             flatten_wave_start_ts = time.time()
+            wave_epoch = get_adapter_epoch()
+            wave_broker = str(getattr(adapter, "name", "") or "").upper()
+            wave_acct = str(getattr(adapter, "account_id", "") or "")
+            wave_s_key = (
+                get_session_key(wave_broker, wave_acct)
+                if (wave_broker and wave_acct)
+                else ""
+            )
+            wave_key = (wave_epoch, wave_s_key) if wave_s_key else None
             if include_options and not is_market_hours():
                 # US equity options only trade during RTH (9:30 AM - 4:00 PM ET).
                 # Check if any options are open; if none are open, proceed with
@@ -37634,6 +37807,7 @@ def flatten_equities(
                         include_options=False,
                         status_cb=status_cb,
                         manual_panic=manual_panic,
+                        wave_acted_origin=wave_acted_origin,
                     )
                     try:
                         setattr(
@@ -37661,6 +37835,229 @@ def flatten_equities(
             confirmed_closed_opt = set()
             _is_demo_ad = isinstance(adapter, DemoBrokerAdapter)
             _triple_sleep_s = 0.03 if _is_demo_ad else 0.4
+
+            def _note_live_flatten_seen(pos_list, is_opt=False):
+                if not pos_list:
+                    return
+                seen_set = ever_seen_opt if is_opt else ever_seen_eq
+                init_abs_map = initial_abs_opt if is_opt else initial_abs_eq
+                pres_map = dict(
+                    getattr(adapter, "last_preserved_close_qty", None) or {}
+                )
+                fail_set = set(
+                    getattr(adapter, "last_cancel_failed_syms", None) or set()
+                )
+                unconf_set = set(_unconfirmed_zero_stale_syms)
+                up_map = getattr(adapter, "_last_open_unit_price", None)
+                c_lk = getattr(adapter, "_cache_lock", None)
+                parsed_items = []
+                for item in pos_list:
+                    if not item or len(item) < 2:
+                        continue
+                    sym = str(item[0] or "").strip()
+                    if not sym:
+                        continue
+                    try:
+                        q_f = float(item[1])
+                    except Exception:
+                        continue
+                    abs_q = abs(q_f)
+                    if abs_q <= 1e-9:
+                        continue
+                    seen_set.add(sym)
+                    init_abs_map[sym] = max(
+                        float(init_abs_map.get(sym, 0.0)), abs_q
+                    )
+                    if wave_key is None:
+                        continue
+                    is_opt_eff = bool(is_opt or sym.endswith(" (OPT)"))
+                    tag = _to_pos_details_tag(sym, is_opt=is_opt_eff)
+                    if not tag:
+                        continue
+                    raw_sym = (
+                        tag[:-6].strip() if tag.endswith(" (OPT)") else tag
+                    )
+                    qty_val = (
+                        int(round(q_f))
+                        if float(q_f).is_integer()
+                        else round(q_f, 6)
+                    )
+                    unit_px = 0.0
+                    if len(item) >= 3:
+                        third = item[2]
+                        if isinstance(third, dict):
+                            try:
+                                unit_px = abs(
+                                    float(third.get("unit_price") or 0.0)
+                                )
+                            except Exception:
+                                unit_px = 0.0
+                        elif isinstance(third, (int, float)):
+                            try:
+                                unit_px = abs(float(third or 0.0))
+                            except Exception:
+                                unit_px = 0.0
+                    if unit_px <= 0.0 and isinstance(up_map, dict):
+                        up_v = None
+                        if c_lk is not None:
+                            with c_lk:
+                                up_v = up_map.get((wave_acct, tag))
+                        else:
+                            up_v = up_map.get((wave_acct, tag))
+                        if up_v:
+                            try:
+                                unit_px = abs(float(up_v))
+                            except Exception:
+                                unit_px = 0.0
+                    unit_px = round(unit_px, 4) if unit_px > 0.0 else 0.0
+                    sym_failed = bool(
+                        (sym in fail_set)
+                        or (raw_sym in fail_set)
+                        or (tag in fail_set)
+                        or (sym in unconf_set)
+                        or (raw_sym in unconf_set)
+                        or (tag in unconf_set)
+                    )
+                    pres_q = float(
+                        pres_map.get(sym, pres_map.get(raw_sym, 0.0)) or 0.0
+                    )
+                    is_clean_pres = bool(pres_q > 1e-6 and not sym_failed)
+                    parsed_items.append(
+                        (
+                            tag,
+                            raw_sym,
+                            is_opt_eff,
+                            qty_val,
+                            abs_q,
+                            unit_px,
+                            is_clean_pres,
+                            sym_failed,
+                        )
+                    )
+                if wave_key is None or not parsed_items:
+                    return
+                with _intra_flatten_wave_lock:
+                    bucket = _pending_intra_flatten_waves.setdefault(
+                        wave_key, {}
+                    )
+                    for (
+                        tag,
+                        raw_sym,
+                        is_opt_eff,
+                        qty_val,
+                        abs_q,
+                        unit_px,
+                        is_clean_pres,
+                        sym_failed,
+                    ) in parsed_items:
+                        wave_touched_tags.add(tag)
+                        ent = bucket.get(tag)
+                        if ent is None or ent.get("consumed"):
+                            bucket[tag] = {
+                                "tag": tag,
+                                "raw_symbol": raw_sym,
+                                "asset_type": (
+                                    "OPTION" if is_opt_eff else "EQUITY"
+                                ),
+                                "qty": qty_val,
+                                "last": unit_px,
+                                "accepted_submit": False,
+                                "preserved_working": is_clean_pres,
+                                "acted": False,
+                                "closed": False,
+                                "consumed": False,
+                                "zero_delta_flat_seen": False,
+                                "open_wave_acted": bool(wave_acted_origin),
+                                "flatten_end_ts": 0.0,
+                            }
+                        else:
+                            if abs_q > abs(float(ent.get("qty", 0.0) or 0.0)):
+                                ent["qty"] = qty_val
+                            if unit_px > 0.0:
+                                ent["last"] = unit_px
+                            if is_opt_eff:
+                                ent["asset_type"] = "OPTION"
+                            if sym_failed:
+                                ent["preserved_working"] = False
+                            elif is_clean_pres:
+                                ent["preserved_working"] = True
+                            if wave_acted_origin:
+                                ent["open_wave_acted"] = True
+                            ent["closed"] = False
+                            ent["zero_delta_flat_seen"] = False
+                            ent["flatten_end_ts"] = 0.0
+
+            def _sync_intra_flatten_preserved_working(clear_missing_syms=None):
+                if wave_key is None or not wave_touched_tags:
+                    return
+                clear_set = set(clear_missing_syms or ())
+                pres_map = dict(
+                    getattr(adapter, "last_preserved_close_qty", None) or {}
+                )
+                fail_set = set(
+                    getattr(adapter, "last_cancel_failed_syms", None) or set()
+                )
+                unconf_set = set(_unconfirmed_zero_stale_syms)
+                with _intra_flatten_wave_lock:
+                    bucket = _pending_intra_flatten_waves.get(wave_key)
+                    if not bucket:
+                        return
+                    for tag in wave_touched_tags:
+                        ent = bucket.get(tag)
+                        if not ent or ent.get("consumed"):
+                            continue
+                        raw_sym = str(ent.get("raw_symbol") or "")
+                        sym_failed = bool(
+                            (raw_sym and raw_sym in fail_set)
+                            or (tag in fail_set)
+                            or (raw_sym and raw_sym in unconf_set)
+                            or (tag in unconf_set)
+                        )
+                        if sym_failed:
+                            ent["preserved_working"] = False
+                        else:
+                            pres_q = float(
+                                pres_map.get(
+                                    raw_sym, pres_map.get(tag, 0.0)
+                                )
+                                or 0.0
+                            )
+                            if pres_q > 1e-6:
+                                ent["preserved_working"] = True
+                            elif clear_set and (
+                                (raw_sym and raw_sym in clear_set)
+                                or (tag in clear_set)
+                            ):
+                                ent["preserved_working"] = False
+
+            def _record_intra_flatten_accepted_submit(sub_dict, is_opt=False):
+                if wave_key is None or not isinstance(sub_dict, dict):
+                    return
+                ok_tags = []
+                for sym, sq in sub_dict.items():
+                    try:
+                        if float(sq or 0.0) <= 1e-6:
+                            continue
+                    except Exception:
+                        continue
+                    is_opt_eff = bool(is_opt or str(sym).endswith(" (OPT)"))
+                    tag = _to_pos_details_tag(sym, is_opt=is_opt_eff)
+                    if tag:
+                        ok_tags.append(tag)
+                if not ok_tags:
+                    return
+                with _intra_flatten_wave_lock:
+                    bucket = _pending_intra_flatten_waves.get(wave_key)
+                    if not bucket:
+                        return
+                    for tag in ok_tags:
+                        ent = bucket.get(tag)
+                        if ent is not None and not ent.get("consumed"):
+                            wave_touched_tags.add(tag)
+                            ent["accepted_submit"] = True
+                            ent["acted"] = True
+                            if wave_acted_origin:
+                                ent["open_wave_acted"] = True
 
             def _filter_uncovered_positions(
                 pos_list, submitted_map, is_opt_flag=False
@@ -37881,6 +38278,10 @@ def flatten_equities(
                     if clean_results:
                         eq_c = _clean_pos(eq_c)
                         opt_c = _clean_pos(opt_c)
+                if clean_results:
+                    _note_live_flatten_seen(eq_c, is_opt=False)
+                    if include_options:
+                        _note_live_flatten_seen(opt_c, is_opt=True)
                 return eq_c, opt_c
 
             if should_exec:
@@ -37965,6 +38366,8 @@ def flatten_equities(
                 _pace_wb_post_cancel = bool(
                     getattr(adapter, "name", "") == "WEBULL"
                 )
+                _open_pos_is_live = False
+                _open_opt_is_live = False
                 if need_live_post_cancel_refetch:
                     open_pos = _clean_pos(
                         _call_adapter_open_eq(
@@ -37981,6 +38384,7 @@ def flatten_equities(
                                 pace_for_verify=True,
                             )
                         )
+                    _open_pos_is_live = open_pos is not None
                     open_opt = _clean_pos(
                         _call_adapter_open_opt(
                             adapter,
@@ -38005,6 +38409,11 @@ def flatten_equities(
                                 reuse_paired_eq_read=False,
                             )
                         )
+                    _open_opt_is_live = bool(include_options and open_opt is not None)
+                    if _open_pos_is_live:
+                        _note_live_flatten_seen(open_pos, is_opt=False)
+                    if _open_opt_is_live:
+                        _note_live_flatten_seen(open_opt, is_opt=True)
                 else:
                     open_pos = _clean_pos(
                         _call_adapter_open_eq(adapter, cache_empty_ok=True)
@@ -38237,6 +38646,9 @@ def flatten_equities(
                             new_fail_syms = merged_fail_syms
                         init_preserve_map = dict(live_map)
                         stale_sym_set = {s for s, _, _, _ in stale_pres_syms}
+                        _sync_intra_flatten_preserved_working(
+                            clear_missing_syms=stale_sym_set
+                        )
                         need_post_resweep_reread = bool(
                             resweep_cancelled
                             or bool(new_pend_syms & stale_sym_set)
@@ -38264,6 +38676,9 @@ def flatten_equities(
                                     )
                                 )
                             open_pos = rs_eq
+                            if rs_eq is not None:
+                                _open_pos_is_live = True
+                                _note_live_flatten_seen(rs_eq, is_opt=False)
                             if include_options and hasattr(
                                 adapter, "get_open_option_positions"
                             ):
@@ -38285,6 +38700,9 @@ def flatten_equities(
                                         )
                                     )
                                 open_opt = rs_opt
+                                if rs_opt is not None:
+                                    _open_opt_is_live = True
+                                    _note_live_flatten_seen(rs_opt, is_opt=True)
                             if open_pos is not None or (
                                 include_options and open_opt is not None
                             ):
@@ -38296,18 +38714,20 @@ def flatten_equities(
                                 init_preserve_map = updated_pm
                 refetch_ms = (time.monotonic() - _t_rf0) * 1000.0
 
-                for item in (open_pos or []):
-                    ever_seen_eq.add(item[0])
-                    initial_abs_eq[item[0]] = max(
-                        float(initial_abs_eq.get(item[0], 0.0)),
-                        abs(float(item[1])),
-                    )
-                for item in (open_opt or []):
-                    ever_seen_opt.add(item[0])
-                    initial_abs_opt[item[0]] = max(
-                        float(initial_abs_opt.get(item[0], 0.0)),
-                        abs(float(item[1])),
-                    )
+                if not _open_pos_is_live:
+                    for item in (open_pos or []):
+                        ever_seen_eq.add(item[0])
+                        initial_abs_eq[item[0]] = max(
+                            float(initial_abs_eq.get(item[0], 0.0)),
+                            abs(float(item[1])),
+                        )
+                if not _open_opt_is_live:
+                    for item in (open_opt or []):
+                        ever_seen_opt.add(item[0])
+                        initial_abs_opt[item[0]] = max(
+                            float(initial_abs_opt.get(item[0], 0.0)),
+                            abs(float(item[1])),
+                        )
 
                 if (
                     open_pos is not None
@@ -38380,6 +38800,9 @@ def flatten_equities(
                                 or {}
                             )
                             submitted_close_eq.update(sub_ok)
+                            _record_intra_flatten_accepted_submit(
+                                sub_ok, is_opt=False
+                            )
                     if include_options and opt_items:
                         to_sub_opt = _filter_uncovered_positions(
                             opt_items, submitted_close_opt, is_opt_flag=True
@@ -38403,6 +38826,9 @@ def flatten_equities(
                                 or {}
                             )
                             submitted_close_opt.update(sub_opt_ok)
+                            _record_intra_flatten_accepted_submit(
+                                sub_opt_ok, is_opt=True
+                            )
                     return did_s
 
                 pend_syms_init = set(
@@ -38443,6 +38869,7 @@ def flatten_equities(
                     )
                     if post_eq is not None:
                         open_pos = post_eq
+                        _note_live_flatten_seen(post_eq, is_opt=False)
                     post_opt = _clean_pos(
                         _call_adapter_open_opt(
                             adapter,
@@ -38456,18 +38883,7 @@ def flatten_equities(
                     )
                     if include_options and post_opt is not None:
                         open_opt = post_opt
-                    for item in (open_pos or []):
-                        ever_seen_eq.add(item[0])
-                        initial_abs_eq[item[0]] = max(
-                            float(initial_abs_eq.get(item[0], 0.0)),
-                            abs(float(item[1])),
-                        )
-                    for item in (open_opt or []):
-                        ever_seen_opt.add(item[0])
-                        initial_abs_opt[item[0]] = max(
-                            float(initial_abs_opt.get(item[0], 0.0)),
-                            abs(float(item[1])),
-                        )
+                        _note_live_flatten_seen(post_opt, is_opt=True)
                     if (
                         open_pos is not None
                         and len(open_pos) == 0
@@ -38635,17 +39051,32 @@ def flatten_equities(
                 )
 
                 curr_eq_syms = {x[0] for x in rem_pos}
+                newly_closed_tags = []
                 for s in list(ever_seen_eq):
                     if s not in curr_eq_syms:
+                        if s not in confirmed_closed_eq:
+                            newly_closed_tags.append(
+                                _to_pos_details_tag(s, is_opt=False)
+                            )
                         confirmed_closed_eq.add(s)
-                ever_seen_eq.update(curr_eq_syms)
+                _note_live_flatten_seen(rem_pos, is_opt=False)
 
                 if include_options:
                     curr_opt_syms = {x[0] for x in (rem_opt or [])}
                     for s in list(ever_seen_opt):
                         if s not in curr_opt_syms:
+                            if s not in confirmed_closed_opt:
+                                newly_closed_tags.append(
+                                    _to_pos_details_tag(s, is_opt=True)
+                                )
                             confirmed_closed_opt.add(s)
-                    ever_seen_opt.update(curr_opt_syms)
+                    _note_live_flatten_seen(rem_opt, is_opt=True)
+
+                if newly_closed_tags and not (
+                    len(rem_pos) == 0
+                    and (not include_options or len(rem_opt) == 0)
+                ):
+                    _mark_intra_flatten_tags_closed(newly_closed_tags)
 
                 if len(rem_pos) == 0 and (not include_options or len(rem_opt) == 0):
                     log_event(
@@ -38709,12 +39140,16 @@ def flatten_equities(
                             preserve_market_close_map=strag_map,
                             cancel_options=include_options,
                         )
+                        _sync_intra_flatten_preserved_working()
                         to_s_eq = _filter_uncovered_positions(
                             rem_confirm, submitted_close_eq, is_opt_flag=False
                         )
                         if to_s_eq:
                             sub_ok = adapter.submit_liquidation_batch(to_s_eq) or {}
                             submitted_close_eq.update(sub_ok)
+                            _record_intra_flatten_accepted_submit(
+                                sub_ok, is_opt=False
+                            )
                         if include_options and opt_confirm:
                             to_s_opt = _filter_uncovered_positions(
                                 opt_confirm,
@@ -38727,6 +39162,9 @@ def flatten_equities(
                                     or {}
                                 )
                                 submitted_close_opt.update(sub_opt_ok)
+                                _record_intra_flatten_accepted_submit(
+                                    sub_opt_ok, is_opt=True
+                                )
                     continue
 
                 log_event(
@@ -38782,6 +39220,7 @@ def flatten_equities(
                         preserve_market_close_map=curr_preserve_map,
                         cancel_options=include_options,
                     )
+                    _sync_intra_flatten_preserved_working()
                     rem_pos = _clean_pos(
                         _call_adapter_open_eq(
                             adapter,
@@ -38799,20 +39238,42 @@ def flatten_equities(
                         if include_options and hasattr(adapter, "get_open_option_positions")
                         else []
                     )
+                    newly_closed_sw_tags = []
                     if rem_pos is not None:
                         rem_pos = _filter_stale_replica_resurrections(
                             rem_pos, confirmed_closed_eq, is_opt_flag=False
                         )
+                        curr_sw_eq = {x[0] for x in rem_pos}
                         for s in list(ever_seen_eq):
-                            if s not in {x[0] for x in rem_pos}:
+                            if s not in curr_sw_eq:
+                                if s not in confirmed_closed_eq:
+                                    newly_closed_sw_tags.append(
+                                        _to_pos_details_tag(s, is_opt=False)
+                                    )
                                 confirmed_closed_eq.add(s)
+                        _note_live_flatten_seen(rem_pos, is_opt=False)
                     if include_options and rem_opt is not None:
                         rem_opt = _filter_stale_replica_resurrections(
                             rem_opt, confirmed_closed_opt, is_opt_flag=True
                         )
+                        curr_sw_opt = {x[0] for x in rem_opt}
                         for s in list(ever_seen_opt):
-                            if s not in {x[0] for x in rem_opt}:
+                            if s not in curr_sw_opt:
+                                if s not in confirmed_closed_opt:
+                                    newly_closed_sw_tags.append(
+                                        _to_pos_details_tag(s, is_opt=True)
+                                    )
                                 confirmed_closed_opt.add(s)
+                        _note_live_flatten_seen(rem_opt, is_opt=True)
+                    if newly_closed_sw_tags and not (
+                        rem_pos is not None
+                        and len(rem_pos) == 0
+                        and (
+                            not include_options
+                            or (rem_opt is not None and len(rem_opt) == 0)
+                        )
+                    ):
+                        _mark_intra_flatten_tags_closed(newly_closed_sw_tags)
                     if rem_pos is not None and (
                         not include_options or rem_opt is not None
                     ):
@@ -38875,12 +39336,18 @@ def flatten_equities(
                     if uncovered_eq:
                         sub_ok = adapter.submit_liquidation_batch(uncovered_eq) or {}
                         submitted_close_eq.update(sub_ok)
+                        _record_intra_flatten_accepted_submit(
+                            sub_ok, is_opt=False
+                        )
                     if include_options and uncovered_opt:
                         sub_opt_ok = (
                             adapter.submit_option_liquidation_batch(uncovered_opt)
                             or {}
                         )
                         submitted_close_opt.update(sub_opt_ok)
+                        _record_intra_flatten_accepted_submit(
+                            sub_opt_ok, is_opt=True
+                        )
 
                     if (
                         not uncovered_eq
@@ -38938,6 +39405,10 @@ def flatten_equities(
                 and hasattr(adapter, "get_open_option_positions")
                 else []
             )
+            if raw_final_eq is not None:
+                _note_live_flatten_seen(raw_final_eq, is_opt=False)
+            if include_options and raw_final_opt is not None:
+                _note_live_flatten_seen(raw_final_opt, is_opt=True)
             if (
                 raw_final_eq is not None
                 and len(raw_final_eq) == 0
@@ -38966,6 +39437,10 @@ def flatten_equities(
                         if include_options and hasattr(adapter, "get_open_option_positions")
                         else []
                     )
+                    if c_eq is not None:
+                        _note_live_flatten_seen(c_eq, is_opt=False)
+                    if include_options and c_opt is not None:
+                        _note_live_flatten_seen(c_opt, is_opt=True)
                     if not (
                         c_eq is not None
                         and len(c_eq) == 0
@@ -39086,6 +39561,15 @@ def flatten_equities(
             log_event("ERROR", f"Flatten execution exception: {e}")
             return False
         finally:
+            if wave_key is not None and wave_touched_tags:
+                _end_ts = time.time()
+                with _intra_flatten_wave_lock:
+                    _b_end = _pending_intra_flatten_waves.get(wave_key)
+                    if _b_end:
+                        for _t_end in wave_touched_tags:
+                            _e_end = _b_end.get(_t_end)
+                            if _e_end is not None and not _e_end.get("consumed"):
+                                _e_end["flatten_end_ts"] = _end_ts
             _flatten_in_flight_count = max(0, _flatten_in_flight_count - 1)
             _promote_hud_for_urgent_alert(restore_if_minimized=False)
 
@@ -41324,6 +41808,7 @@ def _handle_pending_halt_breach(
             eff_adapter,
             force_flatten=True,
             include_options=opt_armed_now,
+            wave_acted_origin=(hb_type == "OPEN_PNL"),
         )
         refreshed_w = {}
         try:
@@ -41461,6 +41946,7 @@ def _handle_pending_halt_breach(
                         eff_adapter,
                         force_flatten=True,
                         include_options=False,
+                        wave_acted_origin=(hb_type == "OPEN_PNL"),
                     )
             else:
                 needs_resubmit = False
@@ -41516,6 +42002,7 @@ def _handle_pending_halt_breach(
                         eff_adapter,
                         force_flatten=True,
                         include_options=opt_armed_hb,
+                        wave_acted_origin=(hb_type == "OPEN_PNL"),
                     )
             hb["last_reprice_ts"] = time.time()
     return True
@@ -41585,7 +42072,12 @@ def trigger_open_pnl_flatten(
                     pass
         else:
             eq_flat_ok = bool(
-                flatten_equities(adapter, force_flatten=True, include_options=False)
+                flatten_equities(
+                    adapter,
+                    force_flatten=True,
+                    include_options=False,
+                    wave_acted_origin=True,
+                )
             )
             _enter_halt_breach_watch(
                 "OPEN_PNL",
@@ -41627,7 +42119,12 @@ def trigger_open_pnl_flatten(
                     pass
         else:
             eq_flat_ok = bool(
-                flatten_equities(adapter, force_flatten=True, include_options=False)
+                flatten_equities(
+                    adapter,
+                    force_flatten=True,
+                    include_options=False,
+                    wave_acted_origin=True,
+                )
             )
             _enter_halt_breach_watch(
                 "OPEN_PNL",
@@ -41670,6 +42167,7 @@ def trigger_open_pnl_flatten(
             adapter,
             force_flatten=True,
             include_options=opt_exec_now,
+            wave_acted_origin=True,
         )
         with _in_flight_poll_lock:
             if _is_breach_epoch_superseded(adapter, eff_epoch):
@@ -41810,7 +42308,12 @@ def trigger_open_loss_cooldown(
                 except Exception:
                     pass
         else:
-            flatten_equities(adapter, force_flatten=True, include_options=False)
+            flatten_equities(
+                adapter,
+                force_flatten=True,
+                include_options=False,
+                wave_acted_origin=True,
+            )
             _enter_halt_breach_watch(
                 "OPEN_PNL",
                 opt_reason,
@@ -41852,7 +42355,12 @@ def trigger_open_loss_cooldown(
                 except Exception:
                     pass
         else:
-            flatten_equities(adapter, force_flatten=True, include_options=False)
+            flatten_equities(
+                adapter,
+                force_flatten=True,
+                include_options=False,
+                wave_acted_origin=True,
+            )
             _enter_halt_breach_watch(
                 "OPEN_PNL",
                 opt_reason,
@@ -41886,6 +42394,7 @@ def trigger_open_loss_cooldown(
             adapter,
             force_flatten=True,
             include_options=opt_exec_now,
+            wave_acted_origin=True,
         )
         with _in_flight_poll_lock:
             if _is_breach_epoch_superseded(adapter, eff_epoch):
@@ -44952,8 +45461,13 @@ def _stabilize_mid_fill_realized_and_equity(
                 for d in prev_pos_snapshot.values()
             )
             tol = max(100.0, closed_notional * 0.35, pending_scale_out_tol)
+            has_confirmed_seed = any(
+                isinstance(d, dict) and d.get("_seed_tol_confirmed")
+                for d in prev_pos_snapshot.values()
+            )
             if (
-                abs(raw_flat_realized - expected_flat_realized) > tol
+                not has_confirmed_seed
+                and abs(raw_flat_realized - expected_flat_realized) > tol
                 and flat_desync_streak < 1
             ):
                 if not is_reverify:
@@ -48163,6 +48677,332 @@ def _compute_poll_sleep_s(
     return rem_s
 
 
+def _rollback_intra_flatten_seed_tx(seed_tx, restore_hold=False):
+    """Rolls back a Pass-1 intra-flatten `prev_pos_snapshot` seed (and
+    optionally restores any consumed Poll-1 hold when re-evaluating a
+    flat Anti-Wick replacement)."""
+    global prev_pos_snapshot
+    if not isinstance(seed_tx, dict):
+        return
+    seeded_tags = seed_tx.get("seeded_tags") or []
+    wk = seed_tx.get("wave_key")
+    prior_hold_before = seed_tx.get("prior_hold_before")
+    if seeded_tags:
+        prev_pos_snapshot = dict(seed_tx.get("prev_snap_before") or {})
+        for t_a in seed_tx.get("added_acted_syms") or ():
+            _open_wave_acted_syms.discard(t_a)
+    if wk is not None:
+        with _intra_flatten_wave_lock:
+            if seeded_tags:
+                b_r = _pending_intra_flatten_waves.get(wk)
+                if b_r:
+                    for t_s in seeded_tags:
+                        if t_s in b_r:
+                            b_r[t_s]["consumed"] = False
+            if restore_hold and isinstance(prior_hold_before, dict):
+                _intra_flatten_flat_hold[wk] = dict(prior_hold_before)
+            elif not restore_hold:
+                _intra_flatten_flat_hold.pop(wk, None)
+
+
+def _consume_intra_flatten_waves_for_poll(
+    poll_epoch,
+    s_key,
+    is_flat,
+    current_eq,
+    live_open_pnl,
+    poll_ad,
+):
+    """Consumes producer-declared `closed == True` intra-flatten (`0 -> Q -> 0`)
+    waves on live non-cached polls before `_stabilize_mid_fill_realized_and_equity()`.
+
+    - Enforces strict leaf-lock hygiene on `_intra_flatten_wave_lock` (never
+      calling `log_event` or acquiring other locks while holding it).
+    - Rebinds `prev_pos_snapshot` to a new dict (never mutates in place).
+    - Holds unpriced `> known_tol` flat transitions atomically for 1 sample so
+      co-closing `SYM_A` cannot settle early and swallow `SYM_B`'s delta while
+      still rejecting transient cash-before-position holes.
+    """
+    global prev_pos_snapshot
+    if (
+        not s_key
+        or start_equity is None
+        or float(start_equity or 0.0) <= 0.0
+        or settled_realized_pnl is None
+    ):
+        return None
+
+    cur_key = (poll_epoch, s_key)
+    now_ts = time.time()
+    prev_snap_ref = (
+        prev_pos_snapshot if isinstance(prev_pos_snapshot, dict) else {}
+    )
+    expired_closed = []
+    raw_cands = {}
+    prior_hold = None
+
+    with _intra_flatten_wave_lock:
+        for k_ep in list(_pending_intra_flatten_waves.keys()):
+            if k_ep[0] != poll_epoch:
+                _pending_intra_flatten_waves.pop(k_ep, None)
+        for k_hd in list(_intra_flatten_flat_hold.keys()):
+            hd_v = _intra_flatten_flat_hold.get(k_hd)
+            hd_ts = float((hd_v or {}).get("ts", 0.0) or 0.0)
+            if k_hd[0] != poll_epoch or (hd_ts > 0.0 and (now_ts - hd_ts) > 120.0):
+                _intra_flatten_flat_hold.pop(k_hd, None)
+
+        bucket = _pending_intra_flatten_waves.get(cur_key)
+        if bucket:
+            for tag_e, ent_e in list(bucket.items()):
+                end_ts = float(ent_e.get("flatten_end_ts", 0.0) or 0.0)
+                if end_ts > 0.0 and (now_ts - end_ts) > 120.0:
+                    bucket.pop(tag_e, None)
+                    if ent_e.get("closed") and not ent_e.get("consumed"):
+                        expired_closed.append((tag_e, dict(ent_e)))
+            for tag_e, ent_e in bucket.items():
+                if ent_e.get("consumed"):
+                    continue
+                prev_d = prev_snap_ref.get(tag_e)
+                prev_q = (
+                    float(prev_d.get("qty", 0.0) or 0.0)
+                    if isinstance(prev_d, dict)
+                    else 0.0
+                )
+                if abs(prev_q) > 1e-6:
+                    ent_e["consumed"] = True
+            if not bucket:
+                _pending_intra_flatten_waves.pop(cur_key, None)
+
+        if not is_flat:
+            _intra_flatten_flat_hold.pop(cur_key, None)
+            if bucket:
+                for ent_e in bucket.values():
+                    if (
+                        not ent_e.get("consumed")
+                        and ent_e.get("closed")
+                        and ent_e.get("zero_delta_flat_seen")
+                    ):
+                        ent_e["consumed"] = True
+        else:
+            if bucket:
+                raw_cands = {
+                    t_c: dict(e_c)
+                    for t_c, e_c in bucket.items()
+                    if not e_c.get("consumed") and e_c.get("closed")
+                }
+            if raw_cands and cur_key in _intra_flatten_flat_hold:
+                prior_hold = dict(_intra_flatten_flat_hold[cur_key])
+            elif not raw_cands:
+                _intra_flatten_flat_hold.pop(cur_key, None)
+
+    if expired_closed:
+        raw_real_exp = _round_cents(
+            (float(current_eq) - float(start_equity))
+            - (0.0 if is_flat else float(live_open_pnl or 0.0))
+        )
+        ref_flat_real = float(
+            prev_flat_realized_pnl
+            if prev_flat_realized_pnl is not None
+            else (settled_realized_pnl or 0.0)
+        )
+        pnl_delta_exp = _round_cents(raw_real_exp - ref_flat_real)
+        settled_delta_exp = _round_cents(
+            raw_real_exp - float(settled_realized_pnl or 0.0)
+        )
+        if abs(pnl_delta_exp) > 0.005 or abs(settled_delta_exp) > 0.005:
+            exp_desc = ", ".join(
+                f"{t}({float(e.get('qty', 0.0)):+g})"
+                for t, e in expired_closed
+            )
+            log_event(
+                "GUARDRAIL",
+                f"Intra-flatten closed wave(s) [{exp_desc}] expired >120s after "
+                f"flatten completion without a flat poll "
+                f"(Realized delta vs last flat: {format_dollar(pnl_delta_exp)}).",
+            )
+
+    if not is_flat or not raw_cands:
+        return None
+
+    raw_flat_realized = _round_cents(float(current_eq) - float(start_equity))
+    ig_tol_now = (
+        float(poll_ad.get_flat_rounding_tolerance())
+        if (
+            last_flat_equity is not None
+            and _has_active_open_ignored_positions(poll_ad)
+            and poll_ad is not None
+            and hasattr(poll_ad, "get_flat_rounding_tolerance")
+        )
+        else 0.0
+    )
+
+    has_existing_prev = len(prev_snap_ref) > 0
+    if has_existing_prev:
+        dropped_passive = [
+            t_p for t_p, e_p in raw_cands.items() if not e_p.get("acted")
+        ]
+        if dropped_passive:
+            with _intra_flatten_wave_lock:
+                b_d = _pending_intra_flatten_waves.get(cur_key)
+                if b_d:
+                    for t_d in dropped_passive:
+                        if t_d in b_d:
+                            b_d[t_d]["consumed"] = True
+        eligible = {
+            t_a: e_a for t_a, e_a in raw_cands.items() if e_a.get("acted")
+        }
+        if not eligible:
+            with _intra_flatten_wave_lock:
+                _intra_flatten_flat_hold.pop(cur_key, None)
+            return None
+    else:
+        if abs(raw_flat_realized - float(settled_realized_pnl)) <= max(
+            0.005, ig_tol_now
+        ):
+            with _intra_flatten_wave_lock:
+                _intra_flatten_flat_hold.pop(cur_key, None)
+                b_z = _pending_intra_flatten_waves.get(cur_key)
+                if b_z:
+                    for t_z in raw_cands:
+                        e_z = b_z.get(t_z)
+                        if e_z is not None and not e_z.get("consumed"):
+                            if e_z.get("zero_delta_flat_seen"):
+                                e_z["consumed"] = True
+                            else:
+                                e_z["zero_delta_flat_seen"] = True
+            return None
+        eligible = raw_cands
+
+    est_open_known = sum(
+        float(d.get("open_pnl", 0.0) or 0.0)
+        for d in prev_snap_ref.values()
+        if isinstance(d, dict)
+    )
+    expected_with_known_only = _round_cents(
+        float(settled_realized_pnl) + est_open_known
+    )
+    known_notional = sum(
+        abs(float(d.get("qty", 0.0) or 0.0))
+        * float(d.get("last", 0.0) or 0.0)
+        * (100.0 if d.get("asset_type") == "OPTION" else 1.0)
+        for d in prev_snap_ref.values()
+        if isinstance(d, dict)
+    ) + sum(
+        abs(float(ent.get("qty", 0.0) or 0.0))
+        * float(ent.get("last", 0.0) or 0.0)
+        * (100.0 if ent.get("asset_type") == "OPTION" else 1.0)
+        for ent in eligible.values()
+        if float(ent.get("last", 0.0) or 0.0) > 0.0
+    )
+    known_tol = max(
+        100.0, known_notional * 0.35, float(pending_scale_out_tol or 0.0)
+    )
+    all_priced = all(
+        float(ent.get("last", 0.0) or 0.0) > 0.0 for ent in eligible.values()
+    )
+    within_known_tol = (
+        abs(raw_flat_realized - expected_with_known_only) <= known_tol
+    )
+
+    seed_tol_confirmed = False
+    if not (all_priced or within_known_tol):
+        if prior_hold is not None:
+            held_raw = float(prior_hold.get("raw_realized", 0.0))
+            delta_mag = abs(raw_flat_realized - expected_with_known_only)
+            agree_tol = max(2.0, delta_mag * 0.05)
+            if abs(raw_flat_realized - held_raw) <= agree_tol:
+                seed_tol_confirmed = True
+            else:
+                with _intra_flatten_wave_lock:
+                    _intra_flatten_flat_hold[cur_key] = {
+                        "raw_realized": raw_flat_realized,
+                        "ts": now_ts,
+                    }
+                log_event(
+                    "GUARDRAIL",
+                    f"Continuing 1-sample confirmation hold for unpriced "
+                    f"intra-flatten close ({sorted(eligible.keys())}): "
+                    f"sample shifted {format_dollar(held_raw)} -> "
+                    f"{format_dollar(raw_flat_realized)}.",
+                )
+                return {
+                    "held_poll1": True,
+                    "seeded_tags": [],
+                    "prev_snap_before": prev_snap_ref,
+                    "added_acted_syms": [],
+                    "wave_key": cur_key,
+                    "prior_hold_before": prior_hold,
+                }
+        else:
+            with _intra_flatten_wave_lock:
+                _intra_flatten_flat_hold[cur_key] = {
+                    "raw_realized": raw_flat_realized,
+                    "ts": now_ts,
+                }
+            log_event(
+                "GUARDRAIL",
+                f"Holding unpriced intra-flatten flat transition "
+                f"({sorted(eligible.keys())}) for 1-sample confirmation "
+                f"(Raw Realized: {format_dollar(raw_flat_realized)} vs "
+                f"Known Expected: {format_dollar(expected_with_known_only)}).",
+            )
+            return {
+                "held_poll1": True,
+                "seeded_tags": [],
+                "prev_snap_before": prev_snap_ref,
+                "added_acted_syms": [],
+                "wave_key": cur_key,
+                "prior_hold_before": prior_hold,
+            }
+
+    new_seeds = {}
+    added_acted_syms = []
+    for tag, ent in eligible.items():
+        raw_sym = str(ent.get("raw_symbol") or tag)
+        is_opt_s = (ent.get("asset_type") == "OPTION") or tag.endswith(" (OPT)")
+        seed = {
+            "symbol": raw_sym,
+            "raw_symbol": raw_sym,
+            "qty": ent["qty"],
+            "avg": 0.0,
+            "last": float(ent.get("last", 0.0) or 0.0),
+            "open_pnl": 0.0,
+            "confirmed_open_pnl": 0.0,
+            "asset_type": "OPTION" if is_opt_s else "EQUITY",
+            "halted": False,
+            "_intra_flatten_seed": True,
+        }
+        if seed_tol_confirmed:
+            seed["_seed_tol_confirmed"] = True
+        new_seeds[tag] = seed
+        if (
+            cooldown_active
+            or is_locked_down
+            or bool(ent.get("open_wave_acted", False))
+        ):
+            if tag not in _open_wave_acted_syms:
+                _open_wave_acted_syms.add(tag)
+                added_acted_syms.append(tag)
+
+    prev_pos_snapshot = {**prev_snap_ref, **new_seeds}
+    with _intra_flatten_wave_lock:
+        _intra_flatten_flat_hold.pop(cur_key, None)
+        b_c = _pending_intra_flatten_waves.get(cur_key)
+        if b_c:
+            for t_s in new_seeds:
+                if t_s in b_c:
+                    b_c[t_s]["consumed"] = True
+
+    return {
+        "held_poll1": False,
+        "seeded_tags": list(new_seeds.keys()),
+        "prev_snap_before": prev_snap_ref,
+        "added_acted_syms": added_acted_syms,
+        "wave_key": cur_key,
+        "prior_hold_before": prior_hold,
+    }
+
+
 def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
     global start_equity, max_equity, daily_max_equity, daily_min_equity, last_flat_equity
     global anchor_cash_flow, _last_logged_unanchored_cash_flow
@@ -49438,6 +50278,31 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     except Exception:
                         pass
 
+                _poll_s_key_if = get_session_key(poll_broker, poll_acct)
+                _intra_flatten_seed_tx = None
+                _intra_flatten_held = False
+                if (
+                    not snap_was_cached
+                    and not first_poll_of_launch
+                    and _initial_positions_verified
+                    and settled_realized_pnl is not None
+                    and not _launch_live_sync_deferred
+                    and _poll_s_key_if
+                ):
+                    _intra_flatten_seed_tx = _consume_intra_flatten_waves_for_poll(
+                        poll_epoch=poll_epoch,
+                        s_key=_poll_s_key_if,
+                        is_flat=is_flat,
+                        current_eq=current_eq,
+                        live_open_pnl=live_open_pnl,
+                        poll_ad=poll_ad,
+                    )
+                    if (
+                        isinstance(_intra_flatten_seed_tx, dict)
+                        and _intra_flatten_seed_tx.get("held_poll1")
+                    ):
+                        _intra_flatten_held = True
+
                 _pre_stab_streak_len = len(recent_loss_timestamps)
                 _pre_pass1_stab = (
                     settled_realized_pnl,
@@ -49460,15 +50325,24 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         else None
                     ),
                 )
-                current_eq, realized_pnl, open_pnl = (
-                    _stabilize_mid_fill_realized_and_equity(
-                        current_eq,
-                        is_flat,
-                        live_open_pnl,
-                        pos_details,
-                        is_reverify=snap_was_cached,
+                if _intra_flatten_held:
+                    realized_pnl = float(settled_realized_pnl or 0.0)
+                    current_eq = (
+                        _round_cents(start_equity + realized_pnl)
+                        if start_equity is not None
+                        else float(last_flat_equity or 0.0)
                     )
-                )
+                    open_pnl = 0.0
+                else:
+                    current_eq, realized_pnl, open_pnl = (
+                        _stabilize_mid_fill_realized_and_equity(
+                            current_eq,
+                            is_flat,
+                            live_open_pnl,
+                            pos_details,
+                            is_reverify=snap_was_cached,
+                        )
+                    )
                 if (
                     len(recent_loss_timestamps) != _pre_stab_streak_len
                     and mute_btn is not None
@@ -49771,6 +50645,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
 
                 if (
                     not snap_was_cached
+                    and not _intra_flatten_held
                     and not first_poll_of_launch
                     and (
                         floor_breach_cand
@@ -49893,16 +50768,60 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                 if isinstance(_pre_rt_ctx_p2, dict)
                                 else None
                             )
-                            current_eq, realized_pnl, open_pnl = (
-                                _stabilize_mid_fill_realized_and_equity(
-                                    current_eq,
-                                    is_flat,
-                                    live_open_pnl,
-                                    pos_details,
-                                    is_reverify=False,
-                                    reverify_live_replace=True,
+                            if _intra_flatten_seed_tx is not None and _poll_still_valid():
+                                _rollback_intra_flatten_seed_tx(
+                                    _intra_flatten_seed_tx,
+                                    restore_hold=bool(is_flat),
                                 )
-                            )
+                            _intra_flatten_seed_tx = None
+                            _intra_flatten_held = False
+                            if not is_flat:
+                                if _poll_s_key_if:
+                                    with _intra_flatten_wave_lock:
+                                        _intra_flatten_flat_hold.pop(
+                                            (poll_epoch, _poll_s_key_if), None
+                                        )
+                            elif (
+                                not first_poll_of_launch
+                                and _initial_positions_verified
+                                and settled_realized_pnl is not None
+                                and not _launch_live_sync_deferred
+                                and _poll_s_key_if
+                            ):
+                                _intra_flatten_seed_tx = (
+                                    _consume_intra_flatten_waves_for_poll(
+                                        poll_epoch=poll_epoch,
+                                        s_key=_poll_s_key_if,
+                                        is_flat=is_flat,
+                                        current_eq=current_eq,
+                                        live_open_pnl=live_open_pnl,
+                                        poll_ad=poll_ad,
+                                    )
+                                )
+                                if (
+                                    isinstance(_intra_flatten_seed_tx, dict)
+                                    and _intra_flatten_seed_tx.get("held_poll1")
+                                ):
+                                    _intra_flatten_held = True
+                            if _intra_flatten_held:
+                                realized_pnl = float(settled_realized_pnl or 0.0)
+                                current_eq = (
+                                    _round_cents(start_equity + realized_pnl)
+                                    if start_equity is not None
+                                    else float(last_flat_equity or 0.0)
+                                )
+                                open_pnl = 0.0
+                            else:
+                                current_eq, realized_pnl, open_pnl = (
+                                    _stabilize_mid_fill_realized_and_equity(
+                                        current_eq,
+                                        is_flat,
+                                        live_open_pnl,
+                                        pos_details,
+                                        is_reverify=False,
+                                        reverify_live_replace=True,
+                                    )
+                                )
                             net_pnl = round(current_eq - start_equity, 2)
                             max_realized_profit = round(
                                 max_equity - start_equity, 2
@@ -49934,7 +50853,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                 and not open_breach_cand
                                 and not carry_o
                             )
-                            if esc_floor or esc_open:
+                            if (esc_floor or esc_open) and not _intra_flatten_held:
                                 qty_chg_p2 = (
                                     {k: v.get("qty") for k, v in pos_details.items()}
                                     != snap1_qty_map
@@ -50029,16 +50948,71 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                             if isinstance(_pre_rt_ctx_p3, dict)
                                             else None
                                         )
-                                        current_eq, realized_pnl, open_pnl = (
-                                            _stabilize_mid_fill_realized_and_equity(
-                                                current_eq,
-                                                is_flat,
-                                                live_open_pnl,
-                                                pos_details,
-                                                is_reverify=False,
-                                                reverify_live_replace=True,
+                                        if _intra_flatten_seed_tx is not None and _poll_still_valid():
+                                            _rollback_intra_flatten_seed_tx(
+                                                _intra_flatten_seed_tx,
+                                                restore_hold=bool(is_flat),
                                             )
-                                        )
+                                        _intra_flatten_seed_tx = None
+                                        _intra_flatten_held = False
+                                        if not is_flat:
+                                            if _poll_s_key_if:
+                                                with _intra_flatten_wave_lock:
+                                                    _intra_flatten_flat_hold.pop(
+                                                        (poll_epoch, _poll_s_key_if),
+                                                        None,
+                                                    )
+                                        elif (
+                                            not first_poll_of_launch
+                                            and _initial_positions_verified
+                                            and settled_realized_pnl is not None
+                                            and not _launch_live_sync_deferred
+                                            and _poll_s_key_if
+                                        ):
+                                            _intra_flatten_seed_tx = (
+                                                _consume_intra_flatten_waves_for_poll(
+                                                    poll_epoch=poll_epoch,
+                                                    s_key=_poll_s_key_if,
+                                                    is_flat=is_flat,
+                                                    current_eq=current_eq,
+                                                    live_open_pnl=live_open_pnl,
+                                                    poll_ad=poll_ad,
+                                                )
+                                            )
+                                            if (
+                                                isinstance(
+                                                    _intra_flatten_seed_tx, dict
+                                                )
+                                                and _intra_flatten_seed_tx.get(
+                                                    "held_poll1"
+                                                )
+                                            ):
+                                                _intra_flatten_held = True
+                                        if _intra_flatten_held:
+                                            realized_pnl = float(
+                                                settled_realized_pnl or 0.0
+                                            )
+                                            current_eq = (
+                                                _round_cents(
+                                                    start_equity + realized_pnl
+                                                )
+                                                if start_equity is not None
+                                                else float(
+                                                    last_flat_equity or 0.0
+                                                )
+                                            )
+                                            open_pnl = 0.0
+                                        else:
+                                            current_eq, realized_pnl, open_pnl = (
+                                                _stabilize_mid_fill_realized_and_equity(
+                                                    current_eq,
+                                                    is_flat,
+                                                    live_open_pnl,
+                                                    pos_details,
+                                                    is_reverify=False,
+                                                    reverify_live_replace=True,
+                                                )
+                                            )
                                         net_pnl = round(
                                             current_eq - start_equity, 2
                                         )
@@ -50177,10 +51151,14 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     has_options=has_options,
                     pre_poll_hwm_profit=pre_poll_hwm_profit,
                     on_before_stop_checks=(
-                        None if snap_was_cached else _on_before_stop_checks
+                        None
+                        if (snap_was_cached or _intra_flatten_held)
+                        else _on_before_stop_checks
                     ),
                     suppress_mutations=(
-                        (not _initial_positions_verified) or snap_was_cached
+                        (not _initial_positions_verified)
+                        or snap_was_cached
+                        or _intra_flatten_held
                     ),
                     defer_alarm_seeds=True,
                     reverify_deferred=reverify_deferred_cached,
@@ -50571,6 +51549,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                 if (
                     _poll_still_valid()
                     and not snap_was_cached
+                    and not _intra_flatten_held
                     and not reverify_deferred_cached
                     and is_flat
                     and is_locked_down
@@ -50594,6 +51573,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
 
                 if (
                     not snap_was_cached
+                    and not _intra_flatten_held
                     and not reverify_deferred_cached
                     and not is_demo_mode_active(poll_ad)
                 ):
@@ -50685,6 +51665,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                 spark_snap_arg = None
                 if (
                     is_fresh_hud_snap
+                    and not _intra_flatten_held
                     and _initial_positions_verified
                     and not force_reanchor
                 ):
