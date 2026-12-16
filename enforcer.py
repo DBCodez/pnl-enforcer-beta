@@ -5,7 +5,7 @@ Not financial advice; no guarantee of loss prevention; not affiliated with Schwa
 See LICENSE.txt for full terms, limitation of liability, and indemnification.
 """
 
-APP_VERSION = "0.9.108"
+APP_VERSION = "0.9.109"
 
 import os
 import io
@@ -5542,7 +5542,7 @@ def maybe_warm_schwab_cancel_memo_async(ad, expected_epoch=None):
             ad._record_cancel_cold_memo_from_120h(acct_id, j_w, obs_utc)
         except Exception as bg_e:
             err_s = str(bg_e)
-            if "429" in err_s or "too many requests" in err_s.lower():
+            if _is_http_429(exc_v=bg_e):
                 ad._rate_limit_until = max(
                     float(getattr(ad, "_rate_limit_until", 0.0) or 0.0),
                     time.time() + 2.5,
@@ -6004,6 +6004,105 @@ def is_uncloseable_fractional_qty(account_id, symbol, qty):
     return (str(account_id or ""), str(symbol or "").strip()) in _uncloseable_fractional_syms
 
 
+_OPTION_WING_ROOT_ALIASES = {
+    "SPXW": "SPX",
+    "NDXP": "NDX",
+    "RUTW": "RUT",
+}
+
+
+def _extract_option_wing_group_key(symbol, meta=None):
+    """Extracts canonical `(underlying_root, option_right)` spread-wing bucket
+    for short-before-long option barriers with three-tier fail-closed fallback:
+      1) `(canon_root, 'C'|'P')` when both root and right parse;
+      2) `(canon_root, '*')` when only root parses (blocks C & P on that root);
+      3) `('*', '*')` when root itself is unparseable (whole-batch fallback)."""
+    raw_root = ""
+    right = ""
+    sym_s = str(symbol or "").strip().upper()
+    occ_re = re.compile(r"^([A-Z0-9./]+?)\s*(\d{2})(\d{2})(\d{2})([CP])(\d{8})$")
+    disp_re = re.compile(
+        r"^([A-Z0-9./]+)\s+\d{4}-\d{2}-\d{2}\s+[\d.]+([CP])(?:\s*\(OPT\))?$"
+    )
+
+    if isinstance(meta, dict):
+        m_und = str(meta.get("underlying") or "").strip().upper()
+        if (
+            m_und
+            and m_und not in ("UNKNOWN", "UNKNOWN_OPT")
+            and not occ_re.match(m_und)
+            and not disp_re.match(m_und)
+            and re.match(r"^[A-Z0-9./]{1,10}$", m_und)
+            and re.search(r"[A-Z]", m_und)
+        ):
+            raw_root = m_und
+        m_ot = str(meta.get("option_type") or "").strip().upper()
+        if m_ot[:1] in ("C", "P"):
+            right = m_ot[:1]
+
+    if not raw_root or not right:
+        cand_strs = [sym_s]
+        if isinstance(meta, dict):
+            for mk in ("raw_symbol", "display_sym", "underlying"):
+                mv = str(meta.get(mk) or "").strip().upper()
+                if mv and mv not in cand_strs:
+                    cand_strs.append(mv)
+        for cs in cand_strs:
+            if not cs:
+                continue
+            m_occ = occ_re.match(cs)
+            if m_occ:
+                if not raw_root:
+                    raw_root = m_occ.group(1)
+                if not right:
+                    right = m_occ.group(5)
+                break
+            m_disp = disp_re.match(cs)
+            if m_disp:
+                if not raw_root:
+                    raw_root = m_disp.group(1)
+                if not right:
+                    right = m_disp.group(2)
+                break
+
+    if not raw_root and sym_s:
+        m_partial = re.match(
+            r"^([A-Z0-9./]{1,10})\s+\d{4}-\d{2}-\d{2}\b", sym_s
+        )
+        if m_partial:
+            cand_r = m_partial.group(1)
+            if cand_r not in ("UNKNOWN", "UNKNOWN_OPT") and re.search(r"[A-Z]", cand_r):
+                raw_root = cand_r
+
+    if not raw_root or not re.search(r"[A-Z]", raw_root) or raw_root in ("UNKNOWN", "UNKNOWN_OPT"):
+        return ("*", "*")
+
+    canon_root = _OPTION_WING_ROOT_ALIASES.get(raw_root, raw_root)
+    m_adj = re.match(r"^([A-Z./]+)\d+$", canon_root)
+    if m_adj:
+        canon_root = _OPTION_WING_ROOT_ALIASES.get(m_adj.group(1), m_adj.group(1))
+    if not canon_root or not re.search(r"[A-Z]", canon_root) or canon_root in ("UNKNOWN", "UNKNOWN_OPT"):
+        return ("*", "*")
+    return (canon_root, right if right in ("C", "P") else "*")
+
+
+def _option_wing_matches_blocked(
+    l_root, l_right, blocked_groups, blocked_roots, blocked_all
+):
+    """Returns True if a long option leg `(l_root, l_right)` falls under any
+    blocked/uncovered short option wing group (including `(root, '*')` and
+    `('*', '*')` fail-closed wildcards)."""
+    if blocked_all:
+        return True
+    if l_root == "*":
+        return bool(blocked_groups or blocked_roots)
+    if (l_root, "*") in blocked_groups:
+        return True
+    if l_right == "*":
+        return l_root in blocked_roots
+    return (l_root, l_right) in blocked_groups
+
+
 def _utc_to_eastern_naive(utc_dt):
     """Converts a UTC (or timezone-aware) datetime into naive US/Eastern time
     using deterministic US DST rules (zero dependency on Windows tzdata)."""
@@ -6270,6 +6369,89 @@ def _is_definitive_broker_order_rejection(exc):
     ):
         return True
     return False
+
+
+def _is_duplicate_client_oid_error(code_v=None, exc_v=None, resp_text=""):
+    """Detects explicit broker duplicate-client_order_id rejections (e.g. Webull
+    error codes/messages matching duplicate/already-exists/repeat alongside
+    client_order_id/order_id/order) while strictly excluding HTTP 2xx, 401, 408,
+    429, 5xx, and network/socket timeouts."""
+    if exc_v is not None:
+        if isinstance(
+            exc_v,
+            (
+                TimeoutError,
+                socket.timeout,
+                ConnectionError,
+                http.client.HTTPException,
+            ),
+        ):
+            return False
+        if (
+            isinstance(exc_v, OSError)
+            and not hasattr(exc_v, "http_status")
+            and not hasattr(exc_v, "get_http_status")
+        ):
+            return False
+    st_i = _extract_sdk_http_status(code_v=code_v, exc_v=exc_v)
+    if isinstance(st_i, int):
+        if st_i < 400 or st_i in (401, 403, 408, 429) or st_i >= 500:
+            return False
+    parts = []
+    if exc_v is not None:
+        for attr_g, attr_raw in (
+            ("get_error_code", "error_code"),
+            ("get_error_msg", "error_msg"),
+        ):
+            fn_a = getattr(exc_v, attr_g, None)
+            val_a = None
+            if callable(fn_a):
+                try:
+                    val_a = fn_a()
+                except Exception:
+                    val_a = None
+            if val_a is None:
+                val_a = getattr(exc_v, attr_raw, None)
+            if val_a:
+                parts.append(str(val_a))
+        parts.append(str(exc_v))
+    if resp_text:
+        parts.append(str(resp_text))
+    if code_v is not None and not isinstance(code_v, (int, bool)):
+        parts.append(str(code_v))
+    blob = " ".join(p for p in parts if p).strip().lower()
+    if not blob:
+        return False
+    if st_i is None and any(
+        tok in blob
+        for tok in (
+            "timed out",
+            "timeout",
+            "connection reset",
+            "connection aborted",
+            "broken pipe",
+            "eof occurred",
+            "too many requests",
+            "too_many_requests",
+        )
+    ):
+        return False
+    norm = re.sub(r"[_-]+", " ", blob)
+    has_dup = bool(
+        re.search(
+            r"\b(?:duplicat[a-z]*|already\s+exist[a-z]*|repeat[a-z]*)\b",
+            norm,
+        )
+    )
+    if not has_dup:
+        return False
+    has_oid_ctx = bool(
+        re.search(
+            r"\b(?:client\s*order\s*id|clientorderid|client\s*oid|order\s*id|orderid|order)\b",
+            norm,
+        )
+    )
+    return has_oid_ctx
 
 
 def _is_webull_pending_cancel(code_val=None, exc=None, order_dict=None):
@@ -18981,8 +19163,10 @@ def _extract_sdk_http_status(code_v=None, exc_v=None):
     """Extracts an integer HTTP status (100..599) from an explicit status code
     or broker SDK exception without touching raw account/order payloads."""
     try:
-        if isinstance(code_v, int) and 100 <= code_v <= 599:
+        if isinstance(code_v, int) and not isinstance(code_v, bool) and 100 <= code_v <= 599:
             return code_v
+        if isinstance(code_v, str) and re.fullmatch(r"[1-5]\d{2}", code_v.strip()):
+            return int(code_v.strip())
         if exc_v is None:
             return None
         g_st = getattr(exc_v, "get_http_status", None)
@@ -19012,18 +19196,27 @@ def _extract_sdk_http_status(code_v=None, exc_v=None):
 
 
 def _is_wb_429(code_v=None, exc_v=None):
-    """Pure HTTP 429 / TOO_MANY_REQUESTS classifier for Webull SDK responses
-    and ServerExceptions with zero rate-limit state side effects."""
+    """Pure HTTP 429 / TOO_MANY_REQUESTS classifier for broker SDK responses
+    and exceptions with zero rate-limit state side effects."""
     st_i = _extract_sdk_http_status(code_v=code_v, exc_v=exc_v)
     if st_i == 429:
         return True
     low_msg = str(exc_v or code_v or "").lower()
-    return bool(
-        re.search(
-            r"(?<![a-z0-9])429(?![a-z0-9])|too[_\s]+many[_\s]+requests",
-            low_msg,
-        )
-    )
+    if re.search(r"too[_\s]+many[_\s]+requests", low_msg):
+        return True
+    if st_i is not None:
+        return False
+    return bool(re.search(r"(?<![a-z0-9])429(?![a-z0-9])", low_msg))
+
+
+_is_http_429 = _is_wb_429
+
+
+def _is_wb_401(code_v=None, exc_v=None):
+    """Pure HTTP 401 classifier strictly via integer HTTP status extraction
+    (zero raw substring matching on exception text so RequestID UUIDs/payloads
+    never false-match, and HTTP 403 permission blocks are never retried as 401)."""
+    return _extract_sdk_http_status(code_v=code_v, exc_v=exc_v) == 401
 
 
 def _format_safe_sdk_order_err(exc_v=None, code_v=None, ep_name=None):
@@ -19117,6 +19310,7 @@ class SchwabAdapter:
         self._token_hard_expired = False
         self._verify_active_until = 0.0
         self.last_cancel_sweep_incomplete = False
+        self._fast_flatten_resweep_pending = False
         self._cancel_cold_memo = {}
         self._cancel_memo_warm_inflight = False
         self._cancel_memo_last_attempt_ts = {}
@@ -20195,7 +20389,10 @@ class SchwabAdapter:
         return True
 
     def cancel_all_working_orders(
-        self, preserve_market_close_map=None, cancel_options=True
+        self,
+        preserve_market_close_map=None,
+        cancel_options=True,
+        preserve_option_close_map=None,
     ):
         self._ensure_orders_cache_infra()
         self.last_preserved_close_qty = {}
@@ -20569,6 +20766,34 @@ class SchwabAdapter:
         preserved_any = False
         attempted_any = False
         cancelled_oco_groups = set()
+
+        def _collect_active_schwab_leaf_legs(ord_node, _seen=None):
+            if not isinstance(ord_node, dict):
+                return []
+            if _seen is None:
+                _seen = set()
+            ptr_i = id(ord_node)
+            if ptr_i in _seen:
+                return []
+            _seen.add(ptr_i)
+            st_u = str(ord_node.get("status") or "").strip().upper()
+            if st_u in terminal_cascade_statuses:
+                return []
+            out_legs = [
+                lg
+                for lg in (ord_node.get("orderLegCollection") or [])
+                if isinstance(lg, dict)
+            ]
+            for c_key in ("childOrderStrategies", "replacingOrderCollection"):
+                c_list = ord_node.get(c_key)
+                if isinstance(c_list, list):
+                    for ch in c_list:
+                        if isinstance(ch, dict):
+                            out_legs.extend(
+                                _collect_active_schwab_leaf_legs(ch, _seen)
+                            )
+            return out_legs
+
         for order, oco_gid in candidates:
             status = str(order.get("status") or "").upper()
             if status not in active_statuses:
@@ -20618,8 +20843,9 @@ class SchwabAdapter:
                 )
                 continue
 
-            if not cancel_options and legs:
-                all_opt_closing = all(
+            if not cancel_options:
+                active_leaf_legs = _collect_active_schwab_leaf_legs(order)
+                all_opt_closing = bool(active_leaf_legs) and all(
                     str(
                         (lg.get("instrument") or {}).get(
                             "assetType", ""
@@ -20628,7 +20854,7 @@ class SchwabAdapter:
                     == "OPTION"
                     and str(lg.get("instruction") or "").upper()
                     in ("SELL_TO_CLOSE", "BUY_TO_CLOSE")
-                    for lg in legs
+                    for lg in active_leaf_legs
                 )
                 if all_opt_closing:
                     preserved_any = True
@@ -22022,8 +22248,7 @@ class SchwabAdapter:
                     f"get_open_equity_positions HTTP {resp.status_code}"
                 )
         except Exception as e:
-            err_s = str(e)
-            if "429" in err_s or "too many requests" in err_s.lower():
+            if _is_http_429(exc_v=e):
                 self._record_schwab_429_backoff()
                 log_event(
                     "WARN",
@@ -22190,8 +22415,7 @@ class SchwabAdapter:
                     f"Schwab get_open_option_positions HTTP {resp.status_code}"
                 )
         except Exception as e:
-            err_s = str(e)
-            if "429" in err_s or "too many requests" in err_s.lower():
+            if _is_http_429(exc_v=e):
                 self._record_schwab_429_backoff()
                 log_event(
                     "WARN",
@@ -22244,11 +22468,46 @@ class SchwabAdapter:
             open_opt_positions,
             key=lambda item: (0 if item[1] < 0 else 1, str(item[0])),
         )
+        uncovered_short_wing_groups = set()
+        uncovered_short_roots = set()
+        uncovered_short_all = False
+
+        def _mark_uncovered_short_wing(g_root, g_right):
+            nonlocal uncovered_short_all
+            if g_root == "*":
+                uncovered_short_all = True
+            else:
+                uncovered_short_roots.add(g_root)
+                uncovered_short_wing_groups.add((g_root, g_right))
+            self._fast_flatten_resweep_pending = True
+
+        def _is_long_wing_blocked(l_root, l_right):
+            return _option_wing_matches_blocked(
+                l_root,
+                l_right,
+                uncovered_short_wing_groups,
+                uncovered_short_roots,
+                uncovered_short_all,
+            )
+
+        def _note_short_coverage_after_leg(sym_k, abs_q_k, g_root_k, g_right_k):
+            if float(submitted_ok.get(sym_k, 0.0) or 0.0) < (abs_q_k - 1e-6):
+                _mark_uncovered_short_wing(g_root_k, g_right_k)
+
         for item in sorted_opts:
             symbol = str(item[0]).strip()
             qty = float(item[1])
             abs_q = int(abs(qty))
             if abs_q <= 0:
+                continue
+            g_root, g_right = _extract_option_wing_group_key(symbol)
+            if qty > 0 and _is_long_wing_blocked(g_root, g_right):
+                log_event(
+                    "GUARDRAIL",
+                    f"Holding long option close on {symbol} (+{abs_q}) — "
+                    f"same-underlying/right short leg ({g_root} {g_right}) not yet covered in this pass "
+                    f"to prevent naked-short wing exposure.",
+                )
                 continue
             attempt_ts = time.time()
             pend = self._pending_flatten_cids.get((self.account_id, symbol))
@@ -22278,7 +22537,15 @@ class SchwabAdapter:
                         f"Skipping duplicate Schwab option close on {symbol} "
                         f"(already working={w_q:g}, filled={f_q:g}).",
                     )
-                    submitted_ok[symbol] = float(max(w_q + f_q, pend_sub_q))
+                    eff_cov_q = (
+                        float(max(w_q + f_q, pend_sub_q))
+                        if pend_acc
+                        else float(w_q + f_q)
+                    )
+                    if eff_cov_q > 0.0:
+                        submitted_ok[symbol] = eff_cov_q
+                    if qty < 0:
+                        _note_short_coverage_after_leg(symbol, abs_q, g_root, g_right)
                     continue
 
             self._pending_flatten_cids[(self.account_id, symbol)] = (
@@ -22364,28 +22631,30 @@ class SchwabAdapter:
                         "WARN",
                         f"Schwab option exit order on {symbol} definitively rejected by broker ({e}) — cleared pending order tracker for retry.",
                     )
-                    continue
-                log_event(
-                    "ERROR",
-                    f"Schwab option place_order exception ({symbol}): {e}"
-                )
-                w_q, f_q = self.get_recent_exit_order_coverage(
-                    symbol,
-                    is_short=(qty < 0),
-                    since_epoch=attempt_ts,
-                    is_opt=True,
-                )
-                if (w_q + f_q) > 0:
+                else:
                     log_event(
-                        "FLATTEN",
-                        f"Verified timed-out Schwab option close on {symbol} is live/filled "
-                        f"(working={w_q:g}, filled={f_q:g}); suppressing duplicate.",
+                        "ERROR",
+                        f"Schwab option place_order exception ({symbol}): {e}"
                     )
-                    submitted_ok[symbol] = float(w_q + f_q)
-                elif not self.last_coverage_lookup_failed:
-                    self._pending_flatten_cids.pop(
-                        (self.account_id, symbol), None
+                    w_q, f_q = self.get_recent_exit_order_coverage(
+                        symbol,
+                        is_short=(qty < 0),
+                        since_epoch=attempt_ts,
+                        is_opt=True,
                     )
+                    if (w_q + f_q) > 0:
+                        log_event(
+                            "FLATTEN",
+                            f"Verified timed-out Schwab option close on {symbol} is live/filled "
+                            f"(working={w_q:g}, filled={f_q:g}); suppressing duplicate.",
+                        )
+                        submitted_ok[symbol] = float(w_q + f_q)
+                    elif not self.last_coverage_lookup_failed:
+                        self._pending_flatten_cids.pop(
+                            (self.account_id, symbol), None
+                        )
+            if qty < 0:
+                _note_short_coverage_after_leg(symbol, abs_q, g_root, g_right)
         self.invalidate_cached_snapshots()
         return submitted_ok
 
@@ -22515,7 +22784,15 @@ class SchwabAdapter:
                                     "WARN",
                                     f"Schwab Market Sell {symbol} rejected (HTTP {r.status_code}): {_clip_log_detail(r_txt, 160)}",
                                 )
-                            if is_pure_fractional:
+                            sc_st_s = _extract_sdk_http_status(
+                                code_v=getattr(r, "status_code", None)
+                            )
+                            if (
+                                is_pure_fractional
+                                and isinstance(sc_st_s, int)
+                                and 400 <= sc_st_s < 500
+                                and sc_st_s not in (401, 408, 429)
+                            ):
                                 mark_uncloseable_fractional_sym(
                                     self.account_id, symbol, f_qty
                                 )
@@ -22556,7 +22833,15 @@ class SchwabAdapter:
                                     "WARN",
                                     f"Schwab Buy-to-Cover {symbol} rejected (HTTP {r.status_code}): {_clip_log_detail(r_txt, 160)}",
                                 )
-                            if is_pure_fractional:
+                            sc_st_b = _extract_sdk_http_status(
+                                code_v=getattr(r, "status_code", None)
+                            )
+                            if (
+                                is_pure_fractional
+                                and isinstance(sc_st_b, int)
+                                and 400 <= sc_st_b < 500
+                                and sc_st_b not in (401, 408, 429)
+                            ):
                                 mark_uncloseable_fractional_sym(
                                     self.account_id, symbol, f_qty
                                 )
@@ -22705,7 +22990,11 @@ class SchwabAdapter:
                                     f"Schwab EXT Limit Cover {symbol} rejected (HTTP {r.status_code}): {_clip_log_detail(r_txt, 160)}",
                                 )
             except Exception as e:
-                if is_pure_fractional:
+                is_def_rej_sc = (
+                    _is_definitive_broker_order_rejection(e)
+                    and not _is_wb_401(exc_v=e)
+                )
+                if is_pure_fractional and is_def_rej_sc:
                     self._pending_flatten_cids.pop(
                         (self.account_id, symbol), None
                     )
@@ -23180,7 +23469,7 @@ class SchwabAdapter:
                 )
         except Exception as e:
             err_s = str(e)
-            if "429" in err_s or "too many requests" in err_s.lower():
+            if _is_http_429(exc_v=e):
                 now_se429, should_log_se = self._record_schwab_429_backoff(
                     consume_log_slot=True
                 )
@@ -23317,11 +23606,13 @@ class WebullAdapter:
         self._fast_auth_deferred = False
         self._token_hard_expired = False
         self.last_cancel_sweep_incomplete = False
+        self._fast_flatten_resweep_pending = False
         self._trade_perm_lock = threading.Lock()
         self._trade_perm_cache = {}
         self._wb_session_lock = threading.Lock()
         self._wb_http_session = None
         self._wb_pooling_active = False
+        self._wb_pool_diag_tls = threading.local()
         self.last_error = ""
 
     def _ensure_wb_http_session_infra(self):
@@ -23331,6 +23622,16 @@ class WebullAdapter:
             self._wb_http_session = None
         if not hasattr(self, "_wb_pooling_active"):
             self._wb_pooling_active = False
+        if not hasattr(self, "_wb_pool_diag_tls") or self._wb_pool_diag_tls is None:
+            self._wb_pool_diag_tls = threading.local()
+
+    def _reset_wb_pooled_retry_flag(self):
+        self._ensure_wb_http_session_infra()
+        self._wb_pool_diag_tls.last_pooled_retry = 0
+
+    def _get_wb_pooled_retry_flag(self):
+        tls_o = getattr(self, "_wb_pool_diag_tls", None)
+        return int(getattr(tls_o, "last_pooled_retry", 0) or 0)
 
     @staticmethod
     def _build_wb_pooled_session():
@@ -23506,6 +23807,22 @@ class WebullAdapter:
             )
 
         def _wrapped_make_http_response(*args, **kwargs):
+            req_arg = (
+                kwargs.get("request")
+                if "request" in kwargs
+                else (args[1] if len(args) > 1 else None)
+            )
+            orig_req_headers = None
+            try:
+                if req_arg is not None and callable(
+                    getattr(req_arg, "get_headers", None)
+                ):
+                    hdrs_pre = req_arg.get_headers()
+                    if isinstance(hdrs_pre, dict):
+                        orig_req_headers = dict(hdrs_pre)
+            except Exception:
+                orig_req_headers = None
+
             resp_obj = orig_make_http(*args, **kwargs)
             try:
                 if resp_obj is None or not all(
@@ -23518,16 +23835,42 @@ class WebullAdapter:
                 return resp_obj
 
             def _pooled_get_response_object():
+                self._ensure_wb_http_session_infra()
+                self._wb_pool_diag_tls.last_pooled_retry = 0
+                cur_resp = resp_obj
+                first_conn_err = None
                 for attempt_idx in (0, 1):
+                    if attempt_idx == 1:
+                        self._wb_pool_diag_tls.last_pooled_retry = 1
+                        try:
+                            if orig_req_headers is not None and req_arg is not None:
+                                hdrs_cur = req_arg.get_headers()
+                                if isinstance(hdrs_cur, dict):
+                                    hdrs_cur.clear()
+                                    hdrs_cur.update(orig_req_headers)
+                            cur_resp = orig_make_http(*args, **kwargs)
+                            if (
+                                cur_resp is None
+                                or not all(
+                                    hasattr(cur_resp, a_n) for a_n in req_attrs
+                                )
+                                or str(cur_resp.get_method() or "").upper() != "GET"
+                            ):
+                                raise first_conn_err
+                        except Exception as re_sign_err:
+                            if re_sign_err is first_conn_err:
+                                raise
+                            raise first_conn_err from re_sign_err
                     sess = self._get_or_create_wb_http_session()
                     try:
-                        return _send_get_once(sess, resp_obj)
+                        return _send_get_once(sess, cur_resp)
                     except requests.exceptions.Timeout:
                         self._flush_wb_http_session()
                         raise
-                    except requests.exceptions.ConnectionError:
+                    except requests.exceptions.ConnectionError as ce:
                         self._flush_wb_http_session()
                         if attempt_idx == 0:
+                            first_conn_err = ce
                             continue
                         raise
                     except IOError:
@@ -24258,8 +24601,7 @@ class WebullAdapter:
                 full_txt = f"{err_ms} {str(e)}".strip()
                 low_e = f"{err_cd} {full_txt}".lower()
                 if (
-                    http_st == 429
-                    or "429" in low_e
+                    _is_wb_429(code_v=http_st, exc_v=e)
                     or "too_many_requests" in low_e
                     or "too many requests" in low_e
                 ):
@@ -24700,6 +25042,7 @@ class WebullAdapter:
             return added, next_k
 
         used_list_v3 = False
+        wb_401_retry_budget = 1
         if hasattr(self.trade_client, "order_v3") and hasattr(
             self.trade_client.order_v3, "list_order_open"
         ):
@@ -24744,6 +25087,20 @@ class WebullAdapter:
                         )
                         if oo_exc is None and oo_st == 200:
                             break
+                        if (
+                            _oo_try == 0
+                            and wb_401_retry_budget > 0
+                            and _is_wb_401(code_v=oo_st, exc_v=oo_exc)
+                        ):
+                            wb_401_retry_budget = 0
+                            log_event(
+                                "WARN",
+                                f"Webull list_order_open HTTP 401 (page {p_idx}) — retrying once after 0.15s.",
+                            )
+                            _touch_data_loop_heartbeat()
+                            time.sleep(0.15)
+                            _touch_data_loop_heartbeat()
+                            continue
                         if (
                             p_idx >= 1
                             and _oo_try == 0
@@ -24790,40 +25147,68 @@ class WebullAdapter:
             return collected
 
         res = None
-        if hasattr(self.trade_client, "order_v3") and hasattr(
-            self.trade_client.order_v3, "get_order_open"
-        ):
-            self._last_ord_call_ts = time.time()
+        for _fb_try in range(2):
+            res = None
+            fb_exc = None
             try:
-                res = self.trade_client.order_v3.get_order_open(
-                    account_id=self.account_id, page_size=100
+                if hasattr(self.trade_client, "order_v3") and hasattr(
+                    self.trade_client.order_v3, "get_order_open"
+                ):
+                    self._last_ord_call_ts = time.time()
+                    try:
+                        res = self.trade_client.order_v3.get_order_open(
+                            account_id=self.account_id, page_size=100
+                        )
+                    except TypeError:
+                        res = self.trade_client.order_v3.get_order_open(
+                            account_id=self.account_id
+                        )
+                    finally:
+                        self._last_ord_call_ts = time.time()
+                elif hasattr(self.trade_client, "order_v2") and hasattr(
+                    self.trade_client.order_v2, "get_order_open"
+                ):
+                    self._last_ord_call_ts = time.time()
+                    try:
+                        res = self.trade_client.order_v2.get_order_open(
+                            account_id=self.account_id, page_size=100
+                        )
+                    except TypeError:
+                        res = self.trade_client.order_v2.get_order_open(
+                            account_id=self.account_id
+                        )
+                    finally:
+                        self._last_ord_call_ts = time.time()
+                elif hasattr(self.trade_client, "get_open_orders"):
+                    self._last_ord_call_ts = time.time()
+                    try:
+                        res = self.trade_client.get_open_orders(self.account_id)
+                    finally:
+                        self._last_ord_call_ts = time.time()
+                else:
+                    break
+            except Exception as _fe:
+                fb_exc = _fe
+            fb_st = getattr(res, "status_code", None) if res is not None else None
+            if fb_exc is None and fb_st == 200:
+                break
+            if (
+                _fb_try == 0
+                and wb_401_retry_budget > 0
+                and _is_wb_401(code_v=fb_st, exc_v=fb_exc)
+            ):
+                wb_401_retry_budget = 0
+                log_event(
+                    "WARN",
+                    "Webull get_order_open HTTP 401 — retrying once after 0.15s.",
                 )
-            except TypeError:
-                res = self.trade_client.order_v3.get_order_open(
-                    account_id=self.account_id
-                )
-            finally:
-                self._last_ord_call_ts = time.time()
-        elif hasattr(self.trade_client, "order_v2") and hasattr(
-            self.trade_client.order_v2, "get_order_open"
-        ):
-            self._last_ord_call_ts = time.time()
-            try:
-                res = self.trade_client.order_v2.get_order_open(
-                    account_id=self.account_id, page_size=100
-                )
-            except TypeError:
-                res = self.trade_client.order_v2.get_order_open(
-                    account_id=self.account_id
-                )
-            finally:
-                self._last_ord_call_ts = time.time()
-        elif hasattr(self.trade_client, "get_open_orders"):
-            self._last_ord_call_ts = time.time()
-            try:
-                res = self.trade_client.get_open_orders(self.account_id)
-            finally:
-                self._last_ord_call_ts = time.time()
+                _touch_data_loop_heartbeat()
+                time.sleep(0.15)
+                _touch_data_loop_heartbeat()
+                continue
+            if fb_exc is not None:
+                raise fb_exc
+            break
 
         if res is not None and getattr(res, "status_code", None) == 200:
             raw_fb_payload = res.json()
@@ -24984,29 +25369,59 @@ class WebullAdapter:
         if need_detail_lookup:
             cid = pend[0]
             d_obj = None
+            wb_401_retry_budget = 1
             try:
-                if hasattr(self.trade_client, "order_v3") and hasattr(
-                    self.trade_client.order_v3, "get_order_detail"
-                ):
-                    self._last_ord_call_ts = time.time()
-                    try:
-                        d_res = self.trade_client.order_v3.get_order_detail(
-                            self.account_id, cid
-                        )
-                    finally:
-                        self._last_ord_call_ts = time.time()
-                elif hasattr(self.trade_client, "order") and hasattr(
-                    self.trade_client.order, "query_order_detail"
-                ):
-                    self._last_ord_call_ts = time.time()
-                    try:
-                        d_res = self.trade_client.order.query_order_detail(
-                            self.account_id, cid
-                        )
-                    finally:
-                        self._last_ord_call_ts = time.time()
-                else:
+                d_res = None
+                for _d_try in range(2):
                     d_res = None
+                    d_exc = None
+                    try:
+                        if hasattr(self.trade_client, "order_v3") and hasattr(
+                            self.trade_client.order_v3, "get_order_detail"
+                        ):
+                            self._last_ord_call_ts = time.time()
+                            try:
+                                d_res = self.trade_client.order_v3.get_order_detail(
+                                    self.account_id, cid
+                                )
+                            finally:
+                                self._last_ord_call_ts = time.time()
+                        elif hasattr(self.trade_client, "order") and hasattr(
+                            self.trade_client.order, "query_order_detail"
+                        ):
+                            self._last_ord_call_ts = time.time()
+                            try:
+                                d_res = self.trade_client.order.query_order_detail(
+                                    self.account_id, cid
+                                )
+                            finally:
+                                self._last_ord_call_ts = time.time()
+                        else:
+                            break
+                    except Exception as _de:
+                        d_exc = _de
+                    d_st = (
+                        getattr(d_res, "status_code", None)
+                        if d_res is not None
+                        else None
+                    )
+                    if d_exc is None and d_st == 200:
+                        break
+                    if (
+                        _d_try == 0
+                        and wb_401_retry_budget > 0
+                        and _is_wb_401(code_v=d_st, exc_v=d_exc)
+                    ):
+                        wb_401_retry_budget = 0
+                        log_event(
+                            "WARN",
+                            f"Webull get_order_detail ({_mask_last4(cid)}) HTTP 401 — retrying once after 0.15s.",
+                        )
+                        _touch_data_loop_heartbeat()
+                        time.sleep(0.15)
+                        _touch_data_loop_heartbeat()
+                        continue
+                    break
                 if (
                     d_res is not None
                     and getattr(d_res, "status_code", None) == 200
@@ -25026,26 +25441,56 @@ class WebullAdapter:
             if d_obj is None:
                 try:
                     t_res = None
-                    if hasattr(self.trade_client, "order") and hasattr(
-                        self.trade_client.order, "list_today_orders"
-                    ):
-                        self._last_ord_call_ts = time.time()
+                    for _t_try in range(2):
+                        t_res = None
+                        t_exc = None
                         try:
-                            t_res = self.trade_client.order.list_today_orders(
-                                self.account_id, page_size=100
+                            if hasattr(self.trade_client, "order") and hasattr(
+                                self.trade_client.order, "list_today_orders"
+                            ):
+                                self._last_ord_call_ts = time.time()
+                                try:
+                                    t_res = self.trade_client.order.list_today_orders(
+                                        self.account_id, page_size=100
+                                    )
+                                finally:
+                                    self._last_ord_call_ts = time.time()
+                            elif hasattr(self.trade_client, "order_v3") and hasattr(
+                                self.trade_client.order_v3, "list_order_history"
+                            ):
+                                self._last_ord_call_ts = time.time()
+                                try:
+                                    t_res = self.trade_client.order_v3.list_order_history(
+                                        self.account_id
+                                    )
+                                finally:
+                                    self._last_ord_call_ts = time.time()
+                            else:
+                                break
+                        except Exception as _te:
+                            t_exc = _te
+                        t_st = (
+                            getattr(t_res, "status_code", None)
+                            if t_res is not None
+                            else None
+                        )
+                        if t_exc is None and t_st == 200:
+                            break
+                        if (
+                            _t_try == 0
+                            and wb_401_retry_budget > 0
+                            and _is_wb_401(code_v=t_st, exc_v=t_exc)
+                        ):
+                            wb_401_retry_budget = 0
+                            log_event(
+                                "WARN",
+                                "Webull order coverage history lookup HTTP 401 — retrying once after 0.15s.",
                             )
-                        finally:
-                            self._last_ord_call_ts = time.time()
-                    elif hasattr(self.trade_client, "order_v3") and hasattr(
-                        self.trade_client.order_v3, "list_order_history"
-                    ):
-                        self._last_ord_call_ts = time.time()
-                        try:
-                            t_res = self.trade_client.order_v3.list_order_history(
-                                self.account_id
-                            )
-                        finally:
-                            self._last_ord_call_ts = time.time()
+                            _touch_data_loop_heartbeat()
+                            time.sleep(0.15)
+                            _touch_data_loop_heartbeat()
+                            continue
+                        break
                     if (
                         t_res is not None
                         and getattr(t_res, "status_code", None) == 200
@@ -25127,7 +25572,10 @@ class WebullAdapter:
         return working_qty, filled_qty
 
     def cancel_all_working_orders(
-        self, preserve_market_close_map=None, cancel_options=True
+        self,
+        preserve_market_close_map=None,
+        cancel_options=True,
+        preserve_option_close_map=None,
     ):
         self.last_preserved_close_qty = {}
         self.last_cancel_failed_syms = set()
@@ -25135,11 +25583,140 @@ class WebullAdapter:
         self.last_pending_cancel_qty = {}
         self._last_pending_cancel_cids = set()
         self.last_cancel_sweep_incomplete = False
+        snap_gen_at_start = getattr(self, "_snapshot_gen", 0)
+        wb_401_retry_budget = 1
         preserve_map = (
             dict(preserve_market_close_map)
             if isinstance(preserve_market_close_map, dict)
             else {}
         )
+        opt_close_map = None
+        opt_canon_key_map = {}
+        opt_close_map_loaded = False
+        opt_close_map_unverified = False
+        if isinstance(preserve_option_close_map, dict):
+            opt_close_map = {}
+            for k_o, v_o in preserve_option_close_map.items():
+                ks = str(k_o or "").strip()
+                if ks:
+                    try:
+                        opt_close_map[ks] = float(v_o)
+                        opt_canon_key_map[ks] = ks
+                    except Exception:
+                        pass
+            opt_close_map_loaded = True
+        opt_preserved_groups = {}
+
+        def _index_opt_positions(opt_rows):
+            idx_m = {}
+            canon_m = {}
+            for row in opt_rows or []:
+                if not isinstance(row, (list, tuple)) or len(row) < 2:
+                    continue
+                d_sym = str(row[0] or "").strip()
+                try:
+                    q_val = float(row[1])
+                except Exception:
+                    continue
+                if abs(q_val) <= 1e-6:
+                    continue
+                if d_sym:
+                    idx_m[d_sym] = q_val
+                    canon_m[d_sym] = d_sym
+                r_meta = (
+                    row[2]
+                    if len(row) >= 3 and isinstance(row[2], dict)
+                    else {}
+                )
+                r_raw = str(r_meta.get("raw_symbol") or "").strip()
+                r_und = str(r_meta.get("underlying") or "").strip()
+                if r_raw and r_raw != r_und:
+                    idx_m[r_raw] = q_val
+                    canon_m[r_raw] = d_sym or r_raw
+            return idx_m, canon_m
+
+        def _ensure_opt_close_map():
+            nonlocal opt_close_map, opt_canon_key_map
+            nonlocal opt_close_map_loaded, opt_close_map_unverified
+            if opt_close_map_loaded:
+                return
+            opt_close_map_loaded = True
+            cached_opt = None
+            with self._cache_lock:
+                if self._snapshot_gen == snap_gen_at_start:
+                    cached_opt = self._last_open_opt.get(self.account_id)
+            if cached_opt and 0.0 <= (time.time() - float(cached_opt[0])) <= 15.0:
+                opt_close_map, opt_canon_key_map = _index_opt_positions(
+                    cached_opt[1]
+                )
+                return
+            live_opt = self.get_open_option_positions(
+                allow_stale_cache=False, pace_for_verify=True
+            )
+            if live_opt is None:
+                opt_close_map = None
+                opt_canon_key_map = {}
+                opt_close_map_unverified = True
+            else:
+                opt_close_map, opt_canon_key_map = _index_opt_positions(
+                    live_opt
+                )
+
+        def _wb_cancel_order_sort_key(ord_d):
+            if cancel_options or not isinstance(ord_d, dict):
+                return 2
+            if not self._is_wb_option_order(ord_d):
+                return 2
+            o_legs_s = [
+                lg for lg in (ord_d.get("legs") or []) if isinstance(lg, dict)
+            ]
+            if len(o_legs_s) > 1:
+                return 2
+            top_int = str(
+                ord_d.get("position_intent") or ord_d.get("intent") or ""
+            ).strip().upper()
+            leg_int = (
+                str(
+                    o_legs_s[0].get("position_intent")
+                    or o_legs_s[0].get("intent")
+                    or ""
+                ).strip().upper()
+                if len(o_legs_s) == 1
+                else ""
+            )
+            if top_int or leg_int:
+                return 2
+            ot_s = str(
+                ord_d.get("order_type")
+                or ord_d.get("orderType")
+                or (
+                    (
+                        o_legs_s[0].get("order_type")
+                        or o_legs_s[0].get("orderType")
+                        or ""
+                    )
+                    if len(o_legs_s) == 1
+                    else ""
+                )
+                or ""
+            ).strip().upper()
+            if (
+                ot_s
+                in (
+                    "STOP",
+                    "STOP_LOSS",
+                    "STOP_LIMIT",
+                    "STOP_LOSS_LIMIT",
+                    "TRAILING_STOP",
+                    "TRAILING_STOP_LOSS",
+                )
+                or "STOP" in ot_s
+            ):
+                return 0
+            if ord_d.get("_wb_oco_gid"):
+                return 1
+            return 2
+
         try:
             orders = self._fetch_all_open_orders_webull()
             if orders is None or getattr(
@@ -25155,7 +25732,12 @@ class WebullAdapter:
                 verified_200_closing = []
                 pending_cancel_groups = {}
                 failed_close_groups = {}
-                for o in orders:
+                ordered_orders = (
+                    sorted(orders, key=_wb_cancel_order_sort_key)
+                    if not cancel_options
+                    else orders
+                )
+                for o in ordered_orders:
                     cid = (
                         o.get("client_order_id")
                         or o.get("order_id")
@@ -25163,12 +25745,8 @@ class WebullAdapter:
                     if cid:
                         masked_cid = _mask_last4(cid)
                         cid_str = str(cid).strip()
-                        o_itype = str(
-                            o.get("instrument_type")
-                            or o.get("asset_type")
-                            or "EQUITY"
-                        ).upper()
-                        o_is_opt = ("OPT" in o_itype) or bool(o.get("legs"))
+                        o_is_opt = self._is_wb_option_order(o)
+                        o_meta = {}
                         if o_is_opt:
                             o_meta = self._parse_option_contract_meta(o)
                             o_sym = o_meta.get("display_sym") or o_meta.get(
@@ -25196,43 +25774,32 @@ class WebullAdapter:
                             )
                             continue
 
-                        if not cancel_options and o_is_opt:
-                            o_intent = str(
-                                o.get("position_intent") or ""
-                            ).upper()
-                            o_legs = [
-                                lg
-                                for lg in (o.get("legs") or [])
-                                if isinstance(lg, dict)
-                            ]
-                            if o_legs:
-                                all_opt_closing = all(
-                                    str(
-                                        lg.get("position_intent") or o_intent
-                                    ).upper()
-                                    in ("SELL_TO_CLOSE", "BUY_TO_CLOSE")
-                                    for lg in o_legs
-                                )
-                            else:
-                                all_opt_closing = o_intent in (
-                                    "SELL_TO_CLOSE",
-                                    "BUY_TO_CLOSE",
-                                )
-                            if all_opt_closing:
-                                preserved_any = True
-                                log_event(
-                                    "FLATTEN",
-                                    f"Preserving protective/closing Webull option order {masked_cid} — "
-                                    f"Options Auto-Flatten not active for this sweep.",
-                                )
-                                continue
-
+                        wb_f = self._extract_wb_single_leg_fields(o)
+                        o_legs = [
+                            lg
+                            for lg in (o.get("legs") or [])
+                            if isinstance(lg, dict)
+                        ]
                         o_type = str(
-                            o.get("order_type") or o.get("orderType") or ""
-                        ).upper()
+                            o.get("order_type")
+                            or o.get("orderType")
+                            or (
+                                (
+                                    o_legs[0].get("order_type")
+                                    or o_legs[0].get("orderType")
+                                    or ""
+                                )
+                                if len(o_legs) == 1
+                                else ""
+                            )
+                            or ""
+                        ).strip().upper()
                         o_side = str(
-                            o.get("side") or o.get("action") or ""
-                        ).upper()
+                            o.get("side")
+                            or o.get("action")
+                            or wb_f["side"]
+                            or ""
+                        ).strip().upper()
                         try:
                             o_qty = float(
                                 o.get("remain_quantity")
@@ -25243,9 +25810,202 @@ class WebullAdapter:
                             )
                         except Exception:
                             o_qty = 0.0
+                        if o_qty <= 0.0:
+                            o_qty = float(
+                                wb_f["rem_raw"]
+                                if (
+                                    wb_f["rem_raw"] is not None
+                                    and float(wb_f["rem_raw"]) > 0.0
+                                )
+                                else (wb_f["orig_q"] or 0.0)
+                            )
+                        wb_gid = o.get("_wb_oco_gid")
+                        grp_key = str(wb_gid or f"SOLO_{cid_str}")
+
+                        if not cancel_options and o_is_opt:
+                            o_intent = str(
+                                o.get("position_intent")
+                                or o.get("intent")
+                                or ""
+                            ).strip().upper()
+                            if o_legs:
+                                eff_intents = [
+                                    str(
+                                        lg.get("position_intent")
+                                        or lg.get("intent")
+                                        or o_intent
+                                        or ""
+                                    ).strip().upper()
+                                    for lg in o_legs
+                                ]
+                            else:
+                                eff_intents = [o_intent]
+                            has_explicit_open = any(
+                                "OPEN" in it_s for it_s in eff_intents if it_s
+                            )
+                            all_explicit_close = bool(eff_intents) and all(
+                                it_s
+                                in ("SELL_TO_CLOSE", "BUY_TO_CLOSE", "CLOSE")
+                                for it_s in eff_intents
+                            )
+                            if has_explicit_open:
+                                pass
+                            elif all_explicit_close:
+                                preserved_any = True
+                                log_event(
+                                    "FLATTEN",
+                                    f"Preserving protective/closing Webull option order {masked_cid} "
+                                    f"(intent={eff_intents[0]}) — Options Auto-Flatten not active for this sweep.",
+                                )
+                                continue
+                            elif len(o_legs) > 1:
+                                log_event(
+                                    "FLATTEN",
+                                    f"Not preserving multi-leg Webull option order {masked_cid} ({o_sym}) "
+                                    f"with blank leg intent (legs={len(o_legs)}) — proceeding to cancel.",
+                                )
+                            else:
+                                top_keys_diag = sorted(
+                                    k
+                                    for k in (
+                                        "position_intent",
+                                        "intent",
+                                        "side",
+                                        "action",
+                                        "order_type",
+                                        "orderType",
+                                        "legs",
+                                    )
+                                    if k in o
+                                )
+                                leg0_keys_diag = (
+                                    sorted(
+                                        k
+                                        for k in (
+                                            "position_intent",
+                                            "intent",
+                                            "side",
+                                            "action",
+                                            "order_type",
+                                            "orderType",
+                                        )
+                                        if k in o_legs[0]
+                                    )
+                                    if len(o_legs) == 1
+                                    else []
+                                )
+                                log_event(
+                                    "FLATTEN",
+                                    f"Webull option order {masked_cid} ({o_sym}) has blank intent "
+                                    f"[side={o_side or 'NONE'}, type={o_type or 'NONE'}, "
+                                    f"keys={top_keys_diag}, leg0_keys={leg0_keys_diag}] — "
+                                    f"checking open option positions for protective-close inference.",
+                                )
+                                _ensure_opt_close_map()
+                                if opt_close_map_unverified or opt_close_map is None:
+                                    preserved_any = True
+                                    self.last_cancel_sweep_incomplete = True
+                                    log_event(
+                                        "WARN",
+                                        f"Fail-safe preserving blank-intent Webull option order {masked_cid} ({o_sym}) — "
+                                        f"open option positions unverified (API error); refusing to destroy potential protective stop.",
+                                    )
+                                    continue
+                                o_raw_sym = str(
+                                    o_meta.get("raw_symbol") or ""
+                                ).strip()
+                                o_und = str(
+                                    o_meta.get("underlying") or ""
+                                ).strip()
+                                matched_opt_key = None
+                                if o_sym and o_sym in opt_close_map:
+                                    matched_opt_key = o_sym
+                                elif (
+                                    o_raw_sym
+                                    and o_raw_sym != o_und
+                                    and o_raw_sym in opt_close_map
+                                ):
+                                    matched_opt_key = o_raw_sym
+                                open_opt_q = (
+                                    float(opt_close_map[matched_opt_key])
+                                    if matched_opt_key is not None
+                                    else 0.0
+                                )
+                                canon_opt_key = (
+                                    opt_canon_key_map.get(
+                                        matched_opt_key, matched_opt_key
+                                    )
+                                    if matched_opt_key is not None
+                                    else o_sym
+                                )
+                                is_opt_closing_side = (
+                                    open_opt_q > 0.0 and o_side == "SELL"
+                                ) or (open_opt_q < 0.0 and o_side == "BUY")
+                                eff_opt_q = (
+                                    o_qty if o_qty > 0.0 else abs(open_opt_q)
+                                )
+                                if abs(open_opt_q) <= 1e-6:
+                                    log_event(
+                                        "FLATTEN",
+                                        f"Canceling blank-intent Webull option order {masked_cid} ({o_sym}) — "
+                                        f"flat/no matching open option position (open_qty=0).",
+                                    )
+                                elif not is_opt_closing_side:
+                                    log_event(
+                                        "FLATTEN",
+                                        f"Canceling blank-intent Webull option order {masked_cid} ({o_sym}) — "
+                                        f"side={o_side or 'NONE'} is not closing open_qty={open_opt_q:g}.",
+                                    )
+                                elif eff_opt_q <= 0.0:
+                                    log_event(
+                                        "FLATTEN",
+                                        f"Canceling blank-intent Webull option order {masked_cid} ({o_sym}) — "
+                                        f"order quantity unverified (eff_qty=0).",
+                                    )
+                                else:
+                                    sym_grps = (
+                                        opt_preserved_groups.get(canon_opt_key)
+                                        or {}
+                                    )
+                                    prev_grp_q = float(
+                                        sym_grps.get(grp_key, 0.0)
+                                    )
+                                    committed_other_grps = sum(
+                                        v_g
+                                        for k_g, v_g in sym_grps.items()
+                                        if k_g != grp_key
+                                    )
+                                    candidate_grp_q = max(
+                                        prev_grp_q, eff_opt_q
+                                    )
+                                    if (
+                                        committed_other_grps + candidate_grp_q
+                                    ) <= (abs(open_opt_q) + 1e-6):
+                                        opt_preserved_groups.setdefault(
+                                            canon_opt_key, {}
+                                        )[grp_key] = candidate_grp_q
+                                        preserved_any = True
+                                        log_event(
+                                            "FLATTEN",
+                                            f"Preserving inferred protective/closing Webull option order {masked_cid} "
+                                            f"({o_side} {eff_opt_q:g} {o_sym}, type={o_type or 'UNKNOWN'}, open={open_opt_q:g}) — "
+                                            f"Options Auto-Flatten not active for this sweep.",
+                                        )
+                                        continue
+                                    else:
+                                        log_event(
+                                            "FLATTEN",
+                                            f"Canceling blank-intent Webull option order {masked_cid} ({o_sym}) — "
+                                            f"preservable cap exceeded (committed={committed_other_grps:g} + "
+                                            f"cand={candidate_grp_q:g} > open={abs(open_opt_q):g}).",
+                                        )
 
                         is_closing_dir = False
-                        if o_sym and o_sym in preserve_map:
+                        if (
+                            (cancel_options or not o_is_opt)
+                            and o_sym
+                            and o_sym in preserve_map
+                        ):
                             open_q = float(preserve_map[o_sym])
                             if open_q > 0 and o_side == "SELL":
                                 is_closing_dir = True
@@ -25261,8 +26021,6 @@ class WebullAdapter:
                                 else 0.0
                             )
                         )
-                        wb_gid = o.get("_wb_oco_gid")
-                        grp_key = str(wb_gid or f"SOLO_{cid_str}")
 
                         _wb_committed_close_q = (
                             self.last_preserved_close_qty.get(o_sym, 0.0)
@@ -25270,7 +26028,8 @@ class WebullAdapter:
                             + sum((pending_cancel_groups.get(o_sym) or {}).values())
                         )
                         if (
-                            is_closing_dir
+                            (cancel_options or not o_is_opt)
+                            and is_closing_dir
                             and is_market_hours()
                             and o_type in ("MARKET", "MKT")
                             and not _is_webull_pending_cancel(order_dict=o)
@@ -25299,22 +26058,60 @@ class WebullAdapter:
                         deferred_cascade = False
                         cancel_code = None
                         cancel_exc = None
-                        try:
-                            self._last_ord_call_ts = time.time()
+                        for _c_try in range(2):
+                            cancel_code = None
+                            cancel_exc = None
+                            c_res = None
                             try:
-                                if hasattr(self.trade_client, "order_v3"):
-                                    c_res = (
-                                        self.trade_client.order_v3.cancel_order(
+                                self._last_ord_call_ts = time.time()
+                                try:
+                                    if hasattr(self.trade_client, "order_v3"):
+                                        c_res = (
+                                            self.trade_client.order_v3.cancel_order(
+                                                self.account_id, cid
+                                            )
+                                        )
+                                    else:
+                                        c_res = self.trade_client.cancel_order(
                                             self.account_id, cid
                                         )
-                                    )
-                                else:
-                                    c_res = self.trade_client.cancel_order(
-                                        self.account_id, cid
-                                    )
-                            finally:
-                                self._last_ord_call_ts = time.time()
-                            cancel_code = c_resp_code(c_res)
+                                finally:
+                                    self._last_ord_call_ts = time.time()
+                                cancel_code = c_resp_code(c_res)
+                            except Exception as ce:
+                                cancel_exc = ce
+                            if (
+                                _c_try == 0
+                                and wb_401_retry_budget > 0
+                                and _is_wb_401(
+                                    code_v=cancel_code, exc_v=cancel_exc
+                                )
+                            ):
+                                wb_401_retry_budget = 0
+                                log_event(
+                                    "WARN",
+                                    f"Webull cancel_order {masked_cid} HTTP 401 — retrying once after 0.15s.",
+                                )
+                                _touch_data_loop_heartbeat()
+                                time.sleep(0.15)
+                                _touch_data_loop_heartbeat()
+                                continue
+                            break
+                        if cancel_exc is not None:
+                            if _is_webull_pending_cancel(
+                                exc=cancel_exc, order_dict=o
+                            ):
+                                log_event(
+                                    "WARN",
+                                    f"Webull order {masked_cid} is in PENDING_CANCEL state at broker ({cancel_exc}) — "
+                                    f"tracking pending-cancel shares without treating as active exit coverage.",
+                                )
+                            else:
+                                log_event(
+                                    "ERROR",
+                                    f"Webull cancel_order {masked_cid} exception: {cancel_exc}",
+                                )
+                        else:
                             log_event(
                                 "FLATTEN",
                                 f"Cancel response {masked_cid}: HTTP {cancel_code}"
@@ -25349,19 +26146,6 @@ class WebullAdapter:
                                         o_qty,
                                         grp_key,
                                     )
-                                )
-                        except Exception as ce:
-                            cancel_exc = ce
-                            if _is_webull_pending_cancel(exc=ce, order_dict=o):
-                                log_event(
-                                    "WARN",
-                                    f"Webull order {masked_cid} is in PENDING_CANCEL state at broker ({ce}) — "
-                                    f"tracking pending-cancel shares without treating as active exit coverage.",
-                                )
-                            else:
-                                log_event(
-                                    "ERROR",
-                                    f"Webull cancel_order {masked_cid} exception: {ce}",
                                 )
                         if not cancel_ok and not deferred_cascade:
                             if _is_webull_pending_cancel(
@@ -27415,7 +28199,7 @@ class WebullAdapter:
 
         underlying = raw_sym
         m_occ = re.match(
-            r"^([A-Za-z]+)\s*(\d{2})(\d{2})(\d{2})([CPcp])(\d{8})$", raw_sym
+            r"^([A-Za-z0-9./]+?)\s*(\d{2})(\d{2})(\d{2})([CPcp])(\d{8})$", raw_sym
         )
         if m_occ:
             underlying = m_occ.group(1).upper()
@@ -27540,9 +28324,38 @@ class WebullAdapter:
             self._pace_position_verify_call()
         else:
             self._debit_unpaced_pos_token()
+        wb_401_retry_budget = 1
         try:
-            res = self._call_get_positions()
-            if res.status_code == 200:
+            res = None
+            for _pos_try in range(2):
+                res = None
+                pos_exc = None
+                try:
+                    res = self._call_get_positions()
+                except Exception as _pe:
+                    pos_exc = _pe
+                pos_st = (
+                    getattr(res, "status_code", None) if res is not None else None
+                )
+                if (
+                    _pos_try == 0
+                    and wb_401_retry_budget > 0
+                    and _is_wb_401(code_v=pos_st, exc_v=pos_exc)
+                ):
+                    wb_401_retry_budget = 0
+                    log_event(
+                        "WARN",
+                        "Webull get_open_equity_positions HTTP 401 — retrying once after 0.15s.",
+                    )
+                    _touch_data_loop_heartbeat()
+                    time.sleep(0.15)
+                    _touch_data_loop_heartbeat()
+                    self._debit_unpaced_pos_token()
+                    continue
+                if pos_exc is not None:
+                    raise pos_exc
+                break
+            if res is not None and res.status_code == 200:
                 open_eq = []
                 open_opt = []
                 payload = res.json()
@@ -27604,7 +28417,7 @@ class WebullAdapter:
                         self._last_open_eq[self.account_id] = (now_t, list(open_eq))
                         self._last_open_opt[self.account_id] = (now_t, list(open_opt))
                 return open_eq
-            if res.status_code == 429:
+            if res is not None and res.status_code == 429:
                 c10, c60 = self._record_pos_429_and_stats()
                 log_event(
                     "WARN",
@@ -27614,11 +28427,10 @@ class WebullAdapter:
             else:
                 log_event(
                     "ERROR",
-                    f"Webull get_open_equity_positions HTTP {res.status_code}"
+                    f"Webull get_open_equity_positions HTTP {getattr(res, 'status_code', None)}"
                 )
         except Exception as e:
-            err_s = str(e)
-            if "429" in err_s or "too many requests" in err_s.lower():
+            if _is_wb_429(exc_v=e):
                 c10, c60 = self._record_pos_429_and_stats()
                 log_event(
                     "WARN",
@@ -27691,9 +28503,38 @@ class WebullAdapter:
             self._pace_position_verify_call()
         else:
             self._debit_unpaced_pos_token()
+        wb_401_retry_budget = 1
         try:
-            res = self._call_get_positions()
-            if res.status_code == 200:
+            res = None
+            for _pos_try in range(2):
+                res = None
+                pos_exc = None
+                try:
+                    res = self._call_get_positions()
+                except Exception as _pe:
+                    pos_exc = _pe
+                pos_st = (
+                    getattr(res, "status_code", None) if res is not None else None
+                )
+                if (
+                    _pos_try == 0
+                    and wb_401_retry_budget > 0
+                    and _is_wb_401(code_v=pos_st, exc_v=pos_exc)
+                ):
+                    wb_401_retry_budget = 0
+                    log_event(
+                        "WARN",
+                        "Webull get_open_option_positions HTTP 401 — retrying once after 0.15s.",
+                    )
+                    _touch_data_loop_heartbeat()
+                    time.sleep(0.15)
+                    _touch_data_loop_heartbeat()
+                    self._debit_unpaced_pos_token()
+                    continue
+                if pos_exc is not None:
+                    raise pos_exc
+                break
+            if res is not None and res.status_code == 200:
                 open_eq = []
                 open_opt = []
                 payload = res.json()
@@ -27755,7 +28596,7 @@ class WebullAdapter:
                         self._last_open_eq[self.account_id] = (now_t, list(open_eq))
                         self._last_open_opt[self.account_id] = (now_t, list(open_opt))
                 return open_opt
-            if res.status_code == 429:
+            if res is not None and res.status_code == 429:
                 c10, c60 = self._record_pos_429_and_stats()
                 log_event(
                     "WARN",
@@ -27765,11 +28606,10 @@ class WebullAdapter:
             else:
                 log_event(
                     "ERROR",
-                    f"Webull get_open_option_positions HTTP {res.status_code}"
+                    f"Webull get_open_option_positions HTTP {getattr(res, 'status_code', None)}"
                 )
         except Exception as e:
-            err_s = str(e)
-            if "429" in err_s or "too many requests" in err_s.lower():
+            if _is_wb_429(exc_v=e):
                 c10, c60 = self._record_pos_429_and_stats()
                 log_event(
                     "WARN",
@@ -27918,9 +28758,40 @@ class WebullAdapter:
             return submitted_ok
 
         self.invalidate_cached_snapshots()
+        wb_401_retry_budget = 1
         sorted_opts = sorted(
             open_opt_positions,
             key=lambda item: (0 if item[1] < 0 else 1, str(item[0])),
+        )
+        uncovered_short_wing_groups = set()
+        uncovered_short_roots = set()
+        uncovered_short_all = False
+
+        def _mark_uncovered_short_wing(g_root, g_right):
+            nonlocal uncovered_short_all
+            if g_root == "*":
+                uncovered_short_all = True
+            else:
+                uncovered_short_roots.add(g_root)
+                uncovered_short_wing_groups.add((g_root, g_right))
+            self._fast_flatten_resweep_pending = True
+
+        def _is_long_wing_blocked(l_root, l_right):
+            return _option_wing_matches_blocked(
+                l_root,
+                l_right,
+                uncovered_short_wing_groups,
+                uncovered_short_roots,
+                uncovered_short_all,
+            )
+
+        def _note_short_coverage_after_leg(sym_k, abs_q_k, g_root_k, g_right_k):
+            if float(submitted_ok.get(sym_k, 0.0) or 0.0) < (abs_q_k - 1e-6):
+                _mark_uncovered_short_wing(g_root_k, g_right_k)
+
+        has_v3_opt = hasattr(self.trade_client, "order_v3")
+        has_v2_opt = hasattr(self.trade_client, "order_v2") and hasattr(
+            self.trade_client.order_v2, "place_option"
         )
         for item in sorted_opts:
             display_sym = str(item[0]).strip()
@@ -27928,6 +28799,15 @@ class WebullAdapter:
             meta = item[2] if len(item) > 2 and isinstance(item[2], dict) else {}
             abs_q = int(abs(qty))
             if abs_q <= 0:
+                continue
+            g_root, g_right = _extract_option_wing_group_key(display_sym, meta=meta)
+            if qty > 0 and _is_long_wing_blocked(g_root, g_right):
+                log_event(
+                    "GUARDRAIL",
+                    f"Holding long option close on {display_sym} (+{abs_q}) — "
+                    f"same-underlying/right short leg ({g_root} {g_right}) not yet covered in this pass "
+                    f"to prevent naked-short wing exposure.",
+                )
                 continue
 
             attempt_ts = time.time()
@@ -27962,7 +28842,17 @@ class WebullAdapter:
                         f"Skipping duplicate Webull option close on {display_sym} "
                         f"(already working={w_q:g}, filled={f_q:g}).",
                     )
-                    submitted_ok[display_sym] = float(max(w_q + f_q, pend_sub_q))
+                    eff_cov_q = (
+                        float(max(w_q + f_q, pend_sub_q))
+                        if pend_acc
+                        else float(w_q + f_q)
+                    )
+                    if eff_cov_q > 0.0:
+                        submitted_ok[display_sym] = eff_cov_q
+                    if qty < 0:
+                        _note_short_coverage_after_leg(
+                            display_sym, abs_q, g_root, g_right
+                        )
                     continue
 
             side = "BUY" if qty < 0 else "SELL"
@@ -28020,72 +28910,111 @@ class WebullAdapter:
                 f"Submitting Webull RTH Option Market {pos_intent} (BETA): "
                 f"{abs_q} {display_sym} ({_mask_last4(client_oid)})"
             )
-            try:
+
+            def _call_opt_primary():
                 self._last_ord_call_ts = time.time()
                 try:
-                    if hasattr(self.trade_client, "order_v3"):
-                        r = self.trade_client.order_v3.place_order(
+                    if has_v3_opt:
+                        return self.trade_client.order_v3.place_order(
                             self.account_id, [order_item]
                         )
-                    elif hasattr(self.trade_client, "order_v2") and hasattr(
-                        self.trade_client.order_v2, "place_option"
-                    ):
-                        r = self.trade_client.order_v2.place_option(
+                    if has_v2_opt:
+                        return self.trade_client.order_v2.place_option(
                             self.account_id, [order_item]
                         )
-                    else:
-                        r = self.trade_client.place_order(
-                            self.account_id, order_item
-                        )
+                    return self.trade_client.place_order(
+                        self.account_id, order_item
+                    )
                 finally:
                     self._last_ord_call_ts = time.time()
+
+            r = None
+            code = None
+            place_exc = None
+            post_attempts = 0
+            retried_same_cid = False
+            try:
+                post_attempts += 1
+                r = _call_opt_primary()
                 code = c_resp_code(r)
-                if (
-                    code not in (200, 201, "OK")
-                    and hasattr(self.trade_client, "order_v2")
-                    and hasattr(self.trade_client.order_v2, "place_option")
-                ):
-                    self._last_ord_call_ts = time.time()
-                    try:
-                        r2 = self.trade_client.order_v2.place_option(
-                            self.account_id, [order_item]
+            except Exception as _oe1:
+                place_exc = _oe1
+
+            if (
+                not (place_exc is None and code in (200, 201, 202, "OK"))
+                and post_attempts < 2
+            ):
+                if _is_wb_401(code_v=code, exc_v=place_exc):
+                    if wb_401_retry_budget > 0:
+                        wb_401_retry_budget = 0
+                        retried_same_cid = True
+                        log_event(
+                            "WARN",
+                            f"Webull Option {pos_intent} {display_sym} ({_mask_last4(client_oid)}) HTTP 401 — "
+                            f"retrying once with identical client_order_id after 0.15s.",
                         )
-                    finally:
+                        _touch_data_loop_heartbeat()
+                        time.sleep(0.15)
+                        _touch_data_loop_heartbeat()
+                        r = None
+                        code = None
+                        place_exc = None
+                        try:
+                            post_attempts += 1
+                            r = _call_opt_primary()
+                            code = c_resp_code(r)
+                        except Exception as _oe2:
+                            place_exc = _oe2
+                elif (
+                    place_exc is None
+                    and code not in (200, 201, 202, "OK")
+                    and has_v3_opt
+                    and has_v2_opt
+                ):
+                    retried_same_cid = True
+                    r = None
+                    code = None
+                    place_exc = None
+                    try:
+                        post_attempts += 1
                         self._last_ord_call_ts = time.time()
-                    code = c_resp_code(r2)
-                    r = r2
+                        try:
+                            r = self.trade_client.order_v2.place_option(
+                                self.account_id, [order_item]
+                            )
+                        finally:
+                            self._last_ord_call_ts = time.time()
+                        code = c_resp_code(r)
+                    except Exception as _oe2:
+                        place_exc = _oe2
+
+            r_txt_opt = str(getattr(r, "text", "") or "").strip() if r is not None else ""
+            if place_exc is None and code in (200, 201, 202, "OK"):
                 log_event(
                     "ORDER_RESP",
                     f"Webull Option {pos_intent} {display_sym} ({_mask_last4(client_oid)}) -> HTTP {code}"
                 )
-                if code in (200, 201, 202, "OK"):
-                    self._pending_flatten_cids[
-                        (self.account_id, display_sym)
-                    ] = (
-                        client_oid,
-                        attempt_ts,
-                        float(abs_q),
-                        float(qty),
-                        True,
-                    )
-                    submitted_ok[display_sym] = float(abs_q)
-                else:
-                    self._pending_flatten_cids.pop(
-                        (self.account_id, display_sym), None
-                    )
-            except Exception as e:
-                if _is_definitive_broker_order_rejection(e):
-                    self._pending_flatten_cids.pop(
-                        (self.account_id, display_sym), None
-                    )
-                    log_event(
-                        "WARN",
-                        f"Webull option exit order on {display_sym} definitively rejected by broker ({e}) — cleared pending order tracker for retry.",
-                    )
-                    continue
-                log_event(
-                    "ERROR",
-                    f"Webull option place_order exception ({display_sym}): {e}"
+                self._pending_flatten_cids[
+                    (self.account_id, display_sym)
+                ] = (
+                    client_oid,
+                    attempt_ts,
+                    float(abs_q),
+                    float(qty),
+                    True,
+                )
+                submitted_ok[display_sym] = float(abs_q)
+            elif retried_same_cid and _is_duplicate_client_oid_error(
+                code_v=code, exc_v=place_exc, resp_text=r_txt_opt
+            ):
+                self._pending_flatten_cids[
+                    (self.account_id, display_sym)
+                ] = (
+                    client_oid,
+                    attempt_ts,
+                    float(abs_q),
+                    float(qty),
+                    True,
                 )
                 w_q, f_q = self.get_recent_exit_order_coverage(
                     display_sym,
@@ -28094,16 +29023,83 @@ class WebullAdapter:
                     is_opt=True,
                 )
                 if (w_q + f_q) > 0:
+                    submitted_ok[display_sym] = float(w_q + f_q)
                     log_event(
                         "FLATTEN",
-                        f"Verified timed-out Webull option close on {display_sym} is live/filled "
-                        f"(working={w_q:g}, filled={f_q:g}); suppressing duplicate.",
+                        f"Duplicate client_order_id on Webull option retry for {display_sym} "
+                        f"({_mask_last4(client_oid)}) — verified live/filled coverage "
+                        f"(working={w_q:g}, filled={f_q:g}).",
                     )
-                    submitted_ok[display_sym] = float(w_q + f_q)
-                elif not self.last_coverage_lookup_failed:
+                elif self._last_cov_saw_dead_pend:
                     self._pending_flatten_cids.pop(
                         (self.account_id, display_sym), None
                     )
+                    log_event(
+                        "WARN",
+                        f"Duplicate client_order_id on Webull option retry for {display_sym} "
+                        f"({_mask_last4(client_oid)}) was already CANCELED/REJECTED — cleared pending tracker.",
+                    )
+                else:
+                    self._fast_flatten_resweep_pending = True
+                    log_event(
+                        "WARN",
+                        f"Duplicate client_order_id on Webull option retry for {display_sym} "
+                        f"({_mask_last4(client_oid)}) with 0 visible coverage yet (eventual-consistency lag) — "
+                        f"retaining accepted pending tracker and arming fast re-sweep.",
+                    )
+            elif _is_wb_401(code_v=code, exc_v=place_exc):
+                self._pending_flatten_cids.pop(
+                    (self.account_id, display_sym), None
+                )
+                self._fast_flatten_resweep_pending = True
+                log_event(
+                    "WARN",
+                    f"Webull Option {pos_intent} {display_sym} ({_mask_last4(client_oid)}) "
+                    f"failed with HTTP 401 — cleared pending tracker and armed fast re-sweep.",
+                )
+            elif place_exc is None:
+                log_event(
+                    "ORDER_RESP",
+                    f"Webull Option {pos_intent} {display_sym} ({_mask_last4(client_oid)}) -> HTTP {code}"
+                )
+                self._pending_flatten_cids.pop(
+                    (self.account_id, display_sym), None
+                )
+            else:
+                if _is_definitive_broker_order_rejection(place_exc):
+                    self._pending_flatten_cids.pop(
+                        (self.account_id, display_sym), None
+                    )
+                    log_event(
+                        "WARN",
+                        f"Webull option exit order on {display_sym} definitively rejected by broker ({place_exc}) — cleared pending order tracker for retry.",
+                    )
+                else:
+                    log_event(
+                        "ERROR",
+                        f"Webull option place_order exception ({display_sym}): {place_exc}"
+                    )
+                    w_q, f_q = self.get_recent_exit_order_coverage(
+                        display_sym,
+                        is_short=(qty < 0),
+                        since_epoch=attempt_ts,
+                        is_opt=True,
+                    )
+                    if (w_q + f_q) > 0:
+                        log_event(
+                            "FLATTEN",
+                            f"Verified timed-out Webull option close on {display_sym} is live/filled "
+                            f"(working={w_q:g}, filled={f_q:g}); suppressing duplicate.",
+                        )
+                        submitted_ok[display_sym] = float(w_q + f_q)
+                    elif not self.last_coverage_lookup_failed:
+                        self._pending_flatten_cids.pop(
+                            (self.account_id, display_sym), None
+                        )
+            if qty < 0:
+                _note_short_coverage_after_leg(
+                    display_sym, abs_q, g_root, g_right
+                )
         self.invalidate_cached_snapshots()
         return submitted_ok
 
@@ -28112,6 +29108,7 @@ class WebullAdapter:
         if not open_positions:
             return submitted_ok
         self.invalidate_cached_snapshots()
+        wb_401_retry_budget = 1
         use_market = is_market_hours()
         ext_quotes = {}
         if (
@@ -28331,68 +29328,164 @@ class WebullAdapter:
                     "entrust_type": "QTY"
                 }
 
-            try:
-                self._last_ord_call_ts = time.time()
+            r = None
+            code = None
+            place_exc = None
+            retried_401_this_sym = False
+            for _p_try in range(2):
+                r = None
+                code = None
+                place_exc = None
                 try:
-                    if hasattr(self.trade_client, "order_v3"):
-                        r = self.trade_client.order_v3.place_order(
-                            self.account_id, [order_item]
-                        )
-                    else:
-                        r = self.trade_client.place_order(
-                            self.account_id, order_item
-                        )
-                finally:
                     self._last_ord_call_ts = time.time()
-                code = c_resp_code(r)
+                    try:
+                        if hasattr(self.trade_client, "order_v3"):
+                            r = self.trade_client.order_v3.place_order(
+                                self.account_id, [order_item]
+                            )
+                        else:
+                            r = self.trade_client.place_order(
+                                self.account_id, order_item
+                            )
+                    finally:
+                        self._last_ord_call_ts = time.time()
+                    code = c_resp_code(r)
+                except Exception as _pe:
+                    place_exc = _pe
+                if (
+                    _p_try == 0
+                    and wb_401_retry_budget > 0
+                    and _is_wb_401(code_v=code, exc_v=place_exc)
+                ):
+                    wb_401_retry_budget = 0
+                    retried_401_this_sym = True
+                    log_event(
+                        "WARN",
+                        f"Webull {side} {symbol} ({_mask_last4(client_oid)}) HTTP 401 — "
+                        f"retrying once with identical client_order_id after 0.15s.",
+                    )
+                    _touch_data_loop_heartbeat()
+                    time.sleep(0.15)
+                    _touch_data_loop_heartbeat()
+                    continue
+                break
+
+            r_txt_w = str(getattr(r, "text", "") or "").strip() if r is not None else ""
+            if place_exc is None and code in (200, 201, 202, "OK"):
                 log_event(
                     "ORDER_RESP",
                     f"Webull {side} {symbol} ({_mask_last4(client_oid)}) -> HTTP {code}"
                 )
-                if code in (200, 201, 202, "OK"):
-                    self._pending_flatten_cids[(self.account_id, symbol)] = (
-                        client_oid,
-                        attempt_ts,
-                        float(order_qty),
-                        float(f_qty),
-                        True,
-                        bool(use_market),
+                self._pending_flatten_cids[(self.account_id, symbol)] = (
+                    client_oid,
+                    attempt_ts,
+                    float(order_qty),
+                    float(f_qty),
+                    True,
+                    bool(use_market),
+                )
+                submitted_ok[symbol] = float(order_qty)
+            elif retried_401_this_sym and _is_duplicate_client_oid_error(
+                code_v=code, exc_v=place_exc, resp_text=r_txt_w
+            ):
+                self._pending_flatten_cids[(self.account_id, symbol)] = (
+                    client_oid,
+                    attempt_ts,
+                    float(order_qty),
+                    float(f_qty),
+                    True,
+                    bool(use_market),
+                )
+                w_q, f_q = self.get_recent_exit_order_coverage(
+                    symbol,
+                    is_short=(f_qty < 0),
+                    since_epoch=attempt_ts,
+                    is_opt=False,
+                )
+                if (w_q + f_q) > 0:
+                    submitted_ok[symbol] = float(w_q + f_q)
+                    log_event(
+                        "FLATTEN",
+                        f"Duplicate client_order_id on Webull retry for {symbol} "
+                        f"({_mask_last4(client_oid)}) — verified live/filled coverage "
+                        f"(working={w_q:g}, filled={f_q:g}).",
                     )
-                    submitted_ok[symbol] = float(order_qty)
-                else:
+                elif self._last_cov_saw_dead_pend:
                     self._pending_flatten_cids.pop(
                         (self.account_id, symbol), None
                     )
-                    r_txt_w = str(getattr(r, "text", "") or "").strip()
-                    if r_txt_w:
-                        log_event(
-                            "WARN",
-                            f"Webull {side} {symbol} rejected (HTTP {code}): {_clip_log_detail(r_txt_w, 160)}",
-                        )
-                    if is_pure_fractional:
-                        mark_uncloseable_fractional_sym(
-                            self.account_id, symbol, f_qty
-                        )
-            except Exception as e:
-                if is_pure_fractional:
+                    log_event(
+                        "WARN",
+                        f"Duplicate client_order_id on Webull retry for {symbol} "
+                        f"({_mask_last4(client_oid)}) was already CANCELED/REJECTED — cleared pending tracker.",
+                    )
+                else:
+                    self._fast_flatten_resweep_pending = True
+                    log_event(
+                        "WARN",
+                        f"Duplicate client_order_id on Webull retry for {symbol} "
+                        f"({_mask_last4(client_oid)}) with 0 visible coverage yet (eventual-consistency lag) — "
+                        f"retaining accepted pending tracker and arming fast re-sweep.",
+                    )
+                continue
+            elif _is_wb_401(code_v=code, exc_v=place_exc):
+                self._pending_flatten_cids.pop(
+                    (self.account_id, symbol), None
+                )
+                self._fast_flatten_resweep_pending = True
+                log_event(
+                    "WARN",
+                    f"Webull {side} {symbol} ({_mask_last4(client_oid)}) failed with HTTP 401 — "
+                    f"cleared pending tracker and armed fast re-sweep.",
+                )
+                continue
+            elif place_exc is None:
+                log_event(
+                    "ORDER_RESP",
+                    f"Webull {side} {symbol} ({_mask_last4(client_oid)}) -> HTTP {code}"
+                )
+                self._pending_flatten_cids.pop(
+                    (self.account_id, symbol), None
+                )
+                if r_txt_w:
+                    log_event(
+                        "WARN",
+                        f"Webull {side} {symbol} rejected (HTTP {code}): {_clip_log_detail(r_txt_w, 160)}",
+                    )
+                wb_st_eq = _extract_sdk_http_status(code_v=code)
+                if (
+                    is_pure_fractional
+                    and isinstance(wb_st_eq, int)
+                    and 400 <= wb_st_eq < 500
+                    and wb_st_eq not in (401, 408, 429)
+                ):
+                    mark_uncloseable_fractional_sym(
+                        self.account_id, symbol, f_qty
+                    )
+            else:
+                is_def_rej_wb = (
+                    _is_definitive_broker_order_rejection(place_exc)
+                    and not _is_wb_401(exc_v=place_exc)
+                )
+                if is_pure_fractional and is_def_rej_wb:
                     self._pending_flatten_cids.pop(
                         (self.account_id, symbol), None
                     )
                     mark_uncloseable_fractional_sym(
                         self.account_id, symbol, f_qty
                     )
-                    log_event("ERROR", f"Webull place_order exception: {e}")
+                    log_event("ERROR", f"Webull place_order exception: {place_exc}")
                     continue
-                if _is_definitive_broker_order_rejection(e):
+                if is_def_rej_wb:
                     self._pending_flatten_cids.pop(
                         (self.account_id, symbol), None
                     )
                     log_event(
                         "WARN",
-                        f"Webull exit order on {symbol} definitively rejected by broker ({e}) — cleared pending order tracker for retry.",
+                        f"Webull exit order on {symbol} definitively rejected by broker ({place_exc}) — cleared pending order tracker for retry.",
                     )
                     continue
-                log_event("ERROR", f"Webull place_order exception: {e}")
+                log_event("ERROR", f"Webull place_order exception: {place_exc}")
                 w_q, f_q = self.get_recent_exit_order_coverage(
                     symbol,
                     is_short=(f_qty < 0),
@@ -28653,8 +29746,8 @@ class WebullAdapter:
             else:
                 self._reserve_pos_slot(own_gap=2.10, owner="dl")
             call_stage = "positions"
+            self._reset_wb_pooled_retry_flag()
             p_res = self._call_get_positions(acct_id=start_acct_id)
-            call_stage = "parse_positions"
             if self.account_id != start_acct_id or broker_reconfig_in_progress:
                 return None, True, 0.0, {}, False
             if p_res.status_code == 429:
@@ -28689,12 +29782,22 @@ class WebullAdapter:
                 self.last_error = (
                     f"HTTP {p_res.status_code}: {getattr(p_res, 'text', '')[:80]}"
                 )
+                p_lvl = (
+                    "WARN"
+                    if (
+                        _is_wb_401(code_v=p_res.status_code)
+                        and int(_consecutive_auth_failures or 0) < 2
+                    )
+                    else "ERROR"
+                )
                 log_event(
-                    "ERROR",
-                    f"Webull get_account_position HTTP {p_res.status_code}"
+                    p_lvl,
+                    f"Webull get_account_position HTTP {p_res.status_code} "
+                    f"[stage={call_stage}, pooled_retry={self._get_wb_pooled_retry_flag()}]",
                 )
                 return None, True, 0.0, {}, False
 
+            call_stage = "parse_positions"
             p_json = p_res.json()
             pos_list = (
                 p_json if isinstance(p_json, list)
@@ -28870,8 +29973,8 @@ class WebullAdapter:
                 return None, True, 0.0, {}, False
 
             call_stage = "balance"
+            self._reset_wb_pooled_retry_flag()
             b_res = self._call_get_balance(acct_id=start_acct_id)
-            call_stage = "parse_balance"
             if self.account_id != start_acct_id or broker_reconfig_in_progress:
                 return None, True, 0.0, {}, False
             if b_res.status_code == 429:
@@ -28923,12 +30026,22 @@ class WebullAdapter:
                 self.last_error = (
                     f"HTTP {b_res.status_code}: {getattr(b_res, 'text', '')[:80]}"
                 )
+                b_lvl = (
+                    "WARN"
+                    if (
+                        _is_wb_401(code_v=b_res.status_code)
+                        and int(_consecutive_auth_failures or 0) < 2
+                    )
+                    else "ERROR"
+                )
                 log_event(
-                    "ERROR",
-                    f"Webull get_account_balance HTTP {b_res.status_code}"
+                    b_lvl,
+                    f"Webull get_account_balance HTTP {b_res.status_code} "
+                    f"[stage={call_stage}, pooled_retry={self._get_wb_pooled_retry_flag()}]",
                 )
                 return None, True, 0.0, {}, False
 
+            call_stage = "parse_balance"
             b_json = b_res.json()
             b_data = (
                 b_json.get("data", b_json)
@@ -29108,7 +30221,7 @@ class WebullAdapter:
             return res_tuple
         except Exception as e:
             err_s = str(e)
-            if "429" in err_s or "too many requests" in err_s.lower():
+            if _is_wb_429(exc_v=e):
                 if call_stage == "positions":
                     c10_ex, c60_ex = self._record_pos_429_and_stats()
                     should_log_pex = False
@@ -29192,7 +30305,19 @@ class WebullAdapter:
                 self.last_error = "HTTP 429"
                 return None, True, 0.0, {}, False
             self.last_error = err_s
-            log_event("ERROR", f"Webull account fetch exception: {e}")
+            ex_lvl = (
+                "WARN"
+                if (
+                    _is_wb_401(exc_v=e)
+                    and int(_consecutive_auth_failures or 0) < 2
+                )
+                else "ERROR"
+            )
+            log_event(
+                ex_lvl,
+                f"Webull account fetch exception: {e} "
+                f"[stage={call_stage}, pooled_retry={self._get_wb_pooled_retry_flag()}]",
+            )
             return None, True, 0.0, {}, False
 
 
@@ -29542,7 +30667,10 @@ class DemoBrokerAdapter:
             return res
 
     def cancel_all_working_orders(
-        self, preserve_market_close_map=None, cancel_options=False
+        self,
+        preserve_market_close_map=None,
+        cancel_options=False,
+        preserve_option_close_map=None,
     ):
         with self._lock:
             self._settle_expired_halts()
@@ -33222,10 +34350,14 @@ def _prompt_daily_breach_settings_on_unlock(
     if not current_is_flat:
         return
     daily_breach_settings_prompted = True
+    ao_p, flat_p, ktos_p, kwb_p, los_p, _ = apply_commit_week_action_clamps(
+        config
+    )
     log_event(
         "SESSION",
-        "Auto-opening Pre-Flight Settings after Daily Stop Breach lockout "
-        "for limit review."
+        "Auto-opening Pre-Flight Settings after Daily Stop Breach lockout for limit review."
+        if (not ao_p and (flat_p or ktos_p or kwb_p or los_p))
+        else "Auto-opening Pre-Flight Settings after Daily Stop Breach (Observation Mode) for limit review.",
     )
     show_preflight_window(
         parent=h_cur,
@@ -37951,6 +39083,11 @@ def flatten_equities(
     settlement delay) that 0 open positions remain."""
     global last_data_loop_heartbeat, _flatten_in_flight_count
     last_data_loop_heartbeat = time.time()
+    if adapter is not None and hasattr(adapter, "_fast_flatten_resweep_pending"):
+        try:
+            adapter._fast_flatten_resweep_pending = False
+        except Exception:
+            pass
     stop_active_lockout_sting(mode_filter="standalone")
     alarms_only = config.get("alarms_only_mode", False)
     should_exec = bool(manual_panic or done_for_today) or (
@@ -38386,10 +39523,54 @@ def flatten_equities(
                     getattr(adapter, "last_pending_cancel_qty", {}) or {}
                 )
                 uncovered = []
-                for item in pos_list:
+                held_short_groups = set()
+                held_short_roots = set()
+                held_short_all = False
+
+                def _mark_held_short_opt(sym_h, meta_h):
+                    nonlocal held_short_all
+                    h_r, h_rt = _extract_option_wing_group_key(sym_h, meta=meta_h)
+                    if h_r == "*":
+                        held_short_all = True
+                    else:
+                        held_short_roots.add(h_r)
+                        held_short_groups.add((h_r, h_rt))
+
+                iter_pos_list = (
+                    sorted(
+                        pos_list,
+                        key=lambda it: (0 if float(it[1]) < 0 else 1, str(it[0])),
+                    )
+                    if is_opt_flag
+                    else pos_list
+                )
+                for item in iter_pos_list:
                     sym = item[0]
                     qty = float(item[1])
                     abs_q = abs(qty)
+                    item_meta = (
+                        item[2]
+                        if is_opt_flag and len(item) > 2 and isinstance(item[2], dict)
+                        else None
+                    )
+                    if is_opt_flag and qty > 0:
+                        l_r, l_rt = _extract_option_wing_group_key(
+                            sym, meta=item_meta
+                        )
+                        if _option_wing_matches_blocked(
+                            l_r,
+                            l_rt,
+                            held_short_groups,
+                            held_short_roots,
+                            held_short_all,
+                        ):
+                            log_event(
+                                "GUARDRAIL",
+                                f"Holding long option close on {sym} (+{abs_q:g}) — "
+                                f"same-underlying/right short leg ({l_r} {l_rt}) is held back "
+                                f"(coverage unverified or PENDING_CANCEL) on this sweep.",
+                            )
+                            continue
                     init_q = float(init_abs_map.setdefault(sym, abs_q))
                     if abs_q > init_q:
                         init_q = abs_q
@@ -38422,6 +39603,8 @@ def flatten_equities(
                         if getattr(
                             adapter, "last_coverage_lookup_failed", False
                         ):
+                            if is_opt_flag and qty < 0:
+                                _mark_held_short_opt(sym, item_meta)
                             log_event(
                                 "WARN",
                                 f"Exit order coverage lookup failed on {sym} — "
@@ -38457,6 +39640,8 @@ def flatten_equities(
                         cand_abs = abs(float(cand_item[1]))
                         sendable_abs = max(0.0, cand_abs - blocked_q)
                         if sendable_abs <= 1e-6:
+                            if is_opt_flag and qty < 0:
+                                _mark_held_short_opt(sym, item_meta)
                             log_event(
                                 "WARN",
                                 f"Exit order for {sym} ({qty:+g}) held by {blocked_q:g} share(s) "
@@ -38464,6 +39649,8 @@ def flatten_equities(
                             )
                             continue
                         if sendable_abs < (cand_abs - 1e-6):
+                            if is_opt_flag and qty < 0:
+                                _mark_held_short_opt(sym, item_meta)
                             send_signed = (
                                 sendable_abs if qty > 0 else -sendable_abs
                             )
@@ -39157,11 +40344,56 @@ def flatten_equities(
                         for x in (open_pos or [])
                         if x[0] not in blocking_pend_init
                     ]
-                    clean_opt_init = [
-                        x
-                        for x in (open_opt or [])
-                        if x[0] not in blocking_pend_init
-                    ]
+                    init_blk_opt_grps = set()
+                    init_blk_opt_roots = set()
+                    init_blk_opt_all = False
+                    if include_options:
+                        for x_opt in open_opt or []:
+                            if (
+                                x_opt[0] in blocking_pend_init
+                                and float(x_opt[1]) < 0
+                            ):
+                                x_meta = (
+                                    x_opt[2]
+                                    if len(x_opt) > 2
+                                    and isinstance(x_opt[2], dict)
+                                    else None
+                                )
+                                br_i, brt_i = _extract_option_wing_group_key(
+                                    x_opt[0], meta=x_meta
+                                )
+                                if br_i == "*":
+                                    init_blk_opt_all = True
+                                else:
+                                    init_blk_opt_roots.add(br_i)
+                                    init_blk_opt_grps.add((br_i, brt_i))
+                    clean_opt_init = []
+                    for x_opt in open_opt or []:
+                        if x_opt[0] in blocking_pend_init:
+                            continue
+                        if include_options and float(x_opt[1]) > 0:
+                            x_meta = (
+                                x_opt[2]
+                                if len(x_opt) > 2 and isinstance(x_opt[2], dict)
+                                else None
+                            )
+                            lr_i, lrt_i = _extract_option_wing_group_key(
+                                x_opt[0], meta=x_meta
+                            )
+                            if _option_wing_matches_blocked(
+                                lr_i,
+                                lrt_i,
+                                init_blk_opt_grps,
+                                init_blk_opt_roots,
+                                init_blk_opt_all,
+                            ):
+                                log_event(
+                                    "GUARDRAIL",
+                                    f"Holding long option close on {x_opt[0]} (+{abs(float(x_opt[1])):g}) — "
+                                    f"same-underlying/right short leg ({lr_i} {lrt_i}) is waiting on PENDING_CANCEL settlement.",
+                                )
+                                continue
+                        clean_opt_init.append(x_opt)
                     if _submit_eq_and_opt(clean_eq_init, clean_opt_init):
                         _did_submit_any = True
                     if hasattr(adapter, "poll_pending_cancel_settlement"):
@@ -39311,11 +40543,23 @@ def flatten_equities(
             polls = 0
             last_live_verify_open_count = None
             while time.time() - start_wait < max_wait_s:
+                fast_resweep_now = bool(
+                    getattr(adapter, "_fast_flatten_resweep_pending", False)
+                )
+                if fast_resweep_now:
+                    try:
+                        adapter._fast_flatten_resweep_pending = False
+                    except Exception:
+                        pass
                 last_data_loop_heartbeat = time.time()
                 time.sleep(
-                    (0.03 if polls == 0 else 0.25)
+                    (0.03 if (polls == 0 or fast_resweep_now) else 0.25)
                     if _is_demo_ad
-                    else (0.5 if polls == 0 else 1.5)
+                    else (
+                        1.0
+                        if fast_resweep_now
+                        else (0.5 if polls == 0 else 1.5)
+                    )
                 )
                 last_data_loop_heartbeat = time.time()
                 polls += 1
@@ -39342,6 +40586,11 @@ def flatten_equities(
                     False,
                 )
                 if rem_pos is None or (include_options and rem_opt is None):
+                    if fast_resweep_now:
+                        try:
+                            adapter._fast_flatten_resweep_pending = True
+                        except Exception:
+                            pass
                     log_event(
                         "WARNING",
                         f"Check #{polls} ({elapsed:.1f}s): Position query returned None; retrying..."
@@ -39514,13 +40763,23 @@ def flatten_equities(
                     {x[0] for x in (rem_opt or [])} if include_options else set()
                 )
                 if should_exec and (
-                    polls % 2 == 0 or bool(_curr_pend_syms & _curr_open_syms)
+                    polls % 2 == 0
+                    or fast_resweep_now
+                    or bool(_curr_pend_syms & _curr_open_syms)
                 ):
                     log_event(
                         "FLATTEN",
-                        "Positions still open after 4s — inspecting working orders & sweeping uncovered shares..."
-                        if include_options
-                        else "Equities still open after 4s — inspecting working orders & sweeping uncovered shares..."
+                        (
+                            "Positions still open (fast re-sweep) — inspecting working orders & sweeping uncovered shares..."
+                            if include_options
+                            else "Equities still open (fast re-sweep) — inspecting working orders & sweeping uncovered shares..."
+                        )
+                        if fast_resweep_now
+                        else (
+                            "Positions still open after 4s — inspecting working orders & sweeping uncovered shares..."
+                            if include_options
+                            else "Equities still open after 4s — inspecting working orders & sweeping uncovered shares..."
+                        ),
                     )
                     curr_preserve_map = {x[0]: x[1] for x in (rem_pos or [])}
                     for x in (rem_opt or []):
@@ -51276,6 +52535,28 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     and warn_breach_cand
                 )
                 if not snap_was_cached:
+                    if carry_ok and not (carry_f or carry_o) and (
+                        (
+                            _deferred_breach_carry["floor"]
+                            and not floor_breach_cand
+                        )
+                        or (
+                            _deferred_breach_carry["open"]
+                            and not open_breach_cand
+                        )
+                        or (
+                            _deferred_breach_carry["warn"]
+                            and not warn_breach_cand
+                            and not floor_breach_cand
+                            and not open_breach_cand
+                        )
+                    ):
+                        log_event(
+                            "GUARDRAIL",
+                            f"Deferred breach carry cleared on next live poll "
+                            f"(recovered above threshold: Realized={format_dollar(realized_pnl)}, "
+                            f"Open={format_dollar(open_pnl)}, Net={format_dollar(net_pnl)}).",
+                        )
                     _deferred_breach_carry = {
                         "epoch": -1,
                         "floor": False,
@@ -52451,9 +53732,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     or "Network / socket timeout"
                 ).strip()
                 err_lower = raw_err.lower()
-                is_rate_limited = (
-                    "429" in err_lower or "too many requests" in err_lower
-                )
+                is_rate_limited = _is_http_429(exc_v=raw_err)
                 now_rl = time.time()
                 rl_until = _get_poll_rate_limit_until(poll_ad)
                 hold_429_active = False
@@ -79406,10 +80685,22 @@ def show_preflight_window(
             else:
                 over_str = "TRIPPED INTRADAY"
 
-        ao_eff_dlg, flat_eff_dlg, _, _, _, _ = apply_commit_week_action_clamps(
-            config
-        )
+        (
+            ao_eff_dlg,
+            flat_eff_dlg,
+            ktos_eff_dlg,
+            kwb_eff_dlg,
+            los_eff_dlg,
+            _,
+        ) = apply_commit_week_action_clamps(config)
         ff_armed = bool(is_sim or (not ao_eff_dlg and flat_eff_dlg))
+        any_daily_enf_dlg = bool(
+            is_sim
+            or (
+                (not ao_eff_dlg)
+                and (flat_eff_dlg or ktos_eff_dlg or kwb_eff_dlg or los_eff_dlg)
+            )
+        )
         reset_on = bool(config.get("reset_at_925", True))
         is_wk_breach_dlg = bool(
             not is_sim
@@ -79430,13 +80721,22 @@ def show_preflight_window(
 
         dlg = tk.Toplevel(pf)
         dlg.withdraw()
+        _dlg_mode_sfx = (
+            "(Force-Flatten Active)"
+            if ff_armed
+            else (
+                "(Observation Mode)"
+                if not any_daily_enf_dlg
+                else "(Limit Review)"
+            )
+        )
         dlg.title(
             "PnL Enforcer — Daily Stop Breached (Preview)"
             if is_sim
             else (
-                "PnL Enforcer — Weekly Stop Breached (Force-Flatten Active)"
+                f"PnL Enforcer — Weekly Stop Breached {_dlg_mode_sfx}"
                 if is_wk_breach_dlg
-                else "PnL Enforcer — Daily Stop Breached (Force-Flatten Active)"
+                else f"PnL Enforcer — Daily Stop Breached {_dlg_mode_sfx}"
             )
         )
         dlg.configure(bg="#0d1117", padx=24, pady=20)
@@ -79560,12 +80860,21 @@ def show_preflight_window(
                 anchor="w",
             ).pack(fill="x", pady=(4, 0))
         else:
+            _daily_sub_txt = (
+                "Your Daily Stop lockout has finished. Before placing another trade, please review your Daily Stop:"
+                if (not ao_eff_dlg and los_eff_dlg)
+                else (
+                    "Your Daily Stop was reached (Observation / Siren-Only). Review or adjust your Daily Stop below:"
+                    if not any_daily_enf_dlg
+                    else "Your Daily Stop was reached. Review or adjust your Daily Stop below:"
+                )
+            )
             tk.Label(
                 dlg,
                 text=(
                     "Your Weekly Loss Limit was reached. Before placing another trade, please review your Weekly Cap:"
                     if is_wk_breach_dlg
-                    else "Your Daily Stop lockout has finished. Before placing another trade, please review your Daily Stop:"
+                    else _daily_sub_txt
                 ),
                 font=("Arial", 9, "bold"),
                 fg="#94a3b8",
@@ -79763,7 +81072,11 @@ def show_preflight_window(
                     else (
                         "✔  2. HOW WEEKLY POST-BREACH PROTECTION WORKS\n"
                         if is_wk_breach_dlg
-                        else "✔  2. TO UNLOCK & RESUME TRADING TODAY\n"
+                        else (
+                            "✔  2. TO UNLOCK & RESUME TRADING TODAY\n"
+                            if ff_armed
+                            else "✔  2. TO RE-ARM YOUR DAILY STOP TODAY\n"
+                        )
                     )
                 )
             ),
@@ -79790,7 +81103,12 @@ def show_preflight_window(
                 ("\n      are frozen until ", ("body",)),
                 (" 00:00 Midnight ET ", ("body", "pill_amber")),
                 (".\n", ("body",)),
-                ("    • Your session remains protected in Post-Breach Lockout for the rest of today's session.\n", ("body",)),
+                (
+                    "    • Your session remains protected in Post-Breach Lockout for the rest of today's session.\n"
+                    if ff_armed
+                    else "    • Your Daily Stop remains latched in BREACHED status until 00:00 Midnight ET (Card 1 Trade/Tilt Stops stay active).\n",
+                    ("body",),
+                ),
             ]
         elif is_wk_breach_dlg:
             wk_wtd_req = format_dollar(float(wk_snap_dlg.get("wtd_net_pnl", 0.0) or 0.0))
@@ -79843,7 +81161,11 @@ def show_preflight_window(
 
         txt_box.insert(
             "end",
-            "🚨  3. IF YOU KEEP SETTINGS AS-IS (POST-BREACH LOCKOUT)\n",
+            (
+                "🚨  3. IF YOU KEEP SETTINGS AS-IS (POST-BREACH LOCKOUT)\n"
+                if ff_armed
+                else "⚠️  3. IF YOU KEEP SETTINGS AS-IS (OBSERVATION / BREACHED STATUS)\n"
+            ),
             "hdr_red" if ff_armed else "hdr_amber",
         )
         if ff_armed:
@@ -79901,9 +81223,13 @@ def show_preflight_window(
         make_stadium_button(
             btn_row,
             text=(
-                "🔒 Stay Locked Out This Week"
-                if is_wk_breach_dlg
-                else "🔒 Stay Locked Out Today"
+                (
+                    "🔒 Stay Locked Out This Week"
+                    if is_wk_breach_dlg
+                    else "🔒 Stay Locked Out Today"
+                )
+                if ff_armed
+                else "Keep Breached Status (Close)"
             ),
             font=("Arial", 10, "bold"),
             fill_color="#141820",
@@ -79914,7 +81240,7 @@ def show_preflight_window(
             hover_border="#7dd3fc",
             fg="#e0f2fe",
             canvas_bg="#0d1117",
-            width=242 if is_wk_breach_dlg else 226,
+            width=(242 if is_wk_breach_dlg else 226) if ff_armed else 242,
             height=34,
             auto_width=False,
             command=on_close_keep_as_is,
