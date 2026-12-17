@@ -5,7 +5,7 @@ Not financial advice; no guarantee of loss prevention; not affiliated with Schwa
 See LICENSE.txt for full terms, limitation of liability, and indemnification.
 """
 
-APP_VERSION = "0.9.109"
+APP_VERSION = "0.9.110"
 
 import os
 import io
@@ -22294,10 +22294,12 @@ class SchwabAdapter:
         now_opt = self._clamp_rate_limit_for_clock_step()
         with self._cache_lock:
             cached = self._last_open_opt.get(self.account_id)
+            same_gen = self._snapshot_gen == snap_gen_at_start
+        opt_ttl = 2.0 if (reuse_paired_eq_read and same_gen) else 0.50
         if (
-            (allow_stale_cache or reuse_paired_eq_read)
+            (allow_stale_cache or (reuse_paired_eq_read and same_gen))
             and cached
-            and 0.0 <= (now_opt - cached[0]) < 0.50
+            and 0.0 <= (now_opt - cached[0]) < opt_ttl
         ):
             return [
                 item
@@ -23493,7 +23495,7 @@ class SchwabAdapter:
         return None, True, 0.0, {}, False
 
 
-WEBULL_POS_MIN_INTERVAL_SEC = 1.15
+WEBULL_POS_MIN_INTERVAL_SEC = 2.05
 
 
 def _validate_webull_token_file(tok_file):
@@ -23548,7 +23550,7 @@ class WebullAdapter:
         self._last_dl_pos_call_ts = 0.0
         self._pos_pace_lock = threading.Lock()
         self._next_pos_slot_ts = 0.0
-        self._pos_tokens = 2.0
+        self._pos_tokens = 1.0
         self._bucket_last_ts = 0.0
         self._pos_call_timestamps = []
         self._pos_call_events = []
@@ -23603,6 +23605,11 @@ class WebullAdapter:
         self._last_ord_call_ts = 0.0
         self._last_good_balance_anchor = {}
         self._last_429_log_ts = 0.0
+        self._flat_residual_mkt_val = {}
+        self._flat_residual_gross_mv = {}
+        self._last_flat_cash_bal = {}
+        self._flat_mv_desync_streak = {}
+        self._last_flat_mv_desync_log_ts = 0.0
         self._fast_auth_deferred = False
         self._token_hard_expired = False
         self.last_cancel_sweep_incomplete = False
@@ -23958,6 +23965,7 @@ class WebullAdapter:
             self._orders_window_fail_ts.clear()
             self._last_orders_cooldown_skipped.clear()
             self._demoted_wb_history_eps.clear()
+            self._flat_mv_desync_streak.clear()
 
     def _ensure_pos_bucket_attrs(self):
         if not hasattr(self, "_pos_pace_lock") or self._pos_pace_lock is None:
@@ -23991,7 +23999,7 @@ class WebullAdapter:
         if not hasattr(self, "_next_pos_slot_ts"):
             self._next_pos_slot_ts = 0.0
         if not hasattr(self, "_pos_tokens"):
-            self._pos_tokens = 2.0
+            self._pos_tokens = 1.0
         if not hasattr(self, "_bucket_last_ts"):
             self._bucket_last_ts = 0.0
         if not isinstance(getattr(self, "_pos_call_timestamps", None), list):
@@ -24000,6 +24008,16 @@ class WebullAdapter:
             self._pos_call_events = []
         if not hasattr(self, "_verify_active_until"):
             self._verify_active_until = 0.0
+        if not isinstance(getattr(self, "_flat_residual_mkt_val", None), dict):
+            self._flat_residual_mkt_val = {}
+        if not isinstance(getattr(self, "_flat_residual_gross_mv", None), dict):
+            self._flat_residual_gross_mv = {}
+        if not isinstance(getattr(self, "_last_flat_cash_bal", None), dict):
+            self._last_flat_cash_bal = {}
+        if not isinstance(getattr(self, "_flat_mv_desync_streak", None), dict):
+            self._flat_mv_desync_streak = {}
+        if not hasattr(self, "_last_flat_mv_desync_log_ts"):
+            self._last_flat_mv_desync_log_ts = 0.0
 
     def _clamp_pos_pacing_for_clock_step_unlocked(self, now_ts, min_gap=0.0):
         """Clamps wall-clock-future pacing timestamps and drops future call
@@ -24025,6 +24043,8 @@ class WebullAdapter:
             self._orders_rate_limit_until = now_ts + 2.5
         if float(getattr(self, "_last_429_log_ts", 0.0) or 0.0) > now_ts:
             self._last_429_log_ts = 0.0
+        if float(getattr(self, "_last_flat_mv_desync_log_ts", 0.0) or 0.0) > now_ts:
+            self._last_flat_mv_desync_log_ts = 0.0
         if float(getattr(self, "_last_bal_call_ts", 0.0) or 0.0) > now_ts:
             self._last_bal_call_ts = 0.0
         if float(getattr(self, "_prev_bal_call_ts", 0.0) or 0.0) > now_ts:
@@ -24086,6 +24106,10 @@ class WebullAdapter:
                 round(max(0.0, now_429 - t), 2)
                 for t in reversed(ts_list[-6:])
             ]
+            recent_mod2 = [
+                round(float(t) % 2.0, 2)
+                for t in reversed(ts_list[-2:])
+            ]
             recent_owners = [
                 str(ev[1]).replace("-", "_")
                 for ev in reversed(ev_list[-6:])
@@ -24107,6 +24131,7 @@ class WebullAdapter:
                 "c10": c10,
                 "c60": c60,
                 "ages": recent_ages,
+                "mod2": recent_mod2,
                 "owners": recent_owners,
                 "bal_age": bal_age,
                 "ord_age": ord_age,
@@ -24154,6 +24179,10 @@ class WebullAdapter:
             ord_age = diag.get("ord_age")
             if ord_age is not None:
                 parts.append(f"ord_age={max(0.0, float(ord_age)):.2f}s")
+            mod2_vals = diag.get("mod2") or []
+            if mod2_vals:
+                mod2_str = ",".join(f"{float(m):.2f}" for m in mod2_vals)
+                parts.append(f"mod2=[{mod2_str}]")
             return "(" + ", ".join(parts) + ")"
         return f"(pos_calls_10s={c10}, pos_calls_60s={c60})"
 
@@ -24165,9 +24194,9 @@ class WebullAdapter:
             now_u = time.time()
             min_gap = max(0.0, float(WEBULL_POS_MIN_INTERVAL_SEC))
             self._clamp_pos_pacing_for_clock_step_unlocked(now_u, min_gap)
-            refill_s = (min_gap * (2.05 / 1.15)) if min_gap > 0.0 else 0.0
+            refill_s = min_gap if min_gap > 0.0 else 0.0
             if self._last_pos_call_ts <= 0.0:
-                self._pos_tokens = 2.0
+                self._pos_tokens = 1.0
                 self._bucket_last_ts = now_u
             else:
                 if self._bucket_last_ts <= 0.0 or now_u < self._bucket_last_ts:
@@ -24175,9 +24204,9 @@ class WebullAdapter:
                 dt_u = max(0.0, now_u - self._bucket_last_ts)
                 self._bucket_last_ts = now_u
                 self._pos_tokens = (
-                    2.0
+                    1.0
                     if refill_s <= 0.0
-                    else min(2.0, self._pos_tokens + (dt_u / refill_s))
+                    else min(1.0, self._pos_tokens + (dt_u / refill_s))
                 )
             self._pos_tokens = max(-1.0, self._pos_tokens - 1.0)
             self._last_pos_call_ts = now_u
@@ -24199,23 +24228,91 @@ class WebullAdapter:
             ]
             self._pos_call_events.append((now_u, "unpaced"))
 
+    def _try_reserve_unpaced_pos_slot(self):
+        """Non-blocking slot check for `allow_stale_cache=True` unpaced reads.
+        Debits 1.0 token in 0ms ONLY when all pacing gates are clear; otherwise
+        returns False without mutating pacing timestamps."""
+        self._ensure_pos_bucket_attrs()
+        with self._pos_pace_lock:
+            now_u = time.time()
+            min_gap = max(0.0, float(WEBULL_POS_MIN_INTERVAL_SEC))
+            self._clamp_pos_pacing_for_clock_step_unlocked(now_u, min_gap)
+            refill_s = min_gap if min_gap > 0.0 else 0.0
+            if self._last_pos_call_ts <= 0.0:
+                eff_tokens = 1.0
+            else:
+                b_last = (
+                    now_u
+                    if (
+                        self._bucket_last_ts <= 0.0
+                        or now_u < self._bucket_last_ts
+                    )
+                    else self._bucket_last_ts
+                )
+                dt_u = max(0.0, now_u - b_last)
+                eff_tokens = (
+                    1.0
+                    if refill_s <= 0.0
+                    else min(1.0, self._pos_tokens + (dt_u / refill_s))
+                )
+            last_due = (
+                (self._last_pos_call_ts + min_gap)
+                if self._last_pos_call_ts > 0.0
+                else 0.0
+            )
+            token_due = (
+                (now_u + (1.0 - eff_tokens) * refill_s)
+                if (refill_s > 0.0 and eff_tokens < 1.0)
+                else 0.0
+            )
+            due = max(
+                now_u,
+                self._next_pos_slot_ts,
+                self._rate_limit_until,
+                last_due,
+                token_due,
+            )
+            if (due - now_u) > 0.005:
+                return False
+            self._bucket_last_ts = now_u
+            self._pos_tokens = max(0.0, eff_tokens - 1.0)
+            self._last_pos_call_ts = now_u
+            self._next_pos_slot_ts = max(
+                self._next_pos_slot_ts, now_u + min_gap
+            )
+            self._pos_call_timestamps = [
+                t
+                for t in self._pos_call_timestamps
+                if 0.0 <= (now_u - t) <= 65.0
+            ]
+            self._pos_call_timestamps.append(now_u)
+            self._pos_call_events = [
+                ev
+                for ev in self._pos_call_events
+                if isinstance(ev, tuple)
+                and len(ev) >= 2
+                and 0.0 <= (now_u - float(ev[0])) <= 65.0
+            ]
+            self._pos_call_events.append((now_u, "unpaced"))
+            return True
+
     def _reserve_pos_slot(self, own_gap=None, owner="verify"):
         """Serializes Webull `/account/position` requests across `data_loop`
-        and flatten/watchdog threads under `_pos_pace_lock` using a 2-token
-        leaky bucket (sustainable ~2.05s refill scaled dynamically from
-        `WEBULL_POS_MIN_INTERVAL_SEC`) and re-checking mid-sleep 429 backoffs."""
+        and flatten/watchdog threads under `_pos_pace_lock` using a response-anchored
+        1-token leaky bucket (`refill_s = WEBULL_POS_MIN_INTERVAL_SEC`) and
+        re-checking mid-sleep 429 backoffs."""
         self._ensure_pos_bucket_attrs()
         while True:
             with self._pos_pace_lock:
                 now_p = time.time()
                 min_gap = max(0.0, float(WEBULL_POS_MIN_INTERVAL_SEC))
                 self._clamp_pos_pacing_for_clock_step_unlocked(now_p, min_gap)
-                refill_s = (min_gap * (2.05 / 1.15)) if min_gap > 0.0 else 0.0
+                refill_s = min_gap if min_gap > 0.0 else 0.0
                 eff_own_gap = min_gap if own_gap is None else float(own_gap)
                 if self._last_pos_call_ts <= 0.0:
                     self._next_pos_slot_ts = 0.0
                     self._last_dl_pos_call_ts = 0.0
-                    self._pos_tokens = 2.0
+                    self._pos_tokens = 1.0
                     self._bucket_last_ts = now_p
                     self._pos_call_events.clear()
                 else:
@@ -24224,9 +24321,9 @@ class WebullAdapter:
                     dt_b = max(0.0, now_p - self._bucket_last_ts)
                     self._bucket_last_ts = now_p
                     self._pos_tokens = (
-                        2.0
+                        1.0
                         if refill_s <= 0.0
-                        else min(2.0, self._pos_tokens + (dt_b / refill_s))
+                        else min(1.0, self._pos_tokens + (dt_b / refill_s))
                     )
                 if owner == "verify" and min_gap > 0.0:
                     self._verify_active_until = max(
@@ -28289,9 +28386,11 @@ class WebullAdapter:
         snap_gen_at_start = self._snapshot_gen
         with self._cache_lock:
             cached = self._last_open_eq.get(self.account_id)
+            same_gen = self._snapshot_gen == snap_gen_at_start
         now_eq_wb = time.time()
         if (
             allow_stale_cache
+            and same_gen
             and cached
             and 0.0 <= (now_eq_wb - cached[0]) < 0.45
             and (cached[1] or cache_empty_ok)
@@ -28304,24 +28403,29 @@ class WebullAdapter:
                     self.account_id, item[0], item[1]
                 )
             ]
-        if (
-            not pace_for_verify
-            and allow_stale_cache
-            and now_eq_wb < self._rate_limit_until
-            and cached
-            and 0.0 <= (now_eq_wb - cached[0]) <= 2.5
-            and (cached[1] or cache_empty_ok)
-        ):
-            return [
-                item
-                for item in cached[1]
-                if not is_position_ignored(item[0], is_opt=False)
-                and not is_uncloseable_fractional_qty(
-                    self.account_id, item[0], item[1]
-                )
-            ]
         if pace_for_verify:
             self._pace_position_verify_call()
+        elif allow_stale_cache:
+            if not self._try_reserve_unpaced_pos_slot():
+                now_busy = time.time()
+                with self._cache_lock:
+                    cached_busy = self._last_open_eq.get(self.account_id)
+                    same_gen_busy = self._snapshot_gen == snap_gen_at_start
+                if (
+                    same_gen_busy
+                    and cached_busy
+                    and 0.0 <= (now_busy - cached_busy[0]) <= 2.5
+                    and (cached_busy[1] or cache_empty_ok)
+                ):
+                    return [
+                        item
+                        for item in cached_busy[1]
+                        if not is_position_ignored(item[0], is_opt=False)
+                        and not is_uncloseable_fractional_qty(
+                            self.account_id, item[0], item[1]
+                        )
+                    ]
+                self._pace_position_verify_call()
         else:
             self._debit_unpaced_pos_token()
         wb_401_retry_budget = 1
@@ -28476,23 +28580,13 @@ class WebullAdapter:
         snap_gen_at_start = self._snapshot_gen
         with self._cache_lock:
             cached = self._last_open_opt.get(self.account_id)
+            same_gen = self._snapshot_gen == snap_gen_at_start
         now_opt_wb = time.time()
+        opt_ttl = 2.0 if (reuse_paired_eq_read and same_gen) else 0.50
         if (
-            (allow_stale_cache or reuse_paired_eq_read)
+            (allow_stale_cache or (reuse_paired_eq_read and same_gen))
             and cached
-            and 0.0 <= (now_opt_wb - cached[0]) < 0.50
-        ):
-            return [
-                item
-                for item in cached[1]
-                if not is_position_ignored(item[0], is_opt=True)
-            ]
-        if (
-            not pace_for_verify
-            and allow_stale_cache
-            and now_opt_wb < self._rate_limit_until
-            and cached
-            and 0.0 <= (now_opt_wb - cached[0]) <= 2.5
+            and 0.0 <= (now_opt_wb - cached[0]) < opt_ttl
         ):
             return [
                 item
@@ -28501,6 +28595,23 @@ class WebullAdapter:
             ]
         if pace_for_verify:
             self._pace_position_verify_call()
+        elif allow_stale_cache:
+            if not self._try_reserve_unpaced_pos_slot():
+                now_busy = time.time()
+                with self._cache_lock:
+                    cached_busy = self._last_open_opt.get(self.account_id)
+                    same_gen_busy = self._snapshot_gen == snap_gen_at_start
+                if (
+                    same_gen_busy
+                    and cached_busy
+                    and 0.0 <= (now_busy - cached_busy[0]) <= 2.5
+                ):
+                    return [
+                        item
+                        for item in cached_busy[1]
+                        if not is_position_ignored(item[0], is_opt=True)
+                    ]
+                self._pace_position_verify_call()
         else:
             self._debit_unpaced_pos_token()
         wb_401_retry_budget = 1
@@ -29591,6 +29702,81 @@ class WebullAdapter:
 
         return 0.0, None, None
 
+    @staticmethod
+    def _extract_webull_gross_market_value(b_data):
+        """Extracts gross (sum-of-abs) market value from Webull's balance payload
+        when directional or per-asset component fields are present, so near-zero
+        net-MV spreads/collars remain detectable. Evaluates mutually exclusive
+        component tiers on a single resolved balance dict so aggregate and
+        per-asset fields are never double-counted."""
+        if not isinstance(b_data, dict):
+            return None
+
+        def to_f(val):
+            try:
+                if val is None or val == "":
+                    return None
+                fv = float(val)
+                return fv if math.isfinite(fv) else None
+            except Exception:
+                return None
+
+        def _from_dict(d):
+            if not isinstance(d, dict):
+                return None
+            # Tier 1: Aggregate long/short market value (mutually exclusive with per-asset keys)
+            lmv = to_f(d.get("long_market_value"))
+            smv = to_f(d.get("short_market_value"))
+            if lmv is not None or smv is not None:
+                return abs(lmv or 0.0) + abs(smv or 0.0)
+            # Tier 2: Per-asset breakdown (equity + option; never sum aliases)
+            ls_mv = to_f(d.get("long_stock_market_value"))
+            ss_mv = to_f(d.get("short_stock_market_value"))
+            if ls_mv is not None or ss_mv is not None:
+                eq_comp = abs(ls_mv or 0.0) + abs(ss_mv or 0.0)
+            else:
+                st_mv = to_f(d.get("stock_market_value"))
+                if st_mv is not None:
+                    eq_comp = abs(st_mv)
+                else:
+                    eq_mv = to_f(d.get("equity_market_value"))
+                    eq_comp = abs(eq_mv) if eq_mv is not None else None
+            lo_mv = to_f(d.get("long_option_market_value"))
+            so_mv = to_f(d.get("short_option_market_value"))
+            if lo_mv is not None or so_mv is not None:
+                opt_comp = abs(lo_mv or 0.0) + abs(so_mv or 0.0)
+            else:
+                om_mv = to_f(d.get("option_market_value"))
+                opt_comp = abs(om_mv) if om_mv is not None else None
+            if eq_comp is not None or opt_comp is not None:
+                return (eq_comp or 0.0) + (opt_comp or 0.0)
+            return None
+
+        top_gross = _from_dict(b_data)
+        if top_gross is not None:
+            return top_gross
+        assets = b_data.get("account_currency_assets")
+        if isinstance(assets, list) and assets:
+            fallback_gross = None
+            for item in assets:
+                sub_gross = _from_dict(item)
+                if sub_gross is None:
+                    continue
+                if fallback_gross is None:
+                    fallback_gross = sub_gross
+                for k in (
+                    "net_liquidation_value",
+                    "total_net_liquidation_value",
+                    "net_liquidation",
+                    "total_asset",
+                ):
+                    v = to_f(item.get(k))
+                    if v is not None and v > 0:
+                        return sub_gross
+            if fallback_gross is not None:
+                return fallback_gross
+        return None
+
     def fetch_account_data(self, pace_as_verify=False):
         """Returns (adj_eq, is_flat, open_pnl, pos_details, has_options)
         for Webull accounts."""
@@ -29610,6 +29796,7 @@ class WebullAdapter:
             or bal_rl_until > (now_ts + 10.0)
             or ver_until > (now_ts + 10.0)
             or float(getattr(self, "_last_429_log_ts", 0.0) or 0.0) > now_ts
+            or float(getattr(self, "_last_flat_mv_desync_log_ts", 0.0) or 0.0) > now_ts
         ):
             with self._pos_pace_lock:
                 now_ts = time.time()
@@ -29653,6 +29840,12 @@ class WebullAdapter:
         total_open_pnl = 0.0
         total_pos_mkt_val = 0.0
         total_raw_pos_mkt_val = 0.0
+        skipped_untracked_mkt_val = 0.0
+        skipped_gross_mkt_val = 0.0
+        ignored_raw_pos_mkt_val = 0.0
+        ignored_gross_pos_mkt_val = 0.0
+        tracked_gross_pos_mkt_val = 0.0
+        tracked_open_count = 0
         pos_details = {}
         open_eq_cache = []
         open_opt_cache = []
@@ -29831,6 +30024,22 @@ class WebullAdapter:
                 if not is_opt and is_uncloseable_fractional_qty(
                     start_acct_id, sym, qty
                 ):
+                    frac_avg = float(
+                        p.get("cost_price")
+                        or p.get("avg_price")
+                        or p.get("average_price")
+                        or 0.0
+                    )
+                    frac_lp = float(
+                        p.get("last_price")
+                        or p.get("market_price")
+                        or frac_avg
+                    )
+                    frac_raw_mv = float(
+                        p.get("market_value") or (qty * frac_lp)
+                    )
+                    skipped_untracked_mkt_val += frac_raw_mv
+                    skipped_gross_mkt_val += abs(frac_raw_mv)
                     continue
                 if is_opt:
                     has_options = True
@@ -29912,6 +30121,12 @@ class WebullAdapter:
 
                 total_open_pnl += pos_open_pnl
                 tag = f"{sym} (OPT)" if is_opt else sym
+                if is_position_ignored(tag, is_opt=is_opt):
+                    ignored_raw_pos_mkt_val += raw_mkt_val
+                    ignored_gross_pos_mkt_val += abs(raw_mkt_val)
+                else:
+                    tracked_open_count += 1
+                    tracked_gross_pos_mkt_val += abs(raw_mkt_val)
                 raw_sym_val = (
                     opt_meta.get("raw_symbol", sym)
                     if opt_meta is not None
@@ -30051,6 +30266,227 @@ class WebullAdapter:
             raw_eq, cash_bal, bal_mkt_val = (
                 self._extract_webull_equity_and_cash(b_data)
             )
+            raw_bal_mv = (
+                bal_mkt_val
+                if bal_mkt_val is not None
+                else (
+                    (raw_eq - cash_bal)
+                    if (raw_eq is not None and cash_bal is not None)
+                    else None
+                )
+            )
+            raw_gross_mv = self._extract_webull_gross_market_value(b_data)
+            if tracked_open_count > 0:
+                self._flat_mv_desync_streak[start_acct_id] = 0
+                if (
+                    start_acct_id not in self._flat_residual_mkt_val
+                    and raw_bal_mv is not None
+                ):
+                    open_res_est = (
+                        raw_bal_mv
+                        - total_raw_pos_mkt_val
+                        - skipped_untracked_mkt_val
+                    )
+                    open_noise_floor = max(
+                        25.0,
+                        (
+                            tracked_gross_pos_mkt_val
+                            + ignored_gross_pos_mkt_val
+                            + skipped_gross_mkt_val
+                        )
+                        * 0.01,
+                    )
+                    self._flat_residual_mkt_val[start_acct_id] = (
+                        0.0
+                        if abs(open_res_est) <= open_noise_floor
+                        else open_res_est
+                    )
+                    if raw_gross_mv is not None:
+                        open_gross_est = max(
+                            0.0,
+                            raw_gross_mv
+                            - tracked_gross_pos_mkt_val
+                            - ignored_gross_pos_mkt_val
+                            - skipped_gross_mkt_val,
+                        )
+                        self._flat_residual_gross_mv[start_acct_id] = (
+                            0.0
+                            if open_gross_est <= open_noise_floor
+                            else open_gross_est
+                        )
+            elif raw_bal_mv is not None:
+                eff_flat_mv = (
+                    raw_bal_mv
+                    - ignored_raw_pos_mkt_val
+                    - skipped_untracked_mkt_val
+                )
+                eff_flat_gross_mv = (
+                    max(
+                        0.0,
+                        raw_gross_mv
+                        - ignored_gross_pos_mkt_val
+                        - skipped_gross_mkt_val,
+                    )
+                    if raw_gross_mv is not None
+                    else None
+                )
+                now_fg = time.time()
+                with self._cache_lock:
+                    _cs_raw = (
+                        self._last_good_snapshot.get(start_acct_id)
+                        if self._snapshot_gen == snap_gen_at_start
+                        else None
+                    )
+                cached_snap = (
+                    _cs_raw
+                    if (
+                        _cs_raw is not None
+                        and 0.0 <= (now_fg - _cs_raw[0]) <= 15.0
+                    )
+                    else None
+                )
+                cached_was_flat = bool(
+                    cached_snap is not None
+                    and isinstance(cached_snap[1], tuple)
+                    and len(cached_snap[1]) >= 2
+                    and cached_snap[1][1]
+                )
+                prev_flat_cash = self._last_flat_cash_bal.get(start_acct_id)
+                net_zero_ok = (
+                    abs(eff_flat_mv) < 1.0
+                    and (eff_flat_gross_mv is None or eff_flat_gross_mv < 1.0)
+                    and (
+                        ignored_gross_pos_mkt_val <= 0.0
+                        or cash_bal is None
+                        or prev_flat_cash is None
+                        or abs(cash_bal - prev_flat_cash) < 1.0
+                    )
+                )
+                if net_zero_ok:
+                    self._flat_residual_mkt_val[start_acct_id] = 0.0
+                    self._flat_residual_gross_mv[start_acct_id] = 0.0
+                    self._flat_mv_desync_streak[start_acct_id] = 0
+                    if cash_bal is not None:
+                        self._last_flat_cash_bal[start_acct_id] = cash_bal
+                elif (
+                    start_acct_id not in self._flat_residual_mkt_val
+                    and cached_snap is None
+                ):
+                    self._flat_residual_mkt_val[start_acct_id] = eff_flat_mv
+                    self._flat_residual_gross_mv[start_acct_id] = (
+                        eff_flat_gross_mv
+                        if eff_flat_gross_mv is not None
+                        else abs(eff_flat_mv)
+                    )
+                    self._flat_mv_desync_streak[start_acct_id] = 0
+                    if cash_bal is not None:
+                        self._last_flat_cash_bal[start_acct_id] = cash_bal
+                else:
+                    res_base = float(
+                        self._flat_residual_mkt_val.get(start_acct_id, 0.0)
+                    )
+                    res_gross_base = float(
+                        self._flat_residual_gross_mv.get(
+                            start_acct_id, abs(res_base)
+                        )
+                    )
+                    cash_moved = bool(
+                        cash_bal is not None
+                        and prev_flat_cash is not None
+                        and abs(cash_bal - prev_flat_cash) >= 1.0
+                    )
+                    ig_tick_tol = (
+                        0.0
+                        if (ignored_gross_pos_mkt_val <= 0.0 or cash_moved)
+                        else min(250.0, ignored_gross_pos_mkt_val * 0.005)
+                    )
+                    mv_delta = eff_flat_mv - res_base
+                    gross_delta = (
+                        (eff_flat_gross_mv - res_gross_base)
+                        if eff_flat_gross_mv is not None
+                        else 0.0
+                    )
+                    tol_mv = max(1.0, abs(res_base) * 0.005, ig_tick_tol)
+                    tol_gross = max(
+                        1.0, abs(res_gross_base) * 0.005, ig_tick_tol
+                    )
+                    if abs(mv_delta) >= tol_mv or (
+                        eff_flat_gross_mv is not None
+                        and abs(gross_delta) >= tol_gross
+                    ):
+                        if cached_was_flat:
+                            streak = (
+                                int(
+                                    self._flat_mv_desync_streak.get(
+                                        start_acct_id, 0
+                                    )
+                                )
+                                + 1
+                            )
+                            if streak <= 2:
+                                self._flat_mv_desync_streak[start_acct_id] = (
+                                    streak
+                                )
+                                should_log_fg = False
+                                with self._pos_pace_lock:
+                                    if self._last_flat_mv_desync_log_ts > now_fg:
+                                        self._last_flat_mv_desync_log_ts = 0.0
+                                    if (
+                                        now_fg
+                                        - self._last_flat_mv_desync_log_ts
+                                    ) >= 10.0:
+                                        self._last_flat_mv_desync_log_ts = (
+                                            now_fg
+                                        )
+                                        should_log_fg = True
+                                if should_log_fg:
+                                    mv_d_s = f"{'+' if mv_delta >= 0 else '-'}${abs(mv_delta):,.2f}"
+                                    gross_sfx = (
+                                        f", gross_mv_delta={'+' if gross_delta >= 0 else '-'}${abs(gross_delta):,.2f}"
+                                        if eff_flat_gross_mv is not None
+                                        else ""
+                                    )
+                                    log_event(
+                                        "GUARDRAIL",
+                                        f"Filtered cross-endpoint Webull position/balance split while flat "
+                                        f"(tracked_positions=0, balance_mv_delta={mv_d_s}{gross_sfx}, "
+                                        f"hold={streak}/2) — holding last snapshot.",
+                                    )
+                                self.last_snapshot_was_cached = True
+                                return cached_snap[1]
+                            else:
+                                self._flat_residual_mkt_val[start_acct_id] = (
+                                    eff_flat_mv
+                                )
+                                self._flat_residual_gross_mv[start_acct_id] = (
+                                    eff_flat_gross_mv
+                                    if eff_flat_gross_mv is not None
+                                    else abs(eff_flat_mv)
+                                )
+                                self._flat_mv_desync_streak[start_acct_id] = 0
+                                if cash_bal is not None:
+                                    self._last_flat_cash_bal[start_acct_id] = (
+                                        cash_bal
+                                    )
+                        else:
+                            self._flat_mv_desync_streak[start_acct_id] = 0
+                            if start_acct_id not in self._flat_residual_mkt_val:
+                                self._flat_residual_mkt_val[start_acct_id] = (
+                                    eff_flat_mv
+                                )
+                                self._flat_residual_gross_mv[start_acct_id] = (
+                                    eff_flat_gross_mv
+                                    if eff_flat_gross_mv is not None
+                                    else abs(eff_flat_mv)
+                                )
+                            if cash_bal is not None:
+                                self._last_flat_cash_bal[start_acct_id] = (
+                                    cash_bal
+                                )
+                    else:
+                        self._flat_mv_desync_streak[start_acct_id] = 0
+                        if cash_bal is not None:
+                            self._last_flat_cash_bal[start_acct_id] = cash_bal
             wb_cf_keys = (
                 "pending_deposit",
                 "incoming_funds",
@@ -39238,7 +39674,9 @@ def flatten_equities(
                 # Check if any options are open; if none are open, proceed with
                 # standard Extended-Hours equity flatten.
                 eh_opt = (
-                    _call_adapter_open_opt(adapter)
+                    _call_adapter_open_opt(
+                        adapter, allow_stale_cache=True, pace_for_verify=True
+                    )
                     if hasattr(adapter, "get_open_option_positions")
                     else []
                 )
@@ -39726,11 +40164,15 @@ def flatten_equities(
                     pace_for_verify=True,
                 )
                 opt_c = (
-                    _call_adapter_open_opt(
-                        adapter,
-                        allow_stale_cache=False,
-                        pace_for_verify=True,
-                        reuse_paired_eq_read=(eq_c is not None),
+                    (
+                        _call_adapter_open_opt(
+                            adapter,
+                            allow_stale_cache=False,
+                            pace_for_verify=True,
+                            reuse_paired_eq_read=True,
+                        )
+                        if eq_c is not None
+                        else None
                     )
                     if include_options
                     and hasattr(adapter, "get_open_option_positions")
@@ -39761,11 +40203,15 @@ def flatten_equities(
                         pace_for_verify=True,
                     )
                     opt_c = (
-                        _call_adapter_open_opt(
-                            adapter,
-                            allow_stale_cache=False,
-                            pace_for_verify=True,
-                            reuse_paired_eq_read=(eq_c is not None),
+                        (
+                            _call_adapter_open_opt(
+                                adapter,
+                                allow_stale_cache=False,
+                                pace_for_verify=True,
+                                reuse_paired_eq_read=True,
+                            )
+                            if eq_c is not None
+                            else None
                         )
                         if include_options
                         and hasattr(adapter, "get_open_option_positions")
@@ -39814,7 +40260,9 @@ def flatten_equities(
                         _call_adapter_open_eq(adapter, cache_empty_ok=True)
                     )
                     peek_opt = _clean_pos(
-                        _call_adapter_open_opt(adapter, reuse_paired_eq_read=True)
+                        _call_adapter_open_opt(
+                            adapter, reuse_paired_eq_read=(peek_pos is not None)
+                        )
                         if include_options and hasattr(adapter, "get_open_option_positions")
                         else []
                     )
@@ -40542,6 +40990,8 @@ def flatten_equities(
             start_wait = time.time()
             polls = 0
             last_live_verify_open_count = None
+            prev_verify_query_none = False
+            _is_wb_ad = getattr(adapter, "name", "") == "WEBULL"
             while time.time() - start_wait < max_wait_s:
                 fast_resweep_now = bool(
                     getattr(adapter, "_fast_flatten_resweep_pending", False)
@@ -40556,11 +41006,16 @@ def flatten_equities(
                     (0.03 if (polls == 0 or fast_resweep_now) else 0.25)
                     if _is_demo_ad
                     else (
-                        1.0
-                        if fast_resweep_now
-                        else (0.5 if polls == 0 else 1.5)
+                        0.25
+                        if (prev_verify_query_none and _is_wb_ad)
+                        else (
+                            1.0
+                            if fast_resweep_now
+                            else (0.5 if polls == 0 else 1.5)
+                        )
                     )
                 )
+                prev_verify_query_none = False
                 last_data_loop_heartbeat = time.time()
                 polls += 1
                 rem_pos = _clean_pos(
@@ -40569,11 +41024,15 @@ def flatten_equities(
                     )
                 )
                 rem_opt = _clean_pos(
-                    _call_adapter_open_opt(
-                        adapter,
-                        allow_stale_cache=False,
-                        pace_for_verify=True,
-                        reuse_paired_eq_read=(rem_pos is not None),
+                    (
+                        _call_adapter_open_opt(
+                            adapter,
+                            allow_stale_cache=False,
+                            pace_for_verify=True,
+                            reuse_paired_eq_read=True,
+                        )
+                        if rem_pos is not None
+                        else None
                     )
                     if include_options and hasattr(adapter, "get_open_option_positions")
                     else []
@@ -40586,6 +41045,7 @@ def flatten_equities(
                     False,
                 )
                 if rem_pos is None or (include_options and rem_opt is None):
+                    prev_verify_query_none = True
                     if fast_resweep_now:
                         try:
                             adapter._fast_flatten_resweep_pending = True
@@ -40675,6 +41135,12 @@ def flatten_equities(
                         )
                         return _mark_flatten_flat()
                     if rem_confirm is None or (include_options and opt_confirm is None):
+                        prev_verify_query_none = True
+                        if fast_resweep_now:
+                            try:
+                                adapter._fast_flatten_resweep_pending = True
+                            except Exception:
+                                pass
                         log_event(
                             "WARNING",
                             "0.8s triple-confirm query returned None; continuing verification loop..."
@@ -40887,6 +41353,14 @@ def flatten_equities(
                                 len(rem_opt) if (include_options and rem_opt) else 0
                             )
 
+                    if rem_pos is None or (include_options and rem_opt is None):
+                        prev_verify_query_none = True
+                        if fast_resweep_now:
+                            try:
+                                adapter._fast_flatten_resweep_pending = True
+                            except Exception:
+                                pass
+
                     uncovered_eq = (
                         _filter_uncovered_positions(
                             rem_pos, submitted_close_eq, is_opt_flag=False
@@ -40961,13 +41435,17 @@ def flatten_equities(
                 )
             )
             raw_final_opt = (
-                _clean_pos(
-                    _call_adapter_open_opt(
-                        adapter,
-                        allow_stale_cache=False,
-                        pace_for_verify=True,
-                        reuse_paired_eq_read=True,
+                (
+                    _clean_pos(
+                        _call_adapter_open_opt(
+                            adapter,
+                            allow_stale_cache=False,
+                            pace_for_verify=True,
+                            reuse_paired_eq_read=True,
+                        )
                     )
+                    if raw_final_eq is not None
+                    else None
                 )
                 if include_options
                 and hasattr(adapter, "get_open_option_positions")
@@ -40996,11 +41474,15 @@ def flatten_equities(
                         )
                     )
                     c_opt = _clean_pos(
-                        _call_adapter_open_opt(
-                            adapter,
-                            allow_stale_cache=False,
-                            pace_for_verify=True,
-                            reuse_paired_eq_read=True,
+                        (
+                            _call_adapter_open_opt(
+                                adapter,
+                                allow_stale_cache=False,
+                                pace_for_verify=True,
+                                reuse_paired_eq_read=True,
+                            )
+                            if c_eq is not None
+                            else None
                         )
                         if include_options and hasattr(adapter, "get_open_option_positions")
                         else []
@@ -42320,7 +42802,7 @@ def _query_uncached_positions_with_retry(adapter, retries=3, delay_s=0.35):
                     adapter,
                     allow_stale_cache=False,
                     pace_for_verify=True,
-                    reuse_paired_eq_read=True,
+                    reuse_paired_eq_read=(eq_res is not None),
                 )
                 if has_opt_fn
                 else []
@@ -42734,7 +43216,7 @@ def _enter_halt_breach_watch(
                         adapter,
                         allow_stale_cache=False,
                         pace_for_verify=True,
-                        reuse_paired_eq_read=True,
+                        reuse_paired_eq_read=(rem_eq is not None),
                     )
                     for item in (rem_opt or []):
                         watched[f"{item[0]} (OPT)"] = float(item[1])
@@ -43628,13 +44110,20 @@ def _handle_pending_halt_breach(
         )
         refreshed_w = {}
         try:
-            r_eq = eff_adapter.get_open_equity_positions()
+            r_eq = _call_adapter_open_eq(
+                eff_adapter, allow_stale_cache=True, pace_for_verify=True
+            )
             for item in (r_eq or []):
                 refreshed_w[str(item[0])] = float(item[1])
             if has_opt_flag and hasattr(
                 eff_adapter, "get_open_option_positions"
             ):
-                r_opt = eff_adapter.get_open_option_positions()
+                r_opt = _call_adapter_open_opt(
+                    eff_adapter,
+                    allow_stale_cache=True,
+                    pace_for_verify=True,
+                    reuse_paired_eq_read=(r_eq is not None),
+                )
                 for item in (r_opt or []):
                     refreshed_w[f"{item[0]} (OPT)"] = float(item[1])
         except Exception:
