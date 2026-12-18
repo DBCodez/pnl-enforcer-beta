@@ -5,7 +5,7 @@ Not financial advice; no guarantee of loss prevention; not affiliated with Schwa
 See LICENSE.txt for full terms, limitation of liability, and indemnification.
 """
 
-APP_VERSION = "0.9.111"
+APP_VERSION = "0.9.112"
 
 import os
 import io
@@ -19545,6 +19545,8 @@ class SchwabAdapter:
         self._filled_today_cache = {}
         self._raw_orders_window_cache = {}
         self._last_orders_window_meta = {}
+        self._orders_min_fresh_mono = 0.0
+        self._orders_last_call_mono = threading.local()
         self.last_preserved_close_qty = {}
         self.last_cancel_failed_syms = set()
         self.last_pending_cancel_syms = set()
@@ -19631,6 +19633,13 @@ class SchwabAdapter:
             self._snapshot_gen = 0
         if not isinstance(getattr(self, "_raw_orders_window_cache", None), dict):
             self._raw_orders_window_cache = {}
+        if not hasattr(self, "_orders_min_fresh_mono"):
+            self._orders_min_fresh_mono = 0.0
+        if (
+            not hasattr(self, "_orders_last_call_mono")
+            or self._orders_last_call_mono is None
+        ):
+            self._orders_last_call_mono = threading.local()
         if not isinstance(getattr(self, "_filled_since_cache", None), dict):
             self._filled_since_cache = {}
         if not isinstance(getattr(self, "_filled_today_cache", None), dict):
@@ -21460,10 +21469,20 @@ class SchwabAdapter:
                     and not (len(sup) >= 8 and bool(sup[7]))
                 ):
                     cand = sup
+            now_m_lk = time.monotonic()
+            min_fr = float(getattr(self, "_orders_min_fresh_mono", 0.0) or 0.0)
             if (
                 isinstance(cand, tuple)
                 and len(cand) >= 7
-                and (now_t - float(cand[0])) < float(ttl_sec)
+                and 0.0 <= (now_t - float(cand[0])) < float(ttl_sec)
+                and (
+                    len(cand) < 9
+                    or 0.0 <= (now_m_lk - float(cand[8])) < float(ttl_sec)
+                )
+                and (
+                    min_fr <= 0.0
+                    or (len(cand) >= 9 and float(cand[8]) >= min_fr)
+                )
                 and cand[2] is cl_obj
                 and cand[3] is self._filled_since_cache
                 and cand[4] is self._filled_today_cache
@@ -21478,6 +21497,10 @@ class SchwabAdapter:
                     "truncated": bool(cand[7]) if len(cand) >= 8 else False,
                     "ok": True,
                 }
+                self._orders_last_call_mono.meta = (
+                    float(cand[0]),
+                    float(cand[8]) if len(cand) >= 9 else now_m_lk,
+                )
                 return list(cand[6])
             return None
 
@@ -21554,10 +21577,14 @@ class SchwabAdapter:
             def _record_sc_orders_fail(reason_txt):
                 dt_f_ms = (time.monotonic() - t0) * 1000.0
                 with self._cache_lock:
+                    min_fr_cf = float(
+                        getattr(self, "_orders_min_fresh_mono", 0.0) or 0.0
+                    )
                     if (
                         self._snapshot_gen == gen_before
                         and self.client is cl_before
                         and str(self.account_id or "") == acct_before
+                        and float(t0) >= min_fr_cf
                     ):
                         if len(self._orders_window_fail_ts) > 24:
                             self._orders_window_fail_ts.clear()
@@ -21822,11 +21849,16 @@ class SchwabAdapter:
                     f"(leaf slice reached {SCHWAB_ORDERS_DEFAULT_MAX_RESULTS}-order cap); "
                     f"oldest orders in window may be truncated.",
                 )
+            fetch_done_wall = time.time()
             with self._cache_lock:
+                min_fr_cs = float(
+                    getattr(self, "_orders_min_fresh_mono", 0.0) or 0.0
+                )
                 if (
                     self._snapshot_gen == gen_before
                     and self.client is cl_before
                     and str(self.account_id or "") == acct_before
+                    and float(t0) >= min_fr_cs
                 ):
                     self._orders_window_fail_ts.pop(
                         (acct_before, gen_before, win_tag), None
@@ -21841,7 +21873,7 @@ class SchwabAdapter:
                     if len(self._raw_orders_window_cache) > 24:
                         self._raw_orders_window_cache.clear()
                     self._raw_orders_window_cache[(acct_before, gen_before, win_tag)] = (
-                        time.time(),
+                        fetch_done_wall,
                         snap_ep_before,
                         cl_before,
                         fs_before,
@@ -21849,6 +21881,7 @@ class SchwabAdapter:
                         inv_sig_before,
                         list(orders),
                         bool(is_truncated),
+                        float(t0),
                     )
                     if len(self._last_orders_window_meta) > 24:
                         self._last_orders_window_meta.clear()
@@ -21856,15 +21889,20 @@ class SchwabAdapter:
                         "truncated": bool(is_truncated),
                         "ok": True,
                     }
+            self._orders_last_call_mono.meta = (fetch_done_wall, float(t0))
             return orders
         except Exception as e:
             if cl_before is not None and acct_before:
                 dt_exc_ms = (time.monotonic() - t0) * 1000.0
                 with self._cache_lock:
+                    min_fr_ce = float(
+                        getattr(self, "_orders_min_fresh_mono", 0.0) or 0.0
+                    )
                     if (
                         self._snapshot_gen == gen_before
                         and self.client is cl_before
                         and str(self.account_id or "") == acct_before
+                        and float(t0) >= min_fr_ce
                     ):
                         if len(self._orders_window_fail_ts) > 24:
                             self._orders_window_fail_ts.clear()
@@ -21948,8 +21986,19 @@ class SchwabAdapter:
         cache_map = self._filled_today_cache
         c_key = (acct_s, today_str)
         now_ts = time.time()
-        cached = cache_map.get(c_key)
-        if isinstance(cached, tuple) and len(cached) >= 5 and cached[2] is cl_cur:
+        ft_start_mono = time.monotonic()
+        with self._cache_lock:
+            cached = cache_map.get(c_key)
+            min_fr_ft = float(getattr(self, "_orders_min_fresh_mono", 0.0) or 0.0)
+        if (
+            isinstance(cached, tuple)
+            and len(cached) >= 5
+            and cached[2] is cl_cur
+            and (
+                min_fr_ft <= 0.0
+                or (len(cached) >= 6 and float(cached[5]) >= min_fr_ft)
+            )
+        ):
             c_ts, c_val = float(cached[0]), bool(cached[1])
             if c_val:
                 return True
@@ -21965,41 +22014,46 @@ class SchwabAdapter:
                 return False
         # Zero-network fast check: if a fresh 36h window is already cached and has a fill today, short-circuit immediately
         warm_36 = None
+        warm_36_mono = ft_start_mono
         with self._cache_lock:
+            now_m_36 = time.monotonic()
+            min_fr_36 = float(getattr(self, "_orders_min_fresh_mono", 0.0) or 0.0)
             cand_36 = self._raw_orders_window_cache.get((acct_s, gen_cur, "36h"))
             if (
                 isinstance(cand_36, tuple)
                 and len(cand_36) >= 7
-                and (now_ts - float(cand_36[0])) < 30.0
+                and 0.0 <= (now_ts - float(cand_36[0])) < 30.0
+                and (
+                    len(cand_36) < 9
+                    or 0.0 <= (now_m_36 - float(cand_36[8])) < 30.0
+                )
+                and (
+                    min_fr_36 <= 0.0
+                    or (len(cand_36) >= 9 and float(cand_36[8]) >= min_fr_36)
+                )
                 and cand_36[2] is cl_cur
                 and cand_36[4] is cache_map
             ):
                 warm_36 = list(cand_36[6])
+                if len(cand_36) >= 9:
+                    warm_36_mono = float(cand_36[8])
         if isinstance(warm_36, list) and self._scan_orders_for_today_fill(
             warm_36, today_str
         ):
-            if (
-                self.client is cl_cur
-                and int(getattr(self, "_snapshot_gen", 0)) == gen_cur
-            ):
-                cache_map[c_key] = (
-                    now_ts,
-                    True,
-                    cl_cur,
-                    gen_cur,
-                    inv_sig_cur,
+            with self._cache_lock:
+                min_fr_w36 = float(
+                    getattr(self, "_orders_min_fresh_mono", 0.0) or 0.0
                 )
-            return True
-        try:
-            orders = self._get_orders_window_cached(
-                "58d", respect_fail_cooldown=True, caller_tag="fee_drift"
-            )
-            if not isinstance(orders, list):
-                return True
-            if self._scan_orders_for_today_fill(orders, today_str):
+                prev_ft_w36 = cache_map.get(c_key)
                 if (
                     self.client is cl_cur
                     and int(getattr(self, "_snapshot_gen", 0)) == gen_cur
+                    and warm_36_mono >= min_fr_w36
+                    and not (
+                        isinstance(prev_ft_w36, tuple)
+                        and len(prev_ft_w36) >= 6
+                        and float(prev_ft_w36[5]) > warm_36_mono
+                    )
                 ):
                     cache_map[c_key] = (
                         now_ts,
@@ -22007,20 +22061,57 @@ class SchwabAdapter:
                         cl_cur,
                         gen_cur,
                         inv_sig_cur,
+                        warm_36_mono,
                     )
+            return True
+        try:
+            self._orders_last_call_mono.meta = None
+            orders = self._get_orders_window_cached(
+                "58d", respect_fail_cooldown=True, caller_tag="fee_drift"
+            )
+            if not isinstance(orders, list):
                 return True
-            if (
-                self.client is cl_cur
-                and int(getattr(self, "_snapshot_gen", 0)) == gen_cur
-            ):
-                cache_map[c_key] = (
-                    now_ts,
-                    False,
-                    cl_cur,
-                    gen_cur,
-                    inv_sig_cur,
+            call_meta_ft = getattr(self._orders_last_call_mono, "meta", None)
+            ft_eff_mono = (
+                float(call_meta_ft[1])
+                if (isinstance(call_meta_ft, tuple) and len(call_meta_ft) >= 2)
+                else ft_start_mono
+            )
+            has_fill_sc = bool(self._scan_orders_for_today_fill(orders, today_str))
+            with self._cache_lock:
+                min_fr_ftc = float(
+                    getattr(self, "_orders_min_fresh_mono", 0.0) or 0.0
                 )
-            return False
+                c58_now = self._raw_orders_window_cache.get(
+                    (acct_s, gen_cur, "58d")
+                )
+                raw_58_newer = bool(
+                    isinstance(c58_now, tuple)
+                    and len(c58_now) >= 9
+                    and float(c58_now[8]) > ft_eff_mono
+                )
+                prev_ft_c = cache_map.get(c_key)
+                prev_ft_newer = bool(
+                    isinstance(prev_ft_c, tuple)
+                    and len(prev_ft_c) >= 6
+                    and float(prev_ft_c[5]) > ft_eff_mono
+                )
+                if (
+                    self.client is cl_cur
+                    and int(getattr(self, "_snapshot_gen", 0)) == gen_cur
+                    and ft_eff_mono >= min_fr_ftc
+                    and not raw_58_newer
+                    and not prev_ft_newer
+                ):
+                    cache_map[c_key] = (
+                        now_ts,
+                        has_fill_sc,
+                        cl_cur,
+                        gen_cur,
+                        inv_sig_cur,
+                        ft_eff_mono,
+                    )
+            return has_fill_sc
         except Exception:
             return True
 
@@ -22482,16 +22573,21 @@ class SchwabAdapter:
         )
 
         with self._cache_lock:
+            min_fr_tgt = float(
+                getattr(self, "_orders_min_fresh_mono", 0.0) or 0.0
+            )
             if (
                 int(getattr(self, "_snapshot_gen", 0)) == gen_start
                 and self.client is cl_start
                 and str(self.account_id or "") == acct_s
+                and float(t0_all) >= min_fr_tgt
             ):
                 cand_36 = self._raw_orders_window_cache.get((acct_s, gen_start, "36h"))
                 if (
                     isinstance(cand_36, tuple)
                     and len(cand_36) >= 7
                     and cand_36[2] is cl_start
+                    and (len(cand_36) < 9 or float(cand_36[8]) <= float(t0_all))
                 ):
                     merged_raw = list(cand_36[6])
                     idx_by_oid = {}
@@ -22509,16 +22605,29 @@ class SchwabAdapter:
                                 idx_by_oid[n_id] = len(merged_raw)
                             merged_raw.append(new_o)
                     tr_36 = bool(cand_36[7]) if len(cand_36) >= 8 else False
-                    self._raw_orders_window_cache[(acct_s, gen_start, "36h")] = (
-                        cand_36[0],
-                        cand_36[1],
-                        cand_36[2],
-                        cand_36[3],
-                        cand_36[4],
-                        cand_36[5],
-                        merged_raw,
-                        tr_36,
-                    )
+                    if len(cand_36) >= 9:
+                        self._raw_orders_window_cache[(acct_s, gen_start, "36h")] = (
+                            cand_36[0],
+                            cand_36[1],
+                            cand_36[2],
+                            cand_36[3],
+                            cand_36[4],
+                            cand_36[5],
+                            merged_raw,
+                            tr_36,
+                            cand_36[8],
+                        )
+                    else:
+                        self._raw_orders_window_cache[(acct_s, gen_start, "36h")] = (
+                            cand_36[0],
+                            cand_36[1],
+                            cand_36[2],
+                            cand_36[3],
+                            cand_36[4],
+                            cand_36[5],
+                            merged_raw,
+                            tr_36,
+                        )
                     for fs_k in [
                         k
                         for k in self._filled_since_cache
@@ -22565,12 +22674,23 @@ class SchwabAdapter:
             bool(include_ignored),
         )
         now_ts = time.time()
-        fs_hit = fs_cache.get(fs_key)
+        fs_start_mono = time.monotonic()
+        with self._cache_lock:
+            fs_hit = fs_cache.get(fs_key)
+            min_fr_fs = float(getattr(self, "_orders_min_fresh_mono", 0.0) or 0.0)
         if (
             fs_hit is not None
             and len(fs_hit) >= 3
             and fs_hit[2] is self.client
-            and (now_ts - float(fs_hit[0])) < 6.0
+            and 0.0 <= (now_ts - float(fs_hit[0])) < 6.0
+            and (
+                len(fs_hit) < 4
+                or 0.0 <= (fs_start_mono - float(fs_hit[3])) < 6.0
+            )
+            and (
+                min_fr_fs <= 0.0
+                or (len(fs_hit) >= 4 and float(fs_hit[3]) >= min_fr_fs)
+            )
         ):
             return json.loads(json.dumps(fs_hit[1]))
 
@@ -22584,11 +22704,18 @@ class SchwabAdapter:
                     else 8.0
                 )
             )
+            self._orders_last_call_mono.meta = None
             sc_orders = self._get_orders_window_cached(
                 win_tag, ttl_sec=eff_ord_ttl, caller_tag="reconcile"
             )
             if not isinstance(sc_orders, list):
                 return None
+            call_meta_fs = getattr(self._orders_last_call_mono, "meta", None)
+            fs_eff_mono = (
+                float(call_meta_fs[1])
+                if (isinstance(call_meta_fs, tuple) and len(call_meta_fs) >= 2)
+                else fs_start_mono
+            )
 
             sc_out = self._extract_fills_from_schwab_orders(
                 sc_orders,
@@ -22598,14 +22725,39 @@ class SchwabAdapter:
                 include_ignored=include_ignored,
             )
             with self._cache_lock:
+                min_fr_fsc = float(
+                    getattr(self, "_orders_min_fresh_mono", 0.0) or 0.0
+                )
+                raw_cand_fs = self._raw_orders_window_cache.get(
+                    (str(self.account_id), gen_start, win_tag)
+                )
+                if raw_cand_fs is None and win_tag == "36h":
+                    raw_cand_fs = self._raw_orders_window_cache.get(
+                        (str(self.account_id), gen_start, "58d")
+                    )
+                raw_fs_newer = bool(
+                    isinstance(raw_cand_fs, tuple)
+                    and len(raw_cand_fs) >= 9
+                    and float(raw_cand_fs[8]) > fs_eff_mono
+                )
+                prev_fs_ent = self._filled_since_cache.get(fs_key)
+                prev_fs_newer = bool(
+                    isinstance(prev_fs_ent, tuple)
+                    and len(prev_fs_ent) >= 4
+                    and float(prev_fs_ent[3]) > fs_eff_mono
+                )
                 if (
                     int(getattr(self, "_snapshot_gen", 0)) == gen_start
                     and self.client is cl_start
+                    and fs_eff_mono >= min_fr_fsc
+                    and not raw_fs_newer
+                    and not prev_fs_newer
                 ):
                     self._filled_since_cache[fs_key] = (
                         time.time(),
                         json.loads(json.dumps(sc_out)),
                         cl_start,
+                        fs_eff_mono,
                     )
             return sc_out
         except Exception:
@@ -24294,6 +24446,8 @@ class WebullAdapter:
         self._filled_today_cache = {}
         self._raw_orders_window_cache = {}
         self._last_wb_orders_window_meta = {}
+        self._orders_min_fresh_mono = 0.0
+        self._orders_last_call_mono = threading.local()
         self._wb_orders_resume_cursor = {}
         self._orders_budget_paused_ts = {}
         self._last_wb_orders_page0_ts = {}
@@ -24621,6 +24775,13 @@ class WebullAdapter:
             self._raw_orders_window_cache = {}
         if not isinstance(getattr(self, "_last_wb_orders_window_meta", None), dict):
             self._last_wb_orders_window_meta = {}
+        if not hasattr(self, "_orders_min_fresh_mono"):
+            self._orders_min_fresh_mono = 0.0
+        if (
+            not hasattr(self, "_orders_last_call_mono")
+            or self._orders_last_call_mono is None
+        ):
+            self._orders_last_call_mono = threading.local()
         if not isinstance(getattr(self, "_wb_orders_resume_cursor", None), dict):
             self._wb_orders_resume_cursor = {}
         if not isinstance(getattr(self, "_orders_budget_paused_ts", None), dict):
@@ -27292,6 +27453,7 @@ class WebullAdapter:
         ):
             cand = self._raw_orders_window_cache.get((acct_k, gen_k, today_str))
             now_m_lk = time.monotonic()
+            min_fr = float(getattr(self, "_orders_min_fresh_mono", 0.0) or 0.0)
             if (
                 isinstance(cand, tuple)
                 and len(cand) >= 7
@@ -27299,6 +27461,10 @@ class WebullAdapter:
                 and (
                     len(cand) < 8
                     or 0.0 <= (now_m_lk - float(cand[7])) < float(ttl_sec)
+                )
+                and (
+                    min_fr <= 0.0
+                    or (len(cand) >= 8 and float(cand[7]) >= min_fr)
                 )
                 and cand[2] is tc_obj
                 and cand[3] is self._filled_since_cache
@@ -27321,6 +27487,7 @@ class WebullAdapter:
                     "complete": bool(ep_hit_nm != "v1_today"),
                     "budget_paused": False,
                 }
+                self._orders_last_call_mono.meta = (float(cand[0]), p0_m_hit)
                 return list(cand[6])
             return None
 
@@ -27507,7 +27674,9 @@ class WebullAdapter:
                         > 0.0
                     )
                     if isinstance(sub_ords, list) and sub_ords and not has_own_qty:
-                        for sub_it in self._iter_wb_detail_orders(it):
+                        for sub_it in self._iter_wb_detail_orders(
+                            it, inherit_parent_meta=True
+                        ):
                             if isinstance(sub_it, dict):
                                 added.append(sub_it)
                     else:
@@ -27571,40 +27740,152 @@ class WebullAdapter:
                     return True
                 return False
 
+            _wb_fq_keys_pg = (
+                "filled_quantity",
+                "filled_qty",
+                "total_filled_quantity",
+                "filledQuantity",
+            )
+
             def _item_epoch(it_d):
                 wb_it_f = self._extract_wb_single_leg_fields(it_d)
                 return self._webull_ts_to_epoch(wb_it_f["raw_ts"])
 
-            def _item_max_epoch(it_d):
+            def _item_keys_max_epoch(it_d, ts_keys):
                 if not isinstance(it_d, dict):
                     return 0.0
                 best_ep = 0.0
-                ts_all_keys = (
-                    "filled_time",
-                    "last_fill_time",
-                    "update_time",
-                    "create_time",
-                    "placed_time",
-                    "transaction_time",
-                )
-                objs = [it_d]
-                it_legs = it_d.get("legs")
-                if isinstance(it_legs, list):
-                    for lg_it in it_legs:
-                        if isinstance(lg_it, dict):
-                            objs.append(lg_it)
-                for obj_t in objs:
-                    for tk in ts_all_keys:
+                stack_m = [it_d]
+                seen_m = set()
+                while stack_m:
+                    obj_t = stack_m.pop()
+                    if not isinstance(obj_t, dict) or id(obj_t) in seen_m:
+                        continue
+                    seen_m.add(id(obj_t))
+                    for tk in ts_keys:
                         raw_v = obj_t.get(tk)
-                        if raw_v is None:
+                        if raw_v is None or isinstance(raw_v, bool):
                             continue
                         s_v = str(raw_v).strip()
                         if not s_v or s_v in ("0", "0.0"):
                             continue
-                        ep_v = self._webull_ts_to_epoch(s_v)
+                        ep_v = self._webull_ts_to_epoch(raw_v)
                         if ep_v > best_ep:
                             best_ep = ep_v
+                    for ch_k in ("orders", "legs"):
+                        ch_arr = obj_t.get(ch_k)
+                        if isinstance(ch_arr, list):
+                            for ch_it in ch_arr:
+                                if (
+                                    isinstance(ch_it, dict)
+                                    and id(ch_it) not in seen_m
+                                ):
+                                    stack_m.append(ch_it)
                 return best_ep
+
+            def _item_max_epoch(it_d):
+                return _item_keys_max_epoch(it_d, self._WB_ALL_TS_KEYS)
+
+            def _item_activity_epoch(it_d):
+                return _item_keys_max_epoch(it_d, self._WB_ACTIVITY_TS_KEYS)
+
+            def _is_wb_item_filled(it_d):
+                if not isinstance(it_d, dict):
+                    return False
+                wb_it = self._extract_wb_single_leg_fields(it_d)
+                if float(wb_it["fq"]) > 0.0 or wb_it["status"] in (
+                    "FILLED",
+                    "PARTIAL_FILLED",
+                    "PARTIALLY_FILLED",
+                ):
+                    return True
+                it_legs = it_d.get("legs")
+                if isinstance(it_legs, list):
+                    for lg_it in it_legs:
+                        if not isinstance(lg_it, dict):
+                            continue
+                        if self._wb_pos_float(lg_it, _wb_fq_keys_pg) > 0.0:
+                            return True
+                        lg_st = self._wb_first_nonempty_str(
+                            lg_it, ("status", "order_status")
+                        ).upper()
+                        if lg_st in (
+                            "FILLED",
+                            "PARTIAL_FILLED",
+                            "PARTIALLY_FILLED",
+                        ):
+                            return True
+                return False
+
+            def _raw_group_act_ep(raw_it):
+                """Returns the walk-order activity epoch for a raw top-level
+                v3_list item (taking group-max across wrapper, `orders[]`, and
+                `legs[]` so multi-minute bracket children never cause false
+                inversions). Uses `_WB_FILL_TS_KEYS` on filled/partially-filled
+                items (falling back to `_WB_UPDATE_TS_KEYS` only if fill ts is
+                absent), `_WB_UPDATE_TS_KEYS` on unfilled items, and NEVER
+                `_WB_PLACED_TS_KEYS`."""
+                if not isinstance(raw_it, dict):
+                    return 0.0
+                sub_ords = raw_it.get("orders")
+                unwrapped = (
+                    isinstance(sub_ords, list)
+                    and bool(sub_ords)
+                    and self._wb_pos_float(raw_it, _wb_fq_keys_pg) <= 0.0
+                )
+                units = (
+                    self._iter_wb_detail_orders(
+                        raw_it, inherit_parent_meta=False
+                    )
+                    if unwrapped
+                    else [raw_it]
+                )
+                best_act = 0.0
+                any_filled_u = False
+                any_unfilled_u = False
+                for u_d in units:
+                    if not isinstance(u_d, dict):
+                        continue
+                    u_filled = _is_wb_item_filled(u_d)
+                    if u_filled:
+                        any_filled_u = True
+                        u_ep = _item_keys_max_epoch(u_d, self._WB_FILL_TS_KEYS)
+                        if u_ep <= 0.0:
+                            u_ep = _item_keys_max_epoch(
+                                u_d, self._WB_UPDATE_TS_KEYS
+                            )
+                    else:
+                        any_unfilled_u = True
+                        u_ep = _item_keys_max_epoch(
+                            u_d, self._WB_UPDATE_TS_KEYS
+                        )
+                    if u_ep > best_act:
+                        best_act = u_ep
+                if unwrapped:
+                    if any_unfilled_u:
+                        w_keys = (
+                            self._WB_ACTIVITY_TS_KEYS
+                            if any_filled_u
+                            else self._WB_UPDATE_TS_KEYS
+                        )
+                    else:
+                        w_keys = (
+                            self._WB_FILL_TS_KEYS
+                            if (any_filled_u and best_act > 0.0)
+                            else (
+                                self._WB_ACTIVITY_TS_KEYS
+                                if any_filled_u
+                                else self._WB_UPDATE_TS_KEYS
+                            )
+                        )
+                    for wk in w_keys:
+                        ev = self._webull_ts_to_epoch(raw_it.get(wk))
+                        if ev > best_act:
+                            best_act = ev
+                return best_act
+
+            def _raw_group_placed_ep(raw_it):
+                return _item_keys_max_epoch(raw_it, self._WB_PLACED_TS_KEYS)
 
             try:
                 today_midnight_ep = _get_et_midnight_epoch(today_str)
@@ -27690,6 +27971,9 @@ class WebullAdapter:
                 raw_resume_c = self._wb_orders_resume_cursor.get(
                     (acct_before, gen_before, today_str)
                 )
+                min_fr_rc = float(
+                    getattr(self, "_orders_min_fresh_mono", 0.0) or 0.0
+                )
             valid_resume_c = None
             if (
                 isinstance(raw_resume_c, tuple)
@@ -27704,6 +27988,7 @@ class WebullAdapter:
                 if (
                     0.0 <= (now_rc_m - rc_sv_m) <= rc_ttl
                     and 0.0 <= (now_rc_m - rc_p0_m) <= (rc_ttl * 2.0)
+                    and (min_fr_rc <= 0.0 or rc_p0_m >= min_fr_rc)
                 ):
                     valid_resume_c = raw_resume_c
                 else:
@@ -27730,6 +28015,7 @@ class WebullAdapter:
             commit_page0_snap_ep = snap_ep_before
             commit_page0_inv_sig = inv_sig_before
             commit_ep_name = ""
+            commit_pages_fetched = 0
             sort_diag_sfx = ""
             eff_page_budget_s = max(
                 0.05,
@@ -27766,6 +28052,8 @@ class WebullAdapter:
                 pages_succeeded_this_call = 0
                 cur_page_num = 1
                 pg_key = None
+                walk_act_eps = []
+                walk_act_untrusted = False
                 try:
                     if ep_name == "v3_get":
                         if not (
@@ -27853,6 +28141,7 @@ class WebullAdapter:
                                 )[:240]
                                 break
                             b_items, _ = _extract_wb_items(res_h.json())
+                            pages_succeeded_this_call += 1
                             if not b_items:
                                 ep_complete = True
                                 break
@@ -27878,6 +28167,8 @@ class WebullAdapter:
                         pg_key = None
                         seen_pg = set()
                         resumed_from_cursor = False
+                        walk_act_eps = []
+                        walk_act_untrusted = False
                         if valid_resume_c is not None:
                             pg_key = str(valid_resume_c[0])
                             ep_orders = list(valid_resume_c[1])
@@ -27887,6 +28178,13 @@ class WebullAdapter:
                             ep_page0_snap_ep = float(valid_resume_c[6])
                             ep_page0_inv_sig = valid_resume_c[7]
                             cur_page_num = max(2, int(valid_resume_c[8]))
+                            if len(valid_resume_c) >= 11:
+                                walk_act_eps = [
+                                    float(ev_c)
+                                    for ev_c in (valid_resume_c[9] or ())
+                                    if float(ev_c) > 0.0
+                                ]
+                                walk_act_untrusted = bool(valid_resume_c[10])
                             resumed_from_cursor = True
                         max_pages = max(1, int(WEBULL_ORDER_HISTORY_MAX_PAGES))
                         page_budget_s = eff_page_budget_s
@@ -28008,45 +28306,51 @@ class WebullAdapter:
                                             None,
                                         )
                                 break
-                            b_items, next_pg = _extract_wb_items(res_lh.json())
+                            raw_pg_payload = res_lh.json()
+                            raw_top_items = (
+                                raw_pg_payload
+                                if isinstance(raw_pg_payload, list)
+                                else raw_pg_payload.get(
+                                    "data", raw_pg_payload.get("orders", [])
+                                )
+                                if isinstance(raw_pg_payload, dict)
+                                else []
+                            )
+                            if not isinstance(raw_top_items, list):
+                                raw_top_items = []
+                            b_items, next_pg = _extract_wb_items(raw_pg_payload)
                             pages_succeeded_this_call += 1
+                            pg_act_eps = []
+                            pg_act_inv = 0
+                            for raw_top in raw_top_items:
+                                if not isinstance(raw_top, dict):
+                                    continue
+                                row_act_ep = _raw_group_act_ep(raw_top)
+                                if row_act_ep > 0.0:
+                                    if walk_act_eps and walk_act_eps[-1] < row_act_ep:
+                                        pg_act_inv += 1
+                                        walk_act_untrusted = True
+                                    walk_act_eps.append(row_act_ep)
+                                    pg_act_eps.append(row_act_ep)
                             if (
                                 cur_page_num == 1
                                 and len(b_items) >= 2
                                 and acct_before not in self._wb_history_sort_diag_logged
                             ):
                                 c_eps = [
-                                    self._webull_ts_to_epoch(
-                                        self._wb_first_nonempty_str(
-                                            it_d,
-                                            ("create_time", "placed_time"),
-                                            skip_zero=True,
-                                        )
-                                    )
-                                    for it_d in b_items
+                                    _raw_group_placed_ep(it_d)
+                                    for it_d in raw_top_items
                                     if isinstance(it_d, dict)
                                 ]
                                 c_eps = [v for v in c_eps if v > 0.0]
-                                u_eps = [
-                                    self._webull_ts_to_epoch(
-                                        self._wb_first_nonempty_str(
-                                            it_d,
-                                            ("filled_time", "update_time"),
-                                            skip_zero=True,
-                                        )
-                                    )
-                                    for it_d in b_items
-                                    if isinstance(it_d, dict)
-                                ]
-                                u_eps = [v for v in u_eps if v > 0.0]
-                                c_desc = len(c_eps) >= 2 and all(
-                                    c_eps[i] >= c_eps[i + 1]
+                                p1_place_inv = sum(
+                                    1
                                     for i in range(len(c_eps) - 1)
+                                    if c_eps[i] < c_eps[i + 1]
                                 )
-                                u_desc = len(u_eps) >= 2 and all(
-                                    u_eps[i] >= u_eps[i + 1]
-                                    for i in range(len(u_eps) - 1)
-                                )
+                                p1_act_inv = int(pg_act_inv)
+                                c_desc = len(c_eps) >= 2 and p1_place_inv == 0
+                                u_desc = len(pg_act_eps) >= 2 and p1_act_inv == 0
                                 sort_lbl = (
                                     "create+update_desc"
                                     if (c_desc and u_desc)
@@ -28057,7 +28361,8 @@ class WebullAdapter:
                                     )
                                 )
                                 sort_diag_sfx = (
-                                    f" [p1_rows={len(b_items)}, sort={sort_lbl}]"
+                                    f" [p1_rows={len(b_items)}, sort={sort_lbl}, "
+                                    f"place_inv={p1_place_inv}, act_inv={p1_act_inv}]"
                                 )
                             if not b_items:
                                 ep_complete = True
@@ -28068,45 +28373,36 @@ class WebullAdapter:
                             dict_items_pg = [
                                 it_x for it_x in b_items if isinstance(it_x, dict)
                             ]
-                            item_eps = [_item_epoch(it_x) for it_x in dict_items_pg]
+                            top_dict_items_pg = [
+                                it_r
+                                for it_r in raw_top_items
+                                if isinstance(it_r, dict)
+                            ] or dict_items_pg
                             item_max_eps = [
-                                _item_max_epoch(it_x) for it_x in dict_items_pg
+                                _item_max_epoch(it_x)
+                                for it_x in top_dict_items_pg
                             ]
-                            parsed_eps = [ev for ev in item_eps if ev > 0.0]
                             parsed_max_eps = [ev for ev in item_max_eps if ev > 0.0]
-                            is_desc_page = bool(
-                                len(parsed_eps) >= 2
-                                and parsed_eps[0] > parsed_eps[-1]
-                            )
-                            u_eps_pg = [
-                                self._webull_ts_to_epoch(
-                                    self._wb_first_nonempty_str(
-                                        it_x,
-                                        ("filled_time", "last_fill_time", "update_time"),
-                                        skip_zero=True,
-                                    )
-                                )
+                            any_filled_missing_act_ts = any(
+                                _is_wb_item_filled(it_x)
+                                and _item_activity_epoch(it_x) <= 0.0
                                 for it_x in dict_items_pg
-                            ]
-                            u_eps_pg_pos = [v for v in u_eps_pg if v > 0.0]
-                            is_u_desc_pg = bool(
-                                len(u_eps_pg_pos) >= 2
-                                and u_eps_pg_pos[0] > u_eps_pg_pos[-1]
-                                and all(
-                                    u_eps_pg_pos[i] >= u_eps_pg_pos[i + 1]
-                                    for i in range(len(u_eps_pg_pos) - 1)
-                                )
                             )
                             eff_stop_cutoff_ep = (
                                 today_midnight_ep
-                                if is_u_desc_pg
+                                if (not walk_act_untrusted)
                                 else (today_midnight_ep - 14.0 * 86400.0)
                             )
                             reached_cutoff = bool(
-                                is_desc_page
-                                and dict_items_pg
-                                and len(parsed_max_eps) == len(dict_items_pg)
+                                not any_filled_missing_act_ts
+                                and len(parsed_max_eps) >= 1
                                 and max(parsed_max_eps) < eff_stop_cutoff_ep
+                                and len(walk_act_eps) >= 3
+                                and walk_act_eps[0] >= walk_act_eps[-1]
+                                and all(
+                                    ep_a < eff_stop_cutoff_ep
+                                    for ep_a in walk_act_eps[-3:]
+                                )
                             )
                             if n_added <= 0 or not next_pg or reached_cutoff:
                                 ep_complete = True
@@ -28133,8 +28429,11 @@ class WebullAdapter:
                         if ep_complete and ep_orders:
                             filtered_ep = []
                             for it_f in ep_orders:
-                                ep_v = _item_epoch(it_f)
-                                if ep_v <= 0.0 or ep_v >= cutoff_recent_ep:
+                                ep_v = _item_max_epoch(it_f)
+                                if ep_v >= cutoff_recent_ep or (
+                                    _is_wb_item_filled(it_f)
+                                    and _item_activity_epoch(it_f) <= 0.0
+                                ):
                                     filtered_ep.append(it_f)
                             ep_orders = filtered_ep
 
@@ -28224,6 +28523,7 @@ class WebullAdapter:
                                 )[:240]
                                 break
                             b_items, _ = _extract_wb_items(res_v2.json())
+                            pages_succeeded_this_call += 1
                             if not b_items:
                                 ep_complete = True
                                 break
@@ -28274,6 +28574,7 @@ class WebullAdapter:
                                 )[:240]
                                 break
                             b_items, _ = _extract_wb_items(res_td.json())
+                            pages_succeeded_this_call += 1
                             if not b_items:
                                 ep_complete = True
                                 break
@@ -28292,10 +28593,14 @@ class WebullAdapter:
                 if budget_paused and pg_key and ep_orders:
                     now_bp_m = time.monotonic()
                     with self._cache_lock:
+                        min_fr_bp = float(
+                            getattr(self, "_orders_min_fresh_mono", 0.0) or 0.0
+                        )
                         if (
                             self._snapshot_gen == gen_before
                             and self.trade_client is tc_before
                             and str(self.account_id or "") == acct_before
+                            and float(ep_page0_mono) >= min_fr_bp
                         ):
                             if len(self._wb_orders_resume_cursor) > 16:
                                 self._wb_orders_resume_cursor.clear()
@@ -28311,6 +28616,8 @@ class WebullAdapter:
                                 float(ep_page0_snap_ep),
                                 ep_page0_inv_sig,
                                 int(cur_page_num),
+                                tuple(walk_act_eps[-4:]),
+                                bool(walk_act_untrusted),
                             )
                             self._orders_budget_paused_ts[
                                 (acct_before, gen_before)
@@ -28337,10 +28644,14 @@ class WebullAdapter:
                     now_bp2_m = time.monotonic()
                     ep_code = "BUDGET_PAUSED"
                     with self._cache_lock:
+                        min_fr_bp2 = float(
+                            getattr(self, "_orders_min_fresh_mono", 0.0) or 0.0
+                        )
                         if (
                             self._snapshot_gen == gen_before
                             and self.trade_client is tc_before
                             and str(self.account_id or "") == acct_before
+                            and float(ep_page0_mono) >= min_fr_bp2
                         ):
                             self._orders_budget_paused_ts[
                                 (acct_before, gen_before)
@@ -28364,6 +28675,7 @@ class WebullAdapter:
                     wb_seen_ids = ep_seen
                     wb_fetch_ok = True
                     commit_ep_name = ep_name
+                    commit_pages_fetched = int(pages_succeeded_this_call)
                     commit_page0_mono = float(ep_page0_mono)
                     commit_page0_wall = float(ep_page0_wall)
                     commit_page0_snap_ep = float(ep_page0_snap_ep)
@@ -28380,10 +28692,14 @@ class WebullAdapter:
                 if rate_paused and pg_key and ep_orders:
                     now_rp_m = time.monotonic()
                     with self._cache_lock:
+                        min_fr_rp = float(
+                            getattr(self, "_orders_min_fresh_mono", 0.0) or 0.0
+                        )
                         if (
                             self._snapshot_gen == gen_before
                             and self.trade_client is tc_before
                             and str(self.account_id or "") == acct_before
+                            and float(ep_page0_mono) >= min_fr_rp
                         ):
                             if len(self._wb_orders_resume_cursor) > 16:
                                 self._wb_orders_resume_cursor.clear()
@@ -28399,6 +28715,8 @@ class WebullAdapter:
                                 float(ep_page0_snap_ep),
                                 ep_page0_inv_sig,
                                 int(cur_page_num),
+                                tuple(walk_act_eps[-4:]),
+                                bool(walk_act_untrusted),
                             )
                             if pages_succeeded_this_call > 0:
                                 self._last_orders_cooldown_skipped[
@@ -28455,10 +28773,14 @@ class WebullAdapter:
             if not wb_fetch_ok:
                 dt_f_ms = (time.monotonic() - t0) * 1000.0
                 with self._cache_lock:
+                    min_fr_wf = float(
+                        getattr(self, "_orders_min_fresh_mono", 0.0) or 0.0
+                    )
                     if (
                         self._snapshot_gen == gen_before
                         and self.trade_client is tc_before
                         and str(self.account_id or "") == acct_before
+                        and float(t0) >= min_fr_wf
                     ):
                         if len(self._orders_window_fail_ts) > 24:
                             self._orders_window_fail_ts.clear()
@@ -28496,7 +28818,8 @@ class WebullAdapter:
                     self._wb_history_sort_diag_logged.add(acct_before)
                 log_event(
                     "PERF",
-                    f"Webull order_history fetched {len(wb_raw_orders)} order(s) in {dt_ms:.0f}ms{sort_diag_sfx}.",
+                    f"Webull order_history fetched {len(wb_raw_orders)} order(s) in {dt_ms:.0f}ms "
+                    f"(pages={commit_pages_fetched}){sort_diag_sfx}.",
                 )
             now_c_wall = time.time()
             now_c_mono = time.monotonic()
@@ -28505,10 +28828,14 @@ class WebullAdapter:
                 now_c_wall - max(0.0, now_c_mono - float(commit_page0_mono)),
             )
             with self._cache_lock:
+                min_fr_ws = float(
+                    getattr(self, "_orders_min_fresh_mono", 0.0) or 0.0
+                )
                 if (
                     self._snapshot_gen == gen_before
                     and self.trade_client is tc_before
                     and str(self.account_id or "") == acct_before
+                    and float(commit_page0_mono) >= min_fr_ws
                 ):
                     self._orders_window_fail_ts.pop(
                         (acct_before, gen_before), None
@@ -28549,15 +28876,23 @@ class WebullAdapter:
                         "complete": bool(commit_ep_name != "v1_today"),
                         "budget_paused": False,
                     }
+            self._orders_last_call_mono.meta = (
+                anchored_p0_wall,
+                float(commit_page0_mono),
+            )
             return wb_raw_orders
         except Exception as e:
             if tc_before is not None and acct_before:
                 dt_exc_ms = (time.monotonic() - t0) * 1000.0
                 with self._cache_lock:
+                    min_fr_we = float(
+                        getattr(self, "_orders_min_fresh_mono", 0.0) or 0.0
+                    )
                     if (
                         self._snapshot_gen == gen_before
                         and self.trade_client is tc_before
                         and str(self.account_id or "") == acct_before
+                        and float(t0) >= min_fr_we
                     ):
                         if len(self._orders_window_fail_ts) > 24:
                             self._orders_window_fail_ts.clear()
@@ -28597,8 +28932,19 @@ class WebullAdapter:
         cache_map = self._filled_today_cache
         c_key = (str(self.account_id), today_str)
         now_ts = time.time()
-        cached = cache_map.get(c_key)
-        if isinstance(cached, tuple) and len(cached) >= 5 and cached[2] is tc_cur:
+        ft_start_mono = time.monotonic()
+        with self._cache_lock:
+            cached = cache_map.get(c_key)
+            min_fr_ft = float(getattr(self, "_orders_min_fresh_mono", 0.0) or 0.0)
+        if (
+            isinstance(cached, tuple)
+            and len(cached) >= 5
+            and cached[2] is tc_cur
+            and (
+                min_fr_ft <= 0.0
+                or (len(cached) >= 6 and float(cached[5]) >= min_fr_ft)
+            )
+        ):
             c_ts, c_val = float(cached[0]), bool(cached[1])
             if c_val:
                 return True
@@ -28613,94 +28959,239 @@ class WebullAdapter:
             ):
                 return False
         try:
+            self._orders_last_call_mono.meta = None
             orders = self._get_orders_window_cached(respect_fail_cooldown=True)
             if not isinstance(orders, list):
                 return True
+            call_meta_wft = getattr(self._orders_last_call_mono, "meta", None)
+            ft_wall_ts = (
+                float(call_meta_wft[0])
+                if (isinstance(call_meta_wft, tuple) and len(call_meta_wft) >= 2)
+                else now_ts
+            )
+            ft_eff_mono = (
+                float(call_meta_wft[1])
+                if (isinstance(call_meta_wft, tuple) and len(call_meta_wft) >= 2)
+                else ft_start_mono
+            )
+            fq_keys_ft = (
+                "filled_quantity",
+                "filled_qty",
+                "total_filled_quantity",
+                "filledQuantity",
+            )
+            found_today_fill = False
             for o in orders:
                 if not isinstance(o, dict):
                     continue
                 wb_f = self._extract_wb_single_leg_fields(o)
                 st = wb_f["status"]
                 fq = float(wb_f["fq"])
+                legs_ft = o.get("legs")
+                is_ml_ft = isinstance(legs_ft, list) and len(legs_ft) > 1
+                if is_ml_ft and fq <= 0.0:
+                    for _lg_ft in legs_ft:
+                        if isinstance(_lg_ft, dict):
+                            _lfq = self._wb_pos_float(_lg_ft, fq_keys_ft)
+                            if _lfq > fq:
+                                fq = _lfq
                 if fq <= 0.0 and st not in (
                     "FILLED",
                     "PARTIAL_FILLED",
                     "PARTIALLY_FILLED",
                 ):
                     continue
-                raw_t = str(wb_f["raw_ts"] or today_str)
-                if (
-                    today_str in raw_t
-                    or not re.search(r"\d{4}-\d{2}-\d{2}", raw_t)
-                    or SchwabAdapter._order_ts_to_eastern_date(raw_t) == today_str
+                has_act_ts = bool(wb_f.get("has_activity_ts"))
+                ep = self._webull_ts_to_epoch(wb_f.get("raw_ts") or "")
+                if is_ml_ft and (
+                    not has_act_ts
+                    or wb_f.get("used_non_fill_ts_fallback")
+                    or ep <= 0.0
                 ):
-                    with self._cache_lock:
-                        if (
-                            self.trade_client is tc_cur
-                            and int(getattr(self, "_snapshot_gen", 0)) == gen_cur
-                        ):
-                            cache_map[c_key] = (
-                                now_ts,
-                                True,
-                                tc_cur,
-                                gen_cur,
-                                inv_sig_cur,
+                    best_lg_act_ep = 0.0
+                    ts_grps_ft = (
+                        (self._WB_FILL_TS_KEYS,)
+                        if (ep > 0.0 and has_act_ts)
+                        else (self._WB_FILL_TS_KEYS, self._WB_UPDATE_TS_KEYS)
+                    )
+                    for _ts_grp_ft in ts_grps_ft:
+                        for _lg_t_ft in legs_ft:
+                            if not isinstance(_lg_t_ft, dict):
+                                continue
+                            _ts_c_ft = self._wb_first_valid_ts(
+                                _lg_t_ft, _ts_grp_ft
                             )
-                    return True
+                            if _ts_c_ft:
+                                _ep_c_ft = self._webull_ts_to_epoch(_ts_c_ft)
+                                if _ep_c_ft > best_lg_act_ep:
+                                    best_lg_act_ep = _ep_c_ft
+                        if best_lg_act_ep > 0.0:
+                            break
+                    if best_lg_act_ep > 0.0:
+                        ep = best_lg_act_ep
+                        has_act_ts = True
+                if (not has_act_ts) or ep <= 0.0:
+                    is_today_fill = True
+                else:
+                    is_today_fill = (
+                        _utc_to_eastern_naive(
+                            datetime.fromtimestamp(ep, tz=timezone.utc)
+                        ).strftime("%Y-%m-%d")
+                        == today_str
+                    )
+                if is_today_fill:
+                    found_today_fill = True
+                    break
             with self._cache_lock:
+                min_fr_wftc = float(
+                    getattr(self, "_orders_min_fresh_mono", 0.0) or 0.0
+                )
+                p0_now_ft = self._last_wb_orders_page0_ts.get(
+                    (str(self.account_id), gen_cur, today_str)
+                )
+                raw_p0_newer = bool(
+                    isinstance(p0_now_ft, tuple)
+                    and len(p0_now_ft) >= 2
+                    and float(p0_now_ft[1]) > ft_eff_mono
+                )
+                prev_ft_w = cache_map.get(c_key)
+                prev_ft_w_newer = bool(
+                    isinstance(prev_ft_w, tuple)
+                    and len(prev_ft_w) >= 6
+                    and float(prev_ft_w[5]) > ft_eff_mono
+                )
                 if (
                     self.trade_client is tc_cur
                     and int(getattr(self, "_snapshot_gen", 0)) == gen_cur
+                    and ft_eff_mono >= min_fr_wftc
+                    and not raw_p0_newer
+                    and not prev_ft_w_newer
                 ):
-                    p0_ft = self._last_wb_orders_page0_ts.get(
-                        (str(self.account_id), gen_cur, today_str)
-                    )
-                    ft_wall_ts = (
-                        float(p0_ft[0])
-                        if (isinstance(p0_ft, tuple) and len(p0_ft) >= 2)
-                        else now_ts
-                    )
-                    ft_mono_ts = (
-                        float(p0_ft[1])
-                        if (isinstance(p0_ft, tuple) and len(p0_ft) >= 2)
-                        else time.monotonic()
-                    )
                     cache_map[c_key] = (
-                        ft_wall_ts,
-                        False,
+                        now_ts if found_today_fill else ft_wall_ts,
+                        found_today_fill,
                         tc_cur,
                         gen_cur,
                         inv_sig_cur,
-                        ft_mono_ts,
+                        ft_eff_mono,
                     )
-            return False
+            return found_today_fill
         except Exception:
             return True
 
+    _WB_FILL_TS_KEYS = (
+        "filled_time",
+        "filled_time_at",
+        "last_fill_time",
+        "last_fill_time_at",
+    )
+    _WB_UPDATE_TS_KEYS = (
+        "update_time",
+        "update_time_at",
+        "updated_at",
+        "cancel_time",
+        "cancel_time_at",
+        "transaction_time",
+    )
+    _WB_PLACED_TS_KEYS = (
+        "place_time",
+        "place_time_at",
+        "placed_time",
+        "placed_time_at",
+        "create_time",
+        "create_time_at",
+        "created_at",
+    )
+    _WB_ACTIVITY_TS_KEYS = _WB_FILL_TS_KEYS + _WB_UPDATE_TS_KEYS
+    _WB_FALLBACK_TS_KEYS = _WB_UPDATE_TS_KEYS + _WB_PLACED_TS_KEYS
+    _WB_ALL_TS_KEYS = _WB_FILL_TS_KEYS + _WB_FALLBACK_TS_KEYS
+
     @staticmethod
     def _webull_ts_to_epoch(raw_ts):
-        if raw_ts is None:
+        if raw_ts is None or isinstance(raw_ts, bool):
             return 0.0
+
+        def _scale_epoch_num(v_num):
+            if not math.isfinite(v_num) or v_num <= 0.0:
+                return 0.0
+            if v_num > 1e17:
+                return v_num / 1e9
+            if v_num > 1e14:
+                return v_num / 1e6
+            if v_num > 1e11:
+                return v_num / 1e3
+            return v_num
+
         if isinstance(raw_ts, (int, float)):
-            v = float(raw_ts)
-            return v / 1000.0 if v > 1e12 else v
+            return _scale_epoch_num(float(raw_ts))
         s = str(raw_ts).strip()
         if not s:
             return 0.0
         if re.fullmatch(r"\d+(?:\.\d+)?", s):
-            v = float(s)
-            return v / 1000.0 if v > 1e12 else v
+            try:
+                return _scale_epoch_num(float(s))
+            except Exception:
+                return 0.0
         try:
-            if s.endswith("Z"):
-                s = s[:-1] + "+00:00"
-            elif re.search(r"[+-]\d{4}$", s):
-                s = s[:-2] + ":" + s[-2:]
-            dt = datetime.fromisoformat(s)
+            s_norm = re.sub(r"\s+([+-]\d{2}:?\d{2})$", r"\1", s)
+            if re.search(r"[Zz]$", s_norm):
+                s_norm = re.sub(r"\s*[Zz]$", "+00:00", s_norm)
+            elif re.search(r"\s+(?:GMT|UTC)$", s_norm, flags=re.IGNORECASE):
+                s_norm = re.sub(
+                    r"\s+(?:GMT|UTC)$", "+00:00", s_norm, flags=re.IGNORECASE
+                )
+            elif re.search(r"\s+EST$", s_norm, flags=re.IGNORECASE):
+                s_norm = re.sub(
+                    r"\s+EST$", "-05:00", s_norm, flags=re.IGNORECASE
+                )
+            elif re.search(r"\s+EDT$", s_norm, flags=re.IGNORECASE):
+                s_norm = re.sub(
+                    r"\s+EDT$", "-04:00", s_norm, flags=re.IGNORECASE
+                )
+            if re.search(r"[+-]\d{4}$", s_norm):
+                s_norm = s_norm[:-2] + ":" + s_norm[-2:]
+            s_norm = re.sub(r"(\.\d{6})\d+", r"\1", s_norm)
+            dt = datetime.fromisoformat(s_norm)
             if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            return float(dt.timestamp())
+                return 0.0
+            ep_out = float(dt.timestamp())
+            return ep_out if (math.isfinite(ep_out) and ep_out > 0.0) else 0.0
         except Exception:
             return 0.0
+
+    @classmethod
+    def _wb_first_valid_ts(cls, d, keys):
+        """Returns the first non-empty timestamp string from `d` across `keys`
+        that parses via `_webull_ts_to_epoch` to a strictly positive UTC epoch."""
+        if not isinstance(d, dict):
+            return ""
+        for k in keys:
+            raw = d.get(k)
+            if raw is None or isinstance(raw, bool):
+                continue
+            s_val = str(raw).strip()
+            if not s_val or s_val in ("0", "0.0"):
+                continue
+            if cls._webull_ts_to_epoch(raw) > 0.0:
+                return s_val
+        return ""
+
+    @classmethod
+    def _wb_present_ts_key_names(cls, *objs):
+        """Returns comma-joined sorted key names from `_WB_ALL_TS_KEYS` that are
+        non-empty across `objs` (key names only, zero values, zero `|` chars)."""
+        found = set()
+        for obj_d in objs:
+            if not isinstance(obj_d, dict):
+                continue
+            for tk in cls._WB_ALL_TS_KEYS:
+                raw_v = obj_d.get(tk)
+                if raw_v is None or isinstance(raw_v, bool):
+                    continue
+                s_v = str(raw_v).strip()
+                if s_v and s_v not in ("0", "0.0"):
+                    found.add(tk)
+        return ",".join(sorted(found))
 
     @staticmethod
     def _wb_pos_float(d, keys):
@@ -28997,8 +29488,9 @@ class WebullAdapter:
     def _extract_wb_single_leg_fields(cls, o):
         """Extracts fill/quantity/price/timestamp/side/symbol fields from a Webull
         order dict with float-safe fallback to `legs[0]` strictly for single-leg
-        orders, preferring true `filled_time`/`last_fill_time` across `(o, legs[0])`
-        before non-fill fallbacks and preserving explicit `legs[0]` OCC symbols."""
+        orders, preferring canonical `_WB_FILL_TS_KEYS` across `(o, legs[0])`
+        before `_WB_UPDATE_TS_KEYS` and `_WB_PLACED_TS_KEYS` while preserving
+        explicit `legs[0]` OCC symbols and privacy-safe timestamp key names."""
         if not isinstance(o, dict):
             return {
                 "fq": 0.0,
@@ -29008,7 +29500,9 @@ class WebullAdapter:
                 "used_leg_px": False,
                 "raw_ts": "",
                 "used_non_fill_ts_fallback": False,
+                "has_activity_ts": False,
                 "placed_ts": "",
+                "ts_key_names": "",
                 "occ_sym": "",
                 "side": "",
                 "intent": "",
@@ -29050,25 +29544,19 @@ class WebullAdapter:
         px_lg = cls._wb_pos_float(lg0, px_keys)
         avg_px = px_top if px_top > 0.0 else (px_lg if px_lg > 0.0 else None)
 
-        fill_ts_keys = ("filled_time", "last_fill_time")
-        fb_ts_keys = ("update_time", "create_time", "placed_time", "transaction_time")
-        fill_ts = cls._wb_first_nonempty_str(
-            o, fill_ts_keys, skip_zero=True
-        ) or cls._wb_first_nonempty_str(lg0, fill_ts_keys, skip_zero=True)
-        if fill_ts:
-            raw_ts = fill_ts
-            used_non_fill_ts_fallback = False
-        else:
-            raw_ts = cls._wb_first_nonempty_str(
-                o, fb_ts_keys, skip_zero=True
-            ) or cls._wb_first_nonempty_str(lg0, fb_ts_keys, skip_zero=True)
-            used_non_fill_ts_fallback = bool(raw_ts)
-
-        placed_ts = cls._wb_first_nonempty_str(
-            o, ("placed_time", "create_time"), skip_zero=True
-        ) or cls._wb_first_nonempty_str(
-            lg0, ("placed_time", "create_time"), skip_zero=True
-        )
+        fill_ts = cls._wb_first_valid_ts(
+            o, cls._WB_FILL_TS_KEYS
+        ) or cls._wb_first_valid_ts(lg0, cls._WB_FILL_TS_KEYS)
+        act_fb_ts = cls._wb_first_valid_ts(
+            o, cls._WB_UPDATE_TS_KEYS
+        ) or cls._wb_first_valid_ts(lg0, cls._WB_UPDATE_TS_KEYS)
+        placed_ts = cls._wb_first_valid_ts(
+            o, cls._WB_PLACED_TS_KEYS
+        ) or cls._wb_first_valid_ts(lg0, cls._WB_PLACED_TS_KEYS)
+        raw_ts = fill_ts or act_fb_ts or placed_ts
+        used_non_fill_ts_fallback = bool(not fill_ts and raw_ts)
+        has_activity_ts = bool(fill_ts or act_fb_ts)
+        ts_key_names = cls._wb_present_ts_key_names(o, lg0)
         side = (
             cls._wb_first_nonempty_str(o, ("side", "action"))
             or cls._wb_first_nonempty_str(lg0, ("side", "action"))
@@ -29114,7 +29602,9 @@ class WebullAdapter:
             "used_leg_px": bool(px_top <= 0.0 and px_lg > 0.0),
             "raw_ts": raw_ts,
             "used_non_fill_ts_fallback": used_non_fill_ts_fallback,
+            "has_activity_ts": has_activity_ts,
             "placed_ts": placed_ts,
+            "ts_key_names": ts_key_names,
             "occ_sym": occ_sym,
             "side": side,
             "intent": intent,
@@ -29123,9 +29613,13 @@ class WebullAdapter:
         }
 
     @classmethod
-    def _iter_wb_detail_orders(cls, obj):
+    def _iter_wb_detail_orders(cls, obj, inherit_parent_meta=False):
         """Iteratively unwraps Webull order_v3 combo/container wrappers whose
-        top-level filled_qty is absent/'0' and whose sub-orders live in `orders`."""
+        top-level filled_qty is absent/'0' and whose sub-orders live in `orders`.
+        When `inherit_parent_meta=True` (opt-in from `_extract_wb_items` ONLY),
+        shallow-copies each child and inherits only missing/empty placement
+        timestamp keys and combo identifiers without inheriting fill/update
+        timestamps, status, quantities, prices, side, symbol, or legs."""
         if not isinstance(obj, dict):
             return []
         fq_keys = (
@@ -29134,17 +29628,17 @@ class WebullAdapter:
             "total_filled_quantity",
             "filledQuantity",
         )
+        meta_id_keys = ("combo_order_id", "combo_type")
         out = []
-        stack = [obj]
+        stack = [(obj, id(obj))]
         seen_ids = set()
         while stack:
-            cur = stack.pop()
+            cur, orig_id = stack.pop()
             if not isinstance(cur, dict):
                 continue
-            cid_ptr = id(cur)
-            if cid_ptr in seen_ids:
+            if orig_id in seen_ids:
                 continue
-            seen_ids.add(cid_ptr)
+            seen_ids.add(orig_id)
             sub_ords = cur.get("orders")
             if (
                 isinstance(sub_ords, list)
@@ -29153,7 +29647,62 @@ class WebullAdapter:
             ):
                 for sub_it in reversed(sub_ords):
                     if isinstance(sub_it, dict):
-                        stack.append(sub_it)
+                        sub_orig_id = id(sub_it)
+                        if sub_orig_id in seen_ids:
+                            continue
+                        if inherit_parent_meta:
+                            sub_cp = dict(sub_it)
+                            for mk in meta_id_keys:
+                                pv = cur.get(mk)
+                                if (
+                                    pv is None
+                                    or isinstance(pv, bool)
+                                    or str(pv).strip() in ("", "0", "0.0")
+                                ):
+                                    continue
+                                cv = sub_cp.get(mk)
+                                if (
+                                    cv is None
+                                    or isinstance(cv, bool)
+                                    or str(cv).strip() in ("", "0", "0.0")
+                                ):
+                                    sub_cp[mk] = pv
+                            sub_legs = sub_cp.get("legs")
+                            sub_lg0 = (
+                                sub_legs[0]
+                                if (
+                                    isinstance(sub_legs, list)
+                                    and len(sub_legs) == 1
+                                    and isinstance(sub_legs[0], dict)
+                                )
+                                else {}
+                            )
+                            if not (
+                                cls._wb_first_valid_ts(
+                                    sub_cp, cls._WB_PLACED_TS_KEYS
+                                )
+                                or cls._wb_first_valid_ts(
+                                    sub_lg0, cls._WB_PLACED_TS_KEYS
+                                )
+                            ):
+                                for pk in cls._WB_PLACED_TS_KEYS:
+                                    pv = cur.get(pk)
+                                    if (
+                                        pv is None
+                                        or isinstance(pv, bool)
+                                        or str(pv).strip() in ("", "0", "0.0")
+                                    ):
+                                        continue
+                                    cv = sub_cp.get(pk)
+                                    if (
+                                        cv is None
+                                        or isinstance(cv, bool)
+                                        or str(cv).strip() in ("", "0", "0.0")
+                                    ):
+                                        sub_cp[pk] = pv
+                            stack.append((sub_cp, sub_orig_id))
+                        else:
+                            stack.append((sub_it, sub_orig_id))
             else:
                 out.append(cur)
         return out
@@ -29175,6 +29724,7 @@ class WebullAdapter:
             return False
         cutoff = float(since_epoch) - 2.0
         ceil_ep = float(until_epoch) if until_epoch is not None else None
+        today_midnight_ep = _get_et_midnight_epoch(get_today_str())
         try:
             orders = self._get_orders_window_cached(respect_fail_cooldown=True)
             if not isinstance(orders, list):
@@ -29189,6 +29739,14 @@ class WebullAdapter:
                     "FILLED",
                     "PARTIAL_FILLED",
                     "PARTIALLY_FILLED",
+                ):
+                    continue
+                ord_placed_ep = self._webull_ts_to_epoch(
+                    wb_f.get("placed_ts") or ""
+                )
+                if (
+                    not wb_f.get("has_activity_ts")
+                    and ord_placed_ep < today_midnight_ep
                 ):
                     continue
                 raw_t = wb_f["raw_ts"]
@@ -29253,8 +29811,10 @@ class WebullAdapter:
             bool(include_ignored),
         )
         now_ts = time.time()
-        now_fs_mono = time.monotonic()
-        fs_hit = fs_cache.get(fs_key)
+        fs_start_mono = time.monotonic()
+        with self._cache_lock:
+            fs_hit = fs_cache.get(fs_key)
+            min_fr_fs = float(getattr(self, "_orders_min_fresh_mono", 0.0) or 0.0)
         if (
             fs_hit is not None
             and len(fs_hit) >= 3
@@ -29262,7 +29822,11 @@ class WebullAdapter:
             and 0.0 <= (now_ts - float(fs_hit[0])) < 6.0
             and (
                 len(fs_hit) < 4
-                or 0.0 <= (now_fs_mono - float(fs_hit[3])) < 6.0
+                or 0.0 <= (fs_start_mono - float(fs_hit[3])) < 6.0
+            )
+            and (
+                min_fr_fs <= 0.0
+                or (len(fs_hit) >= 4 and float(fs_hit[3]) >= min_fr_fs)
             )
         ):
             return json.loads(json.dumps(fs_hit[1]))
@@ -29277,11 +29841,23 @@ class WebullAdapter:
                     else 8.0
                 )
             )
+            self._orders_last_call_mono.meta = None
             wb_raw_orders = self._get_orders_window_cached(
                 ttl_sec=eff_ord_ttl
             )
             if not isinstance(wb_raw_orders, list):
                 return None
+            call_meta_wfs = getattr(self._orders_last_call_mono, "meta", None)
+            wfs_wall_ts = (
+                float(call_meta_wfs[0])
+                if (isinstance(call_meta_wfs, tuple) and len(call_meta_wfs) >= 2)
+                else time.time()
+            )
+            wfs_eff_mono = (
+                float(call_meta_wfs[1])
+                if (isinstance(call_meta_wfs, tuple) and len(call_meta_wfs) >= 2)
+                else fs_start_mono
+            )
 
             wb_out = []
             wb_seq = 0
@@ -29299,13 +29875,47 @@ class WebullAdapter:
                 "average_price",
                 "deal_avg_price",
             )
-            fill_ts_keys_ml = ("filled_time", "last_fill_time")
-            fb_ts_keys_ml = (
-                "update_time",
-                "create_time",
-                "placed_time",
-                "transaction_time",
-            )
+
+            def _fmt_wb_diag_detail(
+                okey_raw,
+                placed_ep_v,
+                st_v,
+                asset_v,
+                fq_v,
+                orig_q_v,
+                used_fb_v,
+                ts_keys_v,
+            ):
+                s_ok = str(okey_raw or "").strip()
+                if s_ok:
+                    pts = s_ok.split(":")
+                    if len(pts) >= 2:
+                        id_p = pts[1].strip()
+                        masked_id = f"...{id_p[-4:]}" if len(id_p) > 4 else id_p
+                        ok_lbl = f"{pts[0]}:{masked_id}"
+                    else:
+                        ok_lbl = f"...{s_ok[-4:]}" if len(s_ok) > 4 else s_ok
+                else:
+                    ok_lbl = "WB_ORD:unknown"
+                if placed_ep_v <= 0.0:
+                    pl_lbl = "missing"
+                elif placed_ep_v < today_midnight_ep:
+                    pl_lbl = _utc_to_eastern_naive(
+                        datetime.fromtimestamp(placed_ep_v, tz=timezone.utc)
+                    ).strftime("%Y-%m-%d")
+                else:
+                    pl_lbl = "today"
+                st_lbl = (str(st_v or "UNKNOWN").strip().upper() or "UNKNOWN").replace("|", "/")
+                as_lbl = (str(asset_v or "EQUITY").strip().upper() or "EQUITY").replace("|", "/")
+                oq_lbl = f"{float(orig_q_v):g}" if float(orig_q_v or 0.0) > 0.0 else "?"
+                fq_lbl = f"{float(fq_v):g}/{oq_lbl}"
+                tk_lbl = (str(ts_keys_v or "").strip() or "none").replace("|", "/")
+                return (
+                    f"{ok_lbl.replace('|', '/')} "
+                    f"(placed={pl_lbl}, st={st_lbl}, asset={as_lbl}, "
+                    f"fq={fq_lbl}, fb_ts={1 if used_fb_v else 0}, ts_keys={tk_lbl})"
+                )
+
             for o_idx, o in enumerate(wb_raw_orders):
                 if not isinstance(o, dict):
                     continue
@@ -29341,32 +29951,199 @@ class WebullAdapter:
                 if fq <= 0.0:
                     continue
 
+                oid_raw = str(
+                    o.get("client_order_id") or o.get("order_id") or ""
+                ).strip()
+                ord_placed_ep = self._webull_ts_to_epoch(
+                    wb_f.get("placed_ts") or ""
+                )
+                if is_multi_leg_ord and ord_placed_ep <= 0.0:
+                    for _lg_p in legs_arr:
+                        if isinstance(_lg_p, dict):
+                            _lp_s = self._wb_first_valid_ts(
+                                _lg_p, self._WB_PLACED_TS_KEYS
+                            )
+                            if _lp_s:
+                                _lp_ep = self._webull_ts_to_epoch(_lp_s)
+                                if _lp_ep > ord_placed_ep:
+                                    ord_placed_ep = _lp_ep
+
                 raw_t = wb_f["raw_ts"]
                 ep = self._webull_ts_to_epoch(raw_t)
-                if is_multi_leg_ord and (ep <= 0.0 or wb_f.get("used_non_fill_ts_fallback")):
+                has_act_ts = bool(wb_f.get("has_activity_ts"))
+                used_fb_ord = bool(wb_f.get("used_non_fill_ts_fallback"))
+                ord_ts_keys = (
+                    self._wb_present_ts_key_names(
+                        o, *(lg_k for lg_k in legs_arr if isinstance(lg_k, dict))
+                    )
+                    if is_multi_leg_ord
+                    else wb_f.get("ts_key_names", "")
+                )
+                if is_multi_leg_ord and (
+                    ep <= 0.0 or used_fb_ord or not has_act_ts
+                ):
                     best_lg_ep = 0.0
                     best_lg_ts = ""
+                    best_lg_is_fill = False
+                    best_lg_is_act = False
                     ts_groups_ml = (
-                        (fill_ts_keys_ml,)
-                        if ep > 0.0
-                        else (fill_ts_keys_ml, fb_ts_keys_ml)
+                        (self._WB_FILL_TS_KEYS,)
+                        if (ep > 0.0 and has_act_ts)
+                        else (
+                            (self._WB_FILL_TS_KEYS, self._WB_UPDATE_TS_KEYS)
+                            if ep > 0.0
+                            else (
+                                self._WB_FILL_TS_KEYS,
+                                self._WB_UPDATE_TS_KEYS,
+                                self._WB_PLACED_TS_KEYS,
+                            )
+                        )
                     )
                     for _ts_grp in ts_groups_ml:
                         for _lg_t in legs_arr:
                             if not isinstance(_lg_t, dict):
                                 continue
-                            _ts_c = self._wb_first_nonempty_str(_lg_t, _ts_grp, skip_zero=True)
+                            _ts_c = self._wb_first_valid_ts(_lg_t, _ts_grp)
                             if _ts_c:
                                 _ep_c = self._webull_ts_to_epoch(_ts_c)
                                 if _ep_c > best_lg_ep:
                                     best_lg_ep = _ep_c
                                     best_lg_ts = _ts_c
                         if best_lg_ep > 0.0:
+                            best_lg_is_fill = _ts_grp is self._WB_FILL_TS_KEYS
+                            best_lg_is_act = _ts_grp in (
+                                self._WB_FILL_TS_KEYS,
+                                self._WB_UPDATE_TS_KEYS,
+                            )
                             break
                     if best_lg_ep > 0.0:
                         ep = best_lg_ep
                         raw_t = best_lg_ts
-                if ep <= 0.0 or ep < cutoff:
+                        if best_lg_is_fill:
+                            used_fb_ord = False
+                            has_act_ts = True
+                        elif best_lg_is_act:
+                            used_fb_ord = True
+                            has_act_ts = True
+                        else:
+                            used_fb_ord = True
+
+                # Case B — Prior-day or unplaced filled order lacking a valid
+                # activity timestamp (or unparseable epoch <= 0.0): emit an
+                # in-band undated_fill sentinel BEFORE cutoff/today filtering
+                # so Path C fails closed to UNVERIFIED("undated_fill") while
+                # Path A skips undated_fill sentinels.
+                if (not has_act_ts and ord_placed_ep < today_midnight_ep) or (
+                    ep <= 0.0
+                ):
+                    if is_multi_leg_ord:
+                        any_unig_b = bool(include_ignored)
+                        if not any_unig_b:
+                            for lg_b in legs_arr:
+                                if not isinstance(lg_b, dict):
+                                    any_unig_b = True
+                                    break
+                                lg_mb = self._parse_option_contract_meta(lg_b)
+                                lg_dsb = (
+                                    lg_mb.get("display_sym")
+                                    or lg_mb.get("raw_symbol")
+                                    or str(lg_b.get("symbol") or "").strip()
+                                )
+                                lg_optb = (
+                                    "OPT"
+                                    in str(
+                                        lg_b.get("instrument_type")
+                                        or o.get("instrument_type")
+                                        or "OPTION"
+                                    ).upper()
+                                )
+                                if not lg_dsb or not is_position_ignored(
+                                    lg_dsb, is_opt=lg_optb
+                                ):
+                                    any_unig_b = True
+                                    break
+                        if not any_unig_b:
+                            continue
+                        sent_okey = f"WB_ML:{oid_raw or f'UNDATED_{o_idx}'}"
+                        sent_sym = "COMBO (OPT)"
+                        sent_raw = "COMBO"
+                        sent_asset = "OPTION"
+                        sent_mult = 100.0
+                    else:
+                        b_is_opt = self._is_wb_option_order(o)
+                        if b_is_opt:
+                            b_for_meta = o
+                            if wb_f.get("occ_sym"):
+                                b_for_meta = dict(o)
+                                b_for_meta["occ_symbol"] = wb_f["occ_sym"]
+                            b_meta = self._parse_option_contract_meta(b_for_meta)
+                            b_disp = (
+                                b_meta.get("display_sym")
+                                or b_meta.get("raw_symbol", "")
+                            )
+                            b_raw = b_meta.get("raw_symbol") or b_disp
+                            b_tag = (
+                                b_disp
+                                if str(b_disp).endswith(" (OPT)")
+                                else (f"{b_disp} (OPT)" if b_disp else "")
+                            )
+                        else:
+                            b_disp = str(wb_f["eq_sym"] or "").strip()
+                            b_raw = b_disp
+                            b_tag = b_disp
+                        if (
+                            (not include_ignored)
+                            and b_disp
+                            and is_position_ignored(b_disp, is_opt=b_is_opt)
+                        ):
+                            continue
+                        sent_okey = f"WB_ORD:{oid_raw or f'UNDATED_{o_idx}'}"
+                        sent_sym = b_tag or "UNKNOWN"
+                        sent_raw = b_raw or "UNKNOWN"
+                        sent_asset = "OPTION" if b_is_opt else "EQUITY"
+                        sent_mult = 100.0 if b_is_opt else 1.0
+                    sent_diag = _fmt_wb_diag_detail(
+                        sent_okey,
+                        ord_placed_ep,
+                        st,
+                        sent_asset,
+                        fq,
+                        float(wb_f["orig_q"] or 0.0),
+                        True,
+                        ord_ts_keys,
+                    )
+                    wb_seq += 1
+                    wb_out.append(
+                        {
+                            "order_key": sent_okey,
+                            "order_id": oid_raw,
+                            "parent_order_id": oid_raw or sent_okey,
+                            "symbol": sent_sym,
+                            "raw_symbol": sent_raw,
+                            "asset_type": sent_asset,
+                            "multiplier": sent_mult,
+                            "side": wb_f["side"] or "BUY",
+                            "instruction": wb_f["intent"] or wb_f["side"] or "",
+                            "total_filled_qty": fq,
+                            "price": wb_f["avg_px"],
+                            "fill_epoch": max(float(ep or 0.0), float(cutoff) + 0.001),
+                            "explicit_fee": None,
+                            "multi_leg_unknown": bool(is_multi_leg_ord),
+                            "ambiguous_prior_partial": False,
+                            "prior_day_gtc_fill": False,
+                            "used_non_fill_ts_fallback": True,
+                            "missing_activity_ts": True,
+                            "undated_fill": True,
+                            "non_standard_deliverable": False,
+                            "order_status": st,
+                            "exec_type": "WB_UNDATED",
+                            "diag_detail": sent_diag,
+                            "_seq": wb_seq,
+                        }
+                    )
+                    continue
+
+                if ep < cutoff:
                     continue
                 et_d = _utc_to_eastern_naive(
                     datetime.fromtimestamp(ep, tz=timezone.utc)
@@ -29374,12 +30151,6 @@ class WebullAdapter:
                 if et_d != today_str:
                     continue
 
-                oid_raw = str(
-                    o.get("client_order_id") or o.get("order_id") or ""
-                ).strip()
-                ord_placed_ep = self._webull_ts_to_epoch(
-                    wb_f.get("placed_ts") or ""
-                )
                 ord_at_hint = (
                     "OPTION"
                     if (
@@ -29460,21 +30231,18 @@ class WebullAdapter:
                         if not lg_disp or not lg_raw:
                             all_legs_valid = False
                             break
-                        lg_fill_ts = self._wb_first_nonempty_str(
-                            lg_m, fill_ts_keys_ml, skip_zero=True
-                        ) or self._wb_first_nonempty_str(
-                            o, fill_ts_keys_ml, skip_zero=True
-                        )
-                        if lg_fill_ts:
-                            lg_raw_ts = lg_fill_ts
-                            lg_used_fb = False
-                        else:
-                            lg_raw_ts = self._wb_first_nonempty_str(
-                                lg_m, fb_ts_keys_ml, skip_zero=True
-                            ) or self._wb_first_nonempty_str(
-                                o, fb_ts_keys_ml, skip_zero=True
-                            )
-                            lg_used_fb = bool(lg_raw_ts)
+                        lg_fill_ts = self._wb_first_valid_ts(
+                            lg_m, self._WB_FILL_TS_KEYS
+                        ) or self._wb_first_valid_ts(o, self._WB_FILL_TS_KEYS)
+                        lg_act_fb_ts = self._wb_first_valid_ts(
+                            lg_m, self._WB_UPDATE_TS_KEYS
+                        ) or self._wb_first_valid_ts(o, self._WB_UPDATE_TS_KEYS)
+                        lg_placed_ts = self._wb_first_valid_ts(
+                            lg_m, self._WB_PLACED_TS_KEYS
+                        ) or self._wb_first_valid_ts(o, self._WB_PLACED_TS_KEYS)
+                        lg_raw_ts = lg_fill_ts or lg_act_fb_ts or lg_placed_ts
+                        lg_used_fb = bool(not lg_fill_ts and lg_raw_ts)
+                        lg_has_act_ts = bool(lg_fill_ts or lg_act_fb_ts)
                         lg_ep = self._webull_ts_to_epoch(lg_raw_ts)
                         if lg_ep <= 0.0 or lg_ep < cutoff:
                             all_legs_valid = False
@@ -29490,8 +30258,8 @@ class WebullAdapter:
                         ) or float(wb_f["orig_q"] or 0.0)
                         lg_placed_ep = (
                             self._webull_ts_to_epoch(
-                                self._wb_first_nonempty_str(
-                                    lg_m, ("placed_time", "create_time"), skip_zero=True
+                                self._wb_first_valid_ts(
+                                    lg_m, self._WB_PLACED_TS_KEYS
                                 )
                             )
                             or ord_placed_ep
@@ -29517,6 +30285,8 @@ class WebullAdapter:
                                 or lg_used_fb
                             )
                         )
+                        lg_missing_act = bool(not lg_has_act_ts)
+                        lg_ts_keys = self._wb_present_ts_key_names(o, lg_m)
                         lg_intent = (
                             self._wb_first_nonempty_str(
                                 lg_m, ("position_intent", "intent")
@@ -29534,6 +30304,8 @@ class WebullAdapter:
                                 "side": lg_side,
                                 "instruction": lg_intent,
                                 "qty": lg_fq,
+                                "orig_q": lg_orig_q,
+                                "placed_ep": lg_placed_ep,
                                 "price": lg_px,
                                 "fill_epoch": lg_ep,
                                 "explicit_fee": self._extract_wb_explicit_fee(
@@ -29542,6 +30314,8 @@ class WebullAdapter:
                                 "ambiguous_prior_partial": lg_ambig,
                                 "prior_day_gtc_fill": lg_prior_gtc,
                                 "used_non_fill_ts_fallback": lg_used_fb,
+                                "missing_activity_ts": lg_missing_act,
+                                "ts_keys": lg_ts_keys,
                                 "non_standard_deliverable": (
                                     self._is_non_standard_wb_option(lg_m)
                                     if lg_is_opt
@@ -29628,34 +30402,54 @@ class WebullAdapter:
                                 if idx_l in dup_rank_by_id
                                 else ""
                             )
-                            wb_seq += 1
-                            wb_out.append(
-                                {
-                                    "order_key": (
-                                        f"WB_LEG:{ml_id}:{lv['raw_symbol']}:{lv['side']}{dup_sfx}"
-                                    ),
-                                    "order_id": oid_raw,
-                                    "parent_order_id": parent_oid_ml,
-                                    "symbol": lv["symbol"],
-                                    "raw_symbol": lv["raw_symbol"],
-                                    "asset_type": lv["asset_type"],
-                                    "multiplier": lv["multiplier"],
-                                    "side": lv["side"],
-                                    "instruction": lv["instruction"],
-                                    "total_filled_qty": lv["qty"],
-                                    "price": lv["price"],
-                                    "fill_epoch": lv["fill_epoch"],
-                                    "explicit_fee": lv["explicit_fee"],
-                                    "multi_leg_unknown": False,
-                                    "ambiguous_prior_partial": lv["ambiguous_prior_partial"],
-                                    "prior_day_gtc_fill": lv["prior_day_gtc_fill"],
-                                    "used_non_fill_ts_fallback": lv["used_non_fill_ts_fallback"],
-                                    "non_standard_deliverable": lv["non_standard_deliverable"],
-                                    "order_status": st,
-                                    "exec_type": "WB_MULTI_LEG",
-                                    "_seq": wb_seq,
-                                }
+                            leg_okey = f"WB_LEG:{ml_id}:{lv['raw_symbol']}:{lv['side']}{dup_sfx}"
+                            leg_diag = (
+                                _fmt_wb_diag_detail(
+                                    leg_okey,
+                                    lv["placed_ep"],
+                                    st,
+                                    lv["asset_type"],
+                                    lv["qty"],
+                                    lv["orig_q"],
+                                    lv["used_non_fill_ts_fallback"],
+                                    lv["ts_keys"],
+                                )
+                                if (
+                                    lv["prior_day_gtc_fill"]
+                                    or lv["ambiguous_prior_partial"]
+                                    or lv["missing_activity_ts"]
+                                )
+                                else ""
                             )
+                            wb_seq += 1
+                            leg_rec = {
+                                "order_key": leg_okey,
+                                "order_id": oid_raw,
+                                "parent_order_id": parent_oid_ml,
+                                "symbol": lv["symbol"],
+                                "raw_symbol": lv["raw_symbol"],
+                                "asset_type": lv["asset_type"],
+                                "multiplier": lv["multiplier"],
+                                "side": lv["side"],
+                                "instruction": lv["instruction"],
+                                "total_filled_qty": lv["qty"],
+                                "price": lv["price"],
+                                "fill_epoch": lv["fill_epoch"],
+                                "explicit_fee": lv["explicit_fee"],
+                                "multi_leg_unknown": False,
+                                "ambiguous_prior_partial": lv["ambiguous_prior_partial"],
+                                "prior_day_gtc_fill": lv["prior_day_gtc_fill"],
+                                "used_non_fill_ts_fallback": lv["used_non_fill_ts_fallback"],
+                                "missing_activity_ts": lv["missing_activity_ts"],
+                                "undated_fill": False,
+                                "non_standard_deliverable": lv["non_standard_deliverable"],
+                                "order_status": st,
+                                "exec_type": "WB_MULTI_LEG",
+                                "_seq": wb_seq,
+                            }
+                            if leg_diag:
+                                leg_rec["diag_detail"] = leg_diag
+                            wb_out.append(leg_rec)
                         continue
 
                     any_unignored_ml = bool(include_ignored)
@@ -29684,36 +30478,53 @@ class WebullAdapter:
                                 break
                     if not any_unignored_ml:
                         continue
-                    wb_seq += 1
-                    wb_out.append(
-                        {
-                            "order_key": f"WB_ML:{ml_id}",
-                            "order_id": oid_raw,
-                            "parent_order_id": parent_oid_ml,
-                            "symbol": "COMBO (OPT)",
-                            "raw_symbol": "COMBO",
-                            "asset_type": "OPTION",
-                            "multiplier": 100.0,
-                            "side": str(o.get("side") or "BUY").upper(),
-                            "instruction": str(
-                                o.get("position_intent") or o.get("side") or ""
-                            ).upper(),
-                            "total_filled_qty": fq,
-                            "price": None,
-                            "fill_epoch": ep,
-                            "explicit_fee": ord_expl_fee,
-                            "multi_leg_unknown": True,
-                            "ambiguous_prior_partial": False,
-                            "prior_day_gtc_fill": False,
-                            "used_non_fill_ts_fallback": bool(
-                                wb_f["used_non_fill_ts_fallback"]
-                            ),
-                            "non_standard_deliverable": False,
-                            "order_status": st,
-                            "exec_type": "WB_MULTI",
-                            "_seq": wb_seq,
-                        }
+                    ml_okey = f"WB_ML:{ml_id}"
+                    ml_missing_act = bool(not has_act_ts)
+                    ml_diag = (
+                        _fmt_wb_diag_detail(
+                            ml_okey,
+                            ord_placed_ep,
+                            st,
+                            "OPTION",
+                            fq,
+                            float(wb_f["orig_q"] or 0.0),
+                            used_fb_ord,
+                            ord_ts_keys,
+                        )
+                        if ml_missing_act
+                        else ""
                     )
+                    wb_seq += 1
+                    ml_rec = {
+                        "order_key": ml_okey,
+                        "order_id": oid_raw,
+                        "parent_order_id": parent_oid_ml,
+                        "symbol": "COMBO (OPT)",
+                        "raw_symbol": "COMBO",
+                        "asset_type": "OPTION",
+                        "multiplier": 100.0,
+                        "side": str(o.get("side") or "BUY").upper(),
+                        "instruction": str(
+                            o.get("position_intent") or o.get("side") or ""
+                        ).upper(),
+                        "total_filled_qty": fq,
+                        "price": None,
+                        "fill_epoch": ep,
+                        "explicit_fee": ord_expl_fee,
+                        "multi_leg_unknown": True,
+                        "ambiguous_prior_partial": False,
+                        "prior_day_gtc_fill": False,
+                        "used_non_fill_ts_fallback": bool(used_fb_ord),
+                        "missing_activity_ts": ml_missing_act,
+                        "undated_fill": False,
+                        "non_standard_deliverable": False,
+                        "order_status": st,
+                        "exec_type": "WB_MULTI",
+                        "_seq": wb_seq,
+                    }
+                    if ml_diag:
+                        ml_rec["diag_detail"] = ml_diag
+                    wb_out.append(ml_rec)
                     continue
 
                 o_is_opt = self._is_wb_option_order(o)
@@ -29772,6 +30583,7 @@ class WebullAdapter:
                     )
                 wb_orig_q = float(wb_f["orig_q"] or 0.0)
                 used_fb_sl = bool(wb_f["used_non_fill_ts_fallback"])
+                missing_act_sl = bool(not has_act_ts)
                 ambig_prior_sl = bool(
                     0.0 < fq < wb_orig_q
                     and used_fb_sl
@@ -29788,63 +30600,88 @@ class WebullAdapter:
                 )
 
                 synth_id = oid_raw or f"SYNTH:{raw_sym}:{o_side}:{raw_t}"
-                wb_seq += 1
-                wb_out.append(
-                    {
-                        "order_key": f"WB_ORD:{synth_id}",
-                        "order_id": oid_raw,
-                        "parent_order_id": oid_raw or synth_id,
-                        "symbol": tag_sym,
-                        "raw_symbol": raw_sym,
-                        "asset_type": wb_asset_t,
-                        "multiplier": 100.0 if o_is_opt else 1.0,
-                        "side": o_side,
-                        "instruction": o_intent,
-                        "total_filled_qty": fq,
-                        "price": wb_px,
-                        "fill_epoch": ep,
-                        "explicit_fee": sl_expl_fee,
-                        "multi_leg_unknown": False,
-                        "ambiguous_prior_partial": ambig_prior_sl,
-                        "prior_day_gtc_fill": prior_gtc_sl,
-                        "used_non_fill_ts_fallback": used_fb_sl,
-                        "non_standard_deliverable": (
-                            self._is_non_standard_wb_option(o)
-                            if o_is_opt
-                            else False
-                        ),
-                        "order_status": st,
-                        "exec_type": "WB_LEG" if wb_f["used_leg_px"] else "WB_TOP",
-                        "_seq": wb_seq,
-                    }
+                sl_okey = f"WB_ORD:{synth_id}"
+                sl_diag = (
+                    _fmt_wb_diag_detail(
+                        sl_okey,
+                        ord_placed_ep,
+                        st,
+                        wb_asset_t,
+                        fq,
+                        wb_orig_q,
+                        used_fb_sl,
+                        ord_ts_keys,
+                    )
+                    if (prior_gtc_sl or ambig_prior_sl or missing_act_sl)
+                    else ""
                 )
+                wb_seq += 1
+                sl_rec = {
+                    "order_key": sl_okey,
+                    "order_id": oid_raw,
+                    "parent_order_id": oid_raw or synth_id,
+                    "symbol": tag_sym,
+                    "raw_symbol": raw_sym,
+                    "asset_type": wb_asset_t,
+                    "multiplier": 100.0 if o_is_opt else 1.0,
+                    "side": o_side,
+                    "instruction": o_intent,
+                    "total_filled_qty": fq,
+                    "price": wb_px,
+                    "fill_epoch": ep,
+                    "explicit_fee": sl_expl_fee,
+                    "multi_leg_unknown": False,
+                    "ambiguous_prior_partial": ambig_prior_sl,
+                    "prior_day_gtc_fill": prior_gtc_sl,
+                    "used_non_fill_ts_fallback": used_fb_sl,
+                    "missing_activity_ts": missing_act_sl,
+                    "undated_fill": False,
+                    "non_standard_deliverable": (
+                        self._is_non_standard_wb_option(o)
+                        if o_is_opt
+                        else False
+                    ),
+                    "order_status": st,
+                    "exec_type": "WB_LEG" if wb_f["used_leg_px"] else "WB_TOP",
+                    "_seq": wb_seq,
+                }
+                if sl_diag:
+                    sl_rec["diag_detail"] = sl_diag
+                wb_out.append(sl_rec)
 
             wb_out.sort(key=lambda r: (float(r["fill_epoch"]), int(r["_seq"])))
             for r in wb_out:
                 r.pop("_seq", None)
             with self._cache_lock:
+                min_fr_wfsc = float(
+                    getattr(self, "_orders_min_fresh_mono", 0.0) or 0.0
+                )
+                p0_now_fs = self._last_wb_orders_page0_ts.get(
+                    (str(self.account_id), gen_start, today_str)
+                )
+                raw_p0_fs_newer = bool(
+                    isinstance(p0_now_fs, tuple)
+                    and len(p0_now_fs) >= 2
+                    and float(p0_now_fs[1]) > wfs_eff_mono
+                )
+                prev_wfs_ent = self._filled_since_cache.get(fs_key)
+                prev_wfs_newer = bool(
+                    isinstance(prev_wfs_ent, tuple)
+                    and len(prev_wfs_ent) >= 4
+                    and float(prev_wfs_ent[3]) > wfs_eff_mono
+                )
                 if (
                     int(getattr(self, "_snapshot_gen", 0)) == gen_start
                     and self.trade_client is tc_start
+                    and wfs_eff_mono >= min_fr_wfsc
+                    and not raw_p0_fs_newer
+                    and not prev_wfs_newer
                 ):
-                    p0_fs = self._last_wb_orders_page0_ts.get(
-                        (str(self.account_id), gen_start, today_str)
-                    )
-                    fs_wall_ts = (
-                        float(p0_fs[0])
-                        if (isinstance(p0_fs, tuple) and len(p0_fs) >= 2)
-                        else time.time()
-                    )
-                    fs_mono_ts = (
-                        float(p0_fs[1])
-                        if (isinstance(p0_fs, tuple) and len(p0_fs) >= 2)
-                        else time.monotonic()
-                    )
                     self._filled_since_cache[fs_key] = (
-                        fs_wall_ts,
+                        wfs_wall_ts,
                         json.loads(json.dumps(wb_out)),
                         tc_start,
-                        fs_mono_ts,
+                        wfs_eff_mono,
                     )
             return wb_out
         except Exception:
@@ -47842,9 +48679,20 @@ def reconstruct_cold_intraday_session(ctx, cfg):
             return f"{parts[0]}:{masked}"
         return f"...{s_k[-4:]}" if len(s_k) > 4 else s_k
 
+    def _fmt_unv_fill_detail(f_item):
+        masked_ok = _mask_oid_detail(f_item.get("order_key"))
+        d_raw = str(f_item.get("diag_detail") or "").strip().replace("|", "/")
+        if not d_raw:
+            return masked_ok
+        if masked_ok and " (" in d_raw and not d_raw.startswith(masked_ok):
+            return f"{masked_ok} ({d_raw.split(' (', 1)[1]}"
+        return d_raw
+
     for f_chk in fills_today:
         if not isinstance(f_chk, dict):
             return _unverified("bad_fill_record", "non-dict fill record")
+        if f_chk.get("undated_fill") or f_chk.get("missing_activity_ts"):
+            return _unverified("undated_fill", _fmt_unv_fill_detail(f_chk))
         if f_chk.get("multi_leg_unknown"):
             return _unverified("multi_leg_unknown", _mask_oid_detail(f_chk.get("order_key")))
         if f_chk.get("non_standard_deliverable"):
@@ -47853,11 +48701,11 @@ def reconstruct_cold_intraday_session(ctx, cfg):
             )
         if f_chk.get("ambiguous_prior_partial"):
             return _unverified(
-                "ambiguous_prior_partial", _mask_oid_detail(f_chk.get("order_key"))
+                "ambiguous_prior_partial", _fmt_unv_fill_detail(f_chk)
             )
         if f_chk.get("prior_day_gtc_fill"):
             return _unverified(
-                "prior_day_gtc_fill", _mask_oid_detail(f_chk.get("order_key"))
+                "prior_day_gtc_fill", _fmt_unv_fill_detail(f_chk)
             )
         f_px_c = f_chk.get("price")
         if f_px_c is None:
@@ -48562,19 +49410,57 @@ def reconstruct_cold_intraday_session(ctx, cfg):
     }
 
 
-def _clear_adapter_orders_fail_cooldown(ad_obj):
-    """Clears `_orders_window_fail_ts` in-place under `_cache_lock` so explicit
-    user-initiated `"Retry History Sync"` attempts never bounce off a prior
-    `25s` 58d timeout cooldown."""
+def _clear_adapter_orders_fail_cooldown(ad_obj, force_fresh=True):
+    """Clears order-window fail/budget cooldowns in-place under `_cache_lock`
+    (preserving all dict identities and leaving `_orders_rate_limit_until` and
+    `_last_good_snapshot` intact). When `force_fresh=True`, also stamps
+    `ad_obj._orders_min_fresh_mono = time.monotonic()` and clears cached raw /
+    parsed order windows, resume cursors, and window metadata so explicit
+    retries, stale refreshes, and stability re-reads bypass `25s` launch caches
+    and reject pre-click in-flight commits. When `force_fresh=False` (used on
+    retries directly after `reason == 'sync_timeout'`), preserves
+    `_wb_orders_resume_cursor`, `_raw_orders_window_cache`, and
+    `_orders_min_fresh_mono` so heavy accounts continue resuming pagination."""
     if ad_obj is None:
         return
+    if hasattr(ad_obj, "_ensure_orders_cache_infra"):
+        try:
+            ad_obj._ensure_orders_cache_infra()
+        except Exception:
+            pass
+    always_attrs = (
+        "_orders_window_fail_ts",
+        "_orders_budget_paused_ts",
+        "_last_orders_cooldown_skipped",
+    )
+    fresh_attrs = (
+        "_raw_orders_window_cache",
+        "_filled_since_cache",
+        "_filled_today_cache",
+        "_wb_orders_resume_cursor",
+        "_last_wb_orders_page0_ts",
+        "_last_orders_window_meta",
+        "_last_wb_orders_window_meta",
+    )
+
+    def _do_clear():
+        for attr_nm in always_attrs:
+            d_obj = getattr(ad_obj, attr_nm, None)
+            if isinstance(d_obj, dict):
+                d_obj.clear()
+        if force_fresh:
+            ad_obj._orders_min_fresh_mono = time.monotonic()
+            for attr_nm in fresh_attrs:
+                d_obj = getattr(ad_obj, attr_nm, None)
+                if isinstance(d_obj, dict):
+                    d_obj.clear()
+
     cache_lock = getattr(ad_obj, "_cache_lock", None)
-    fail_map = getattr(ad_obj, "_orders_window_fail_ts", None)
-    if cache_lock is not None and isinstance(fail_map, dict):
+    if cache_lock is not None:
         with cache_lock:
-            fail_map.clear()
-    elif isinstance(fail_map, dict):
-        fail_map.clear()
+            _do_clear()
+    else:
+        _do_clear()
 
 
 def _run_cold_recon_fetch_on_worker(ad, cfg, abort_fn=None):
@@ -48643,8 +49529,9 @@ def _run_cold_recon_fetch_on_worker(ad, cfg, abort_fn=None):
         )
 
     def _get_ord_meta(fills_val, fast_recent=False):
+        has_meta_fn = hasattr(ad, "get_last_orders_window_meta")
         meta_out = None
-        if hasattr(ad, "get_last_orders_window_meta"):
+        if has_meta_fn:
             try:
                 if broker_name == "SCHWAB":
                     try:
@@ -48658,8 +49545,19 @@ def _run_cold_recon_fetch_on_worker(ad, cfg, abort_fn=None):
                 else:
                     meta_out = ad.get_last_orders_window_meta(today_str)
             except TypeError:
-                meta_out = ad.get_last_orders_window_meta()
+                try:
+                    meta_out = ad.get_last_orders_window_meta()
+                except Exception:
+                    meta_out = None
+            except Exception:
+                meta_out = None
         if not isinstance(meta_out, dict):
+            if has_meta_fn:
+                return {
+                    "ok": False,
+                    "truncated": False,
+                    "complete": False,
+                }
             return {
                 "ok": fills_val is not None,
                 "truncated": False,
@@ -48769,7 +49667,7 @@ def _run_cold_recon_fetch_on_worker(ad, cfg, abort_fn=None):
         )
         return [pair[1] for pair in indexed]
 
-    def _seed_schwab_filled_today_cache(has_fills_bool):
+    def _seed_schwab_filled_today_cache(has_fills_bool, seed_mono=None):
         cache_lock = getattr(ad, "_cache_lock", None)
         ft_cache = getattr(ad, "_filled_today_cache", None)
         cl_cur = getattr(ad, "client", None)
@@ -48781,10 +49679,24 @@ def _run_cold_recon_fetch_on_worker(ad, cfg, abort_fn=None):
             and acct_cur
         ):
             inv_sig_c = _compute_orders_cache_inv_sig(ad, acct_cur)
+            eff_seed_m = (
+                float(seed_mono) if seed_mono is not None else time.monotonic()
+            )
             with cache_lock:
+                min_fr_sd = float(
+                    getattr(ad, "_orders_min_fresh_mono", 0.0) or 0.0
+                )
+                prev_sd = ft_cache.get((acct_cur, today_str))
+                prev_sd_newer = bool(
+                    isinstance(prev_sd, tuple)
+                    and len(prev_sd) >= 6
+                    and float(prev_sd[5]) > eff_seed_m
+                )
                 if (
                     getattr(ad, "client", None) is cl_cur
                     and str(getattr(ad, "account_id", "") or "").strip() == acct_cur
+                    and eff_seed_m >= min_fr_sd
+                    and not prev_sd_newer
                 ):
                     ft_cache[(acct_cur, today_str)] = (
                         time.time(),
@@ -48792,28 +49704,15 @@ def _run_cold_recon_fetch_on_worker(ad, cfg, abort_fn=None):
                         cl_cur,
                         int(getattr(ad, "_snapshot_gen", 0)),
                         inv_sig_c,
-                        time.monotonic(),
+                        eff_seed_m,
                     )
 
     def _clear_orders_cache_for_stability_retry():
-        """Clears cached raw/parsed order windows, fail cooldowns, and window
-        metadata in-place (preserving dict identities required by
-        `_get_orders_window_cached`) before re-reading fills after a
+        """Clears cached raw/parsed order windows, fail/budget cooldowns,
+        resume cursors, and window metadata in-place (stamping
+        `_orders_min_fresh_mono`) before re-reading fills after a
         `snap1 != snap2` mid-fill shift."""
-        cache_lock = getattr(ad, "_cache_lock", None)
-        if cache_lock is not None:
-            with cache_lock:
-                for attr_nm in (
-                    "_raw_orders_window_cache",
-                    "_filled_since_cache",
-                    "_filled_today_cache",
-                    "_orders_window_fail_ts",
-                    "_last_orders_window_meta",
-                    "_last_wb_orders_window_meta",
-                ):
-                    d_obj = getattr(ad, attr_nm, None)
-                    if isinstance(d_obj, dict):
-                        d_obj.clear()
+        _clear_adapter_orders_fail_cooldown(ad, force_fresh=True)
 
     def _fetch_cold_fills_bundle():
         """Fetches `(fills, orders_meta, tx_oracle)` using Webull cursor-resume
@@ -48851,6 +49750,7 @@ def _run_cold_recon_fetch_on_worker(ad, cfg, abort_fn=None):
             return fills_wb, meta_wb, {}
 
         # Schwab Tier 1: Fast `36h` window + `/transactions` oracle
+        bundle_start_mono = time.monotonic()
         fills_36h = _call_fetch_filled_orders_since(
             ad, midnight_ep, fast_recent_only=True, include_ignored=True
         )
@@ -48874,7 +49774,9 @@ def _run_cold_recon_fetch_on_worker(ad, cfg, abort_fn=None):
             )
             need_oids = missing_oids | qty_short_oids
             if len(need_oids) == 0:
-                _seed_schwab_filled_today_cache(len(fills_36h) > 0)
+                _seed_schwab_filled_today_cache(
+                    len(fills_36h) > 0, seed_mono=bundle_start_mono
+                )
                 return fills_36h, meta_36h, tx_ora
             if len(need_oids) <= 10 and hasattr(
                 ad, "fetch_targeted_orders_fills_since"
@@ -48895,7 +49797,9 @@ def _run_cold_recon_fetch_on_worker(ad, cfg, abort_fn=None):
                         merged_36h, tx_ora
                     )
                     if len(rem_missing) == 0 and len(rem_short) == 0:
-                        _seed_schwab_filled_today_cache(len(merged_36h) > 0)
+                        _seed_schwab_filled_today_cache(
+                            len(merged_36h) > 0, seed_mono=bundle_start_mono
+                        )
                         return merged_36h, meta_36h, tx_ora
 
         # Schwab Tier 2 Fallback: Full `58d` window
@@ -49262,6 +50166,8 @@ def _reconcile_off_session_activity(
         if isinstance(raw_list, list):
             for f_idx, f_rec in enumerate(raw_list):
                 if not isinstance(f_rec, dict):
+                    continue
+                if f_rec.get("undated_fill"):
                     continue
                 o_key = str(f_rec.get("order_key") or "").strip()
                 if not o_key:
@@ -69802,7 +70708,13 @@ def show_preflight_window(
                 if unv_act == "cancel":
                     return
                 if unv_act == "retry":
-                    _clear_adapter_orders_fail_cooldown(active_adapter)
+                    prev_unv_rsn = str(
+                        (_cold_recon_unverified_state or {}).get("reason") or ""
+                    )
+                    _clear_adapter_orders_fail_cooldown(
+                        active_adapter,
+                        force_fresh=(prev_unv_rsn != "sync_timeout"),
+                    )
                     st_rt, rt_pack = _wait_for_inflight_cold_sync_modal(
                         worker_fn=lambda ab: _run_cold_recon_fetch_on_worker(
                             active_adapter, config, abort_fn=ab
@@ -70275,10 +71187,14 @@ def show_preflight_window(
                         "mid_fill_race",
                         "multi_leg_unknown",
                         "prior_day_gtc_fill",
+                        "undated_fill",
                         "tx_order_mismatch",
                         "non_standard_deliverable",
                         "ambiguous_prior_partial",
                         "end_qty_mismatch",
+                    )
+                    _clear_adapter_orders_fail_cooldown(
+                        active_adapter, force_fresh=True
                     )
                     while True:
                         st_ref, ref_pack = _wait_for_inflight_cold_sync_modal(
@@ -70315,7 +71231,10 @@ def show_preflight_window(
                             )
                             unv_act_r = _prompt_cold_recon_unverified_modal(unv_ref_st)
                             if unv_act_r == "retry":
-                                _clear_adapter_orders_fail_cooldown(active_adapter)
+                                _clear_adapter_orders_fail_cooldown(
+                                    active_adapter,
+                                    force_fresh=(ref_rsn != "sync_timeout"),
+                                )
                                 continue
                             if unv_act_r != "anchor_live":
                                 return
