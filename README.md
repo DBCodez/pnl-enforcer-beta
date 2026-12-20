@@ -22,9 +22,10 @@ An external, real-time PnL circuit breaker and discipline enforcer for **Charles
 
 ## 🧪 Try It in 10 Seconds (No API Keys Needed Yet)
 Waiting on Schwab or Webull API approval, or want to see how every guardrail behaves before connecting a live account?
-1. Double-click **`Launch_Enforcer.bat`** to open the Pre-Flight Rulebook.
-2. Click the broker selector in the top-left bar and select **`🧪 DEMO (SIMULATOR)`**.
-3. Click **`🧪 Launch & Pad`** (or **`LAUNCH DEMO SIMULATOR >>`**) to open the live HUD alongside the interactive **`$25,000` Paper Simulator Controls** — where you can open simulated positions (`+100 NVDA`, `-100 TSLA`, `+2 SPY Calls`), nudge PnL, and rehearse Single-Trade Stops, Daily & Weekly Stops, Profit Ratchets, Tilt Streaks, Session Pacing, and LULD Halts with **zero real orders** and **Windows OS locks disabled** (`100%` isolated from your live account baselines).
+1. **Download & Unzip:** Click the green **`<> Code`** button at the top of this GitHub page -> **`Download ZIP`**, then right-click the downloaded `.zip` file and choose **`Extract All...`** to unzip the folder *(do **not** run directly from inside an unextracted ZIP preview)*.
+2. **Launch:** Open the unzipped folder and double-click **`Launch_Enforcer.bat`** to open the Pre-Flight Rulebook.
+3. Click the broker selector in the top-left bar and select **`🧪 DEMO (SIMULATOR)`**.
+4. Click **`🧪 Launch & Pad`** (or **`LAUNCH DEMO SIMULATOR >>`**) to open the live HUD alongside the interactive **`$25,000` Paper Simulator Controls** — where you can open simulated positions (`+100 NVDA`, `-100 TSLA`, `+2 SPY Calls`), nudge PnL, and rehearse Single-Trade Stops, Daily & Weekly Stops, Profit Ratchets, Tilt Streaks, Session Pacing, and LULD Halts with **zero real orders** and **Windows OS locks disabled** (`100%` isolated from your live account baselines).
 
 ---
 
@@ -65,7 +66,9 @@ Your API credentials and tokens stay `100%` local on your computer inside `C:\Us
 ---
 
 ## Step 2: Launch the App (Automatic One-Click Setup)
-1. Double-click **`Launch_Enforcer.bat`**.
+1. **Download, Unzip & Double-Click `Launch_Enforcer.bat`:**
+   * **Download & Unzip First:** If you haven't already downloaded the folder, click the green **`<> Code`** button at the top of this GitHub page -> **`Download ZIP`**, then right-click the downloaded `.zip` file and select **`Extract All...`** to unzip it *(do **not** run directly from inside an unextracted ZIP preview)*.
+   * **Launch:** Open the unzipped folder and double-click **`Launch_Enforcer.bat`**.
    * *(Windows SmartScreen Note: Because `.bat` scripts downloaded from the internet are unsigned, Windows 10/11 may show a blue **"Windows protected your PC"** prompt the first time you run it. Click **`More info`** -> **`Run anyway`**.)*
 2. **Automatic Python & Library Setup:**
    * If Python is not already installed on your PC, `Launch_Enforcer.bat` will prompt (`[Y/n]`) to install **Python 3.12** automatically via Windows `winget` and configure your system `PATH` (click **Yes** if a Windows permission prompt appears).
@@ -80,7 +83,7 @@ Your API credentials and tokens stay `100%` local on your computer inside `C:\Us
      5. Copy the **entire URL** from your browser's address bar (starting with `https://127.0.0.1/?code=...`), click **`📋 Paste from Clipboard`** (or press `Ctrl+V` in the URL box) inside the **Schwab 7-Day Security Login** popup window, then click **`Complete Schwab Login >>`**.
    * *(Note: Schwab security tokens last 7 days. You don't need to track this yourself — the app displays your remaining token days in Card 3, **automatically walks you through this renewal early at startup** whenever `< 14 hours` remain so it never expires mid-session, and lets you renew it manually anytime by clicking **`Token: X.Xd ↻`** in Card 3 or **`🔑 API Keys & Renew 7-Day Token...`** in the top-left broker menu.)*
 5. Choose which sub-account you want to monitor from the account selector in the top-left bar (and optionally save custom day-type rulebooks like `Fed Day` or `Small Size` under **`Preset: ... ▾`** or mask account labels via **`Privacy`**).
-6. **⏰ Launch Before Your First Trade of the Day:** Always launch the app **before taking your first trade of the day** (or before **9:30 AM ET** if trading Regular Hours) so it can snapshot your clean starting account equity baseline (`$0.00` Daily PnL). Once captured, **that baseline is automatically saved for the rest of the day**—so if you ever close and reopen the app later in the session, it seamlessly restores your morning baseline and full daily PnL without resetting to zero.
+6. **⏰ Launch Before Your First Trade of the Day:** As recommended best practice, launch the app **before taking your first trade of the day** (or before **9:30 AM ET** if trading Regular Hours) so it can snapshot your clean starting account equity baseline (`$0.00` Daily PnL) upfront — once captured, **that baseline is automatically saved for the rest of the day** across restarts without resetting to zero. If you launch mid-session after already trading today, PnL Enforcer automatically reconstructs your start-of-day baseline, realized PnL, `W/L` count, and profit-ratchet high-water mark from today's Schwab/Webull fills (or **fails closed** and prompts for explicit confirmation if broker history is incomplete).
 
 ---
 
@@ -98,7 +101,7 @@ Your API credentials and tokens stay `100%` local on your computer inside `C:\Us
   * **`🔒 Done Today` (Walk Away Green):** Voluntarily lock in a green session (or call a choppy morning early). Cancels working daytrade orders, flattens open tracked equities right now (even if `Alarms Only` is ON; options only if Options Auto-Flatten is armed during `9:30–4:00 ET`), and auto-flattens impulse re-entries until `00:00 Midnight ET` (with a 5-second cooling-off check if you try to unlock early).
   * **`🔒 Commit Today` (Freeze Your Rulebook):** Optional one-way commitment until `00:00 Midnight ET`—locks your stops, ratchets, presets, pacing, `Alarms Only`, `Re-Zero`, and broker/account switching on disk (even across restarts) so mid-session tilt can't move the goalposts. Pair with **`🔒 Done Today`** when you want zero option to unlock early.
   * **`Trade API` Permission Check:** 1-click point-in-time check in Card 3 (`✓ Verified`, `✗ Blocked`, or `Unconfirmed` during broker rate-limits/timeouts) to confirm your API credentials have live order-routing permission before the bell.
-  * **`Positions (N)` Swing Filter & `↺ Re-Zero Baseline`:** Pre-existing swing/long-term holdings default to **`[ ✓ Ignore (Swing) ]`** on launch (`$0.00` daytrade PnL impact and never touched by flatten sweeps; switch any ticker to **`[ Track (Daytrade) ]`** anytime when flat). Use **`↺ Re-Zero Baseline`** after a cash transfer or for a planned fresh afternoon anchor (tamper-locked during open trades, active tilt streaks, or committed sessions).
+  * **`Positions (N)` Swing Filter & `↺ Re-Zero Baseline`:** Pre-session/overnight swing and long-term holdings default to **`[ ✓ Ignore (Swing) ]`** on launch (`$0.00` daytrade PnL impact and never touched by flatten sweeps, while intraday positions opened today remain tracked; switch any ticker to **`[ Track (Daytrade) ]`** anytime when flat). Use **`↺ Re-Zero Baseline`** after a cash transfer or for a planned fresh afternoon anchor (tamper-locked during open trades, active tilt streaks, or committed sessions).
   * **`⚙ Preferences & Audio...`, Master Volume & Mobile Push:** Configure 9:30 AM / 4:00 PM ratchet resets, **`0%–100%` Master Alarm Volume** (`75%` default), **`Mute All Sounds & Voice Callouts`** (`🔇`), Windows OneCore/SAPI voice callouts with **`🔊 Test`** previews, optional **1-Way Mobile Push Alerts** (`ntfy` / `Pushover` with **`Privacy Push Text`**), poll interval, optional **`Start Automatically with Windows`** (`OFF` by default), **Release Channel** (`Stable` vs `Experimental Beta`), and **`✦ Quick Tour`** (`Spotlight New Controls`).
 * **Cards 4 & 5 — Extended Hours vs. Regular Hours (`9:30 AM – 4:00 PM ET`) Rulebooks:**
   * Syncs automatically to **US Eastern Time (New York)** regardless of your PC's local timezone (Market orders in RTH `9:30–4:00 ET`; marketable `GTC_EXT` Limit orders in Pre-Market / After-Hours), ratcheting your Daily Stop upward through Tiers 2, 3, and 4 as realized profit grows.
