@@ -5,7 +5,7 @@ Not financial advice; no guarantee of loss prevention; not affiliated with Schwa
 See LICENSE.txt for full terms, limitation of liability, and indemnification.
 """
 
-APP_VERSION = "0.9.112"
+APP_VERSION = "0.9.113"
 
 import os
 import io
@@ -40,7 +40,7 @@ import wave
 import zlib
 import struct
 from array import array
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import uuid
 import json
 import hashlib
@@ -5516,6 +5516,8 @@ def maybe_warm_schwab_cancel_memo_async(ad, expected_epoch=None):
             ):
                 return
             obs_utc = datetime.now(timezone.utc)
+            if hasattr(ad, "_note_schwab_api_call"):
+                ad._note_schwab_api_call()
             resp_w = cl.get_orders_for_account(
                 acct_id,
                 from_entered_datetime=obs_utc - timedelta(hours=120),
@@ -8092,16 +8094,23 @@ def sanitize_log_for_export(raw_log_text, redact_tester_id=False):
     return "\n".join(out_lines) + "\n"
 
 
+_sanitize_archive_err_lock = threading.Lock()
+_LAST_SANITIZE_ARCHIVE_ERRORS = []
+
+
 def _sync_sanitized_log_archive():
     """Ensures every archived log in ~/.pnl_enforcer/logs/ has a corresponding
     balance-redacted copy in ~/.pnl_enforcer/logs/sanitized/enforcer_log_YYYY-MM-DD_sanitized.txt
     (retroactively backfilling any existing archived logs) and prunes files
     older than LOG_RETENTION_DAYS."""
+    san_errs = []
     backfilled = 0
     try:
         os.makedirs(LOG_ARCHIVE_DIR, exist_ok=True)
         os.makedirs(SANITIZED_ARCHIVE_DIR, exist_ok=True)
     except Exception:
+        with _sanitize_archive_err_lock:
+            _LAST_SANITIZE_ARCHIVE_ERRORS.clear()
         return 0
 
     cutoff_dt = datetime.now() - timedelta(days=LOG_RETENTION_DAYS)
@@ -8143,10 +8152,12 @@ def _sync_sanitized_log_archive():
                     with open(san_path, "w", encoding="utf-8") as sf:
                         sf.write(san_txt)
                     backfilled += 1
-                except Exception:
-                    pass
+                except Exception as e_san:
+                    san_errs.append((date_part, type(e_san).__name__))
     except Exception:
         pass
+    with _sanitize_archive_err_lock:
+        _LAST_SANITIZE_ARCHIVE_ERRORS[:] = san_errs
 
     try:
         for s_fname in os.listdir(SANITIZED_ARCHIVE_DIR):
@@ -9452,6 +9463,37 @@ def _find_most_recent_prior_sanitized_log():
     return best_fname, best_path
 
 
+def _find_most_recent_prior_raw_log_date():
+    """Returns the most recent prior-day raw archive date ('YYYY-MM-DD' within
+    LOG_RETENTION_DAYS and < get_today_str(), non-empty file) in
+    ~/.pnl_enforcer/logs/, or '' if none."""
+    today_str = get_today_str()
+    cutoff_date_str = (
+        datetime.now() - timedelta(days=LOG_RETENTION_DAYS)
+    ).strftime("%Y-%m-%d")
+    best_date = ""
+    try:
+        if not os.path.isdir(LOG_ARCHIVE_DIR):
+            return ""
+        for r_fname in os.listdir(LOG_ARCHIVE_DIR):
+            m_r = re.match(
+                r"^enforcer_log_(\d{4}-\d{2}-\d{2})\.txt$", r_fname
+            )
+            if not m_r:
+                continue
+            d_part = m_r.group(1)
+            if cutoff_date_str <= d_part < today_str and d_part > best_date:
+                cand_path = os.path.join(LOG_ARCHIVE_DIR, r_fname)
+                try:
+                    if os.path.isfile(cand_path) and os.path.getsize(cand_path) > 0:
+                        best_date = d_part
+                except OSError:
+                    pass
+    except Exception:
+        return ""
+    return best_date
+
+
 def _maybe_upload_prior_day_sanitized_log():
     """Non-blocking startup auto-uploader: if auto_share_sanitized_logs is True,
     checks for the most recent prior-day sanitized log in ~/.pnl_enforcer/logs/sanitized/
@@ -9462,14 +9504,41 @@ def _maybe_upload_prior_day_sanitized_log():
             return
         if not config.get("auto_share_sanitized_logs", False):
             return
+        last_up_name = str(config.get("last_uploaded_sanitized_log", "") or "")
+        best_raw_date = _find_most_recent_prior_raw_log_date()
         fname, fpath = _find_most_recent_prior_sanitized_log()
+        best_san_date = ""
+        if fname:
+            m_bs = re.match(
+                r"^enforcer_log_(\d{4}-\d{2}-\d{2})_sanitized\.txt$", fname
+            )
+            if m_bs:
+                best_san_date = m_bs.group(1)
+        if best_raw_date and (not fname or best_raw_date > best_san_date):
+            if f"enforcer_log_{best_raw_date}_sanitized.txt" != last_up_name:
+                log_event(
+                    "WARN",
+                    f"Prior-day Safe Log auto-share skipped: sanitized archive "
+                    f"missing or empty for {best_raw_date}.",
+                )
         if not fname or not fpath:
             return
-        if fname == config.get("last_uploaded_sanitized_log", ""):
+        if fname == last_up_name:
             return
         with open(fpath, "r", encoding="utf-8", errors="replace") as f:
             san_text = f.read()
         if not san_text.strip():
+            warn_date = best_san_date or best_raw_date
+            if (
+                best_raw_date
+                and warn_date
+                and f"enforcer_log_{warn_date}_sanitized.txt" != last_up_name
+            ):
+                log_event(
+                    "WARN",
+                    f"Prior-day Safe Log auto-share skipped: sanitized archive "
+                    f"missing or empty for {warn_date}.",
+                )
             return
 
         tester_id = _ensure_valid_anonymous_tester_id(config, persist=True)
@@ -9497,14 +9566,27 @@ def _maybe_upload_prior_day_sanitized_log():
                         f"Prior-day Safe Log auto-share could not complete "
                         f"({err_kind or 'unreachable'}: {diag_code or 'unknown'}).",
                     )
-            except Exception:
-                pass
+            except Exception as e_bg:
+                try:
+                    log_event(
+                        "WARN",
+                        f"Prior-day Safe Log auto-share error ({type(e_bg).__name__}).",
+                    )
+                except Exception:
+                    pass
             finally:
                 _telemetry_auto_upload_in_flight = False
 
         threading.Thread(target=_bg_upload, daemon=True).start()
-    except Exception:
+    except Exception as e_up:
         _telemetry_auto_upload_in_flight = False
+        try:
+            log_event(
+                "WARN",
+                f"Prior-day Safe Log auto-share error ({type(e_up).__name__}).",
+            )
+        except Exception:
+            pass
 
 
 def _get_os_env_summary():
@@ -9587,6 +9669,14 @@ def init_daily_log():
         while _PENDING_MIGRATION_LOG_NOTES:
             m_cat, m_msg = _PENDING_MIGRATION_LOG_NOTES.pop(0)
             log_event(m_cat, m_msg)
+        with _sanitize_archive_err_lock:
+            pending_san_errs = list(_LAST_SANITIZE_ARCHIVE_ERRORS)
+            _LAST_SANITIZE_ARCHIVE_ERRORS.clear()
+        for s_dt, s_exc in pending_san_errs:
+            log_event(
+                "WARN",
+                f"Could not generate sanitized archive for {s_dt} ({s_exc}).",
+            )
         load_config(log_restore=False)
         _maybe_upload_prior_day_sanitized_log()
     except Exception as e:
@@ -11188,6 +11278,7 @@ def format_config_summary(cfg):
         f"UpChime={'ON' if cfg.get('enable_upside_chime', True) else 'OFF'} | "
         f"Sting={f'ON({len(get_verified_lockout_sting_clips())}/{len(LOCKOUT_STING_CLIPS)})' if cfg.get('enable_lockout_sting', False) else 'OFF'} | "
         f"Push={push_str} | "
+        f"LogShare={'ON' if cfg.get('auto_share_sanitized_logs', False) else 'OFF'} | "
         f"ResetSwitch={'ON' if cfg.get('reset_at_925', True) else 'OFF'} | "
         f"IgnorePrePos={'ON' if cfg.get('ignore_preexisting_positions', True) else 'OFF'} | "
         f"QuitChk={quit_chk_str} | "
@@ -11198,6 +11289,37 @@ def format_config_summary(cfg):
         f"OnTop={'ON' if cfg.get('hud_always_on_top', True) else 'OFF'} | "
         f"WinBoot={'ON' if cfg.get('start_with_windows', False) else 'OFF'}{_acct_cfg_sfx}"
     )
+
+
+_last_logged_config_summary_lock = threading.Lock()
+_last_logged_config_summary = (None, None)
+
+
+def log_config_summary_dedup(cfg):
+    """Logs `[CONFIG] <format_config_summary(cfg)>` unless an identical
+    `(today_str, summary_str)` was already logged in this process."""
+    global _last_logged_config_summary
+    summary_str = format_config_summary(cfg)
+    dedup_key = (get_today_str(), summary_str)
+    with _last_logged_config_summary_lock:
+        if _last_logged_config_summary == dedup_key:
+            return False
+        _last_logged_config_summary = dedup_key
+    log_event("CONFIG", summary_str)
+    return True
+
+
+def _parse_finite_commit_float(raw_v, field_name):
+    """Parses a numeric Pre-Flight rulebook field strictly as a finite float,
+    raising ValueError on malformed strings, NaN, +Inf, or -Inf."""
+    raw_s = str(raw_v if raw_v is not None else "").strip()
+    try:
+        val = float(raw_s)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name}: invalid number ({raw_s!r})") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"{field_name}: non-finite number ({raw_s!r})")
+    return val
 
 
 # === HUD PNL SPARKLINE ENGINE (STATE & SCALE) ===
@@ -17934,10 +18056,183 @@ def compute_book_confirmed_price(
     return lp
 
 
+_QUOTE_HALTED_OR_CLOSED_STATUSES = frozenset({
+    "HALTED",
+    "HALT",
+    "PAUSED",
+    "SUSPENDED",
+    "SUSPEND",
+    "CLOSED",
+    "CLOSE",
+    "END_OF_DAY",
+    "INACTIVE",
+    "EXPIRED",
+    "PREOPEN",
+    "POSTCLOSE",
+    "UNKNOWN",
+})
+
+
+def _parse_explicit_finite_float(val):
+    """Parses an explicit finite numeric value (treating '0.00' and numeric 0
+    identically), returning None for None, blank strings, bools, malformed
+    values, or NaN/Inf."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        val = s
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(fv):
+        return None
+    return 0.0 if fv == 0.0 else fv
+
+
+def _is_quote_status_halted_or_closed(status_str):
+    """Returns True when a broker quote/security status indicates a halted,
+    paused, closed, inactive, or unknown feed that must not unlock 0s
+    far-book breach confirmation."""
+    st = str(status_str or "").strip().upper()
+    if not st:
+        return False
+    return st in _QUOTE_HALTED_OR_CLOSED_STATUSES
+
+
+def _is_quote_timestamp_today_et(qt_raw, today_et_str=None):
+    """Validates that a present quote timestamp falls on `today_et_str`
+    (US/Eastern calendar date). Returns True when absent/None/blank, and
+    returns False when present with a prior/other ET date or unparseable value."""
+    if qt_raw is None:
+        return True
+    if isinstance(qt_raw, bool):
+        return False
+    target_d = str(today_et_str or get_today_str()).strip()[:10]
+    if isinstance(qt_raw, (int, float)):
+        fv = float(qt_raw)
+        if not math.isfinite(fv):
+            return False
+        if fv > 1e11:
+            ep_s = fv / 1000.0
+        elif fv > 1e8:
+            ep_s = fv
+        else:
+            return False
+        try:
+            dt_utc = datetime.fromtimestamp(ep_s, tz=timezone.utc)
+            return _utc_to_eastern_naive(dt_utc).strftime("%Y-%m-%d") == target_d
+        except (OSError, OverflowError, ValueError):
+            return False
+    if isinstance(qt_raw, str):
+        s = qt_raw.strip()
+        if not s:
+            return True
+        try:
+            num_v = float(s)
+            if not math.isfinite(num_v):
+                return False
+            if num_v > 1e11:
+                ep_s = num_v / 1000.0
+            elif num_v > 1e8:
+                ep_s = num_v
+            else:
+                return False
+            dt_utc = datetime.fromtimestamp(ep_s, tz=timezone.utc)
+            return _utc_to_eastern_naive(dt_utc).strftime("%Y-%m-%d") == target_d
+        except (OSError, OverflowError, ValueError):
+            pass
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+            return s == target_d
+        try:
+            iso_s = s
+            if iso_s.endswith("Z") or iso_s.endswith("z"):
+                iso_s = iso_s[:-1] + "+00:00"
+            elif re.search(r"[+-]\d{4}$", iso_s):
+                iso_s = iso_s[:-2] + ":" + iso_s[-2:]
+            dt_obj = datetime.fromisoformat(iso_s)
+            return _utc_to_eastern_naive(dt_obj).strftime("%Y-%m-%d") == target_d
+        except (ValueError, TypeError):
+            return False
+    return False
+
+
+def compute_far_book_confirmed_price(
+    lp,
+    bid=None,
+    ask=None,
+    acct_lp=None,
+    net_qty=0,
+    is_opt=False,
+    session_open=False,
+    halted_or_closed=False,
+    quote_is_today=True,
+):
+    """Computes the conservative far-book confirmed reference price (`ask` for
+    longs, `bid` for shorts) for 0s breach confirmation on options and mixed
+    equity+option portfolios. Returns `(far_lp, is_far_confirmed)`."""
+    def _pos_finite(v):
+        if v is None or isinstance(v, bool):
+            return None
+        try:
+            fv = float(v)
+            return fv if (math.isfinite(fv) and fv > 0.0) else None
+        except (TypeError, ValueError):
+            return None
+
+    if isinstance(lp, bool):
+        lp_f = 0.0
+    else:
+        try:
+            lp_f = float(lp)
+            if not math.isfinite(lp_f):
+                lp_f = 0.0
+        except (TypeError, ValueError):
+            lp_f = 0.0
+    if isinstance(net_qty, bool):
+        q_f = 0.0
+    else:
+        try:
+            q_f = float(net_qty or 0.0)
+            if not math.isfinite(q_f):
+                q_f = 0.0
+        except (TypeError, ValueError):
+            q_f = 0.0
+
+    if (
+        not session_open
+        or halted_or_closed
+        or not quote_is_today
+        or lp_f <= 0.0
+        or abs(q_f) <= 1e-9
+    ):
+        return (round(lp_f, 4), False)
+
+    b = _pos_finite(bid)
+    a = _pos_finite(ask)
+    if b is None or a is None or b > a:
+        return (round(lp_f, 4), False)
+
+    ac = _pos_finite(acct_lp) if not is_opt else None
+    if q_f > 0.0:
+        cands = [lp_f, a]
+        if ac is not None:
+            cands.append(ac)
+        return (round(max(cands), 4), True)
+    cands = [lp_f, b]
+    if ac is not None:
+        cands.append(ac)
+    return (round(min(cands), 4), True)
+
+
 # ==========================================
 # 4. DUAL-BROKER ADAPTER ENGINE (SCHWAB & WEBULL)
 # ==========================================
 _schwab_inproc_locks = {}
+_schwab_inproc_write_locks = {}
 _schwab_inproc_locks_guard = threading.Lock()
 _schwab_lock_tls = threading.local()
 _schwab_coord_warn_ts = {}
@@ -18107,37 +18402,44 @@ def _write_schwab_token_file_atomic(
     """Writes `payload_dict` atomically to `token_path` (`tmp` + `os.fsync` +
     `os.replace` with Windows `PermissionError` retry) while holding `.lock`."""
     eff_tok = os.path.abspath(token_path if token_path else SCHWAB_TOKEN_PATH)
+    tok_write_key = os.path.normcase(eff_tok)
+    with _schwab_inproc_locks_guard:
+        inproc_write_lk = _schwab_inproc_write_locks.get(tok_write_key)
+        if inproc_write_lk is None:
+            inproc_write_lk = threading.RLock()
+            _schwab_inproc_write_locks[tok_write_key] = inproc_write_lk
     raw_bytes = json.dumps(payload_dict).encode("utf-8")
 
     def _do_atomic_replace():
-        parent_d = os.path.dirname(eff_tok)
-        if parent_d:
-            os.makedirs(parent_d, exist_ok=True)
-        tmp_p = f"{eff_tok}.{os.getpid()}.{threading.get_ident()}.tmp"
-        tmp_fd = os.open(tmp_p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with os.fdopen(tmp_fd, "wb") as wf:
-                wf.write(raw_bytes)
-                wf.flush()
-                os.fsync(wf.fileno())
-            retry_delays = (0.015, 0.03, 0.05, 0.08, 0.12, 0.16, 0.20, 0.25)
-            for idx_r in range(len(retry_delays) + 1):
-                try:
-                    os.replace(tmp_p, eff_tok)
-                    break
-                except PermissionError:
-                    if idx_r < len(retry_delays):
-                        time.sleep(retry_delays[idx_r])
-                    else:
-                        raise
-        except Exception:
+        with inproc_write_lk:
+            parent_d = os.path.dirname(eff_tok)
+            if parent_d:
+                os.makedirs(parent_d, exist_ok=True)
+            tmp_p = f"{eff_tok}.{os.getpid()}.{threading.get_ident()}.tmp"
+            tmp_fd = os.open(tmp_p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             try:
-                if os.path.exists(tmp_p):
-                    os.remove(tmp_p)
-            except OSError:
-                pass
-            raise
-        return _stat_schwab_token_sig(eff_tok)
+                with os.fdopen(tmp_fd, "wb") as wf:
+                    wf.write(raw_bytes)
+                    wf.flush()
+                    os.fsync(wf.fileno())
+                retry_delays = (0.015, 0.03, 0.05, 0.08, 0.12, 0.16, 0.20, 0.25)
+                for idx_r in range(len(retry_delays) + 1):
+                    try:
+                        os.replace(tmp_p, eff_tok)
+                        break
+                    except PermissionError:
+                        if idx_r < len(retry_delays):
+                            time.sleep(retry_delays[idx_r])
+                        else:
+                            raise
+            except Exception:
+                try:
+                    if os.path.exists(tmp_p):
+                        os.remove(tmp_p)
+                except OSError:
+                    pass
+                raise
+            return _stat_schwab_token_sig(eff_tok)
 
     skip_wait = bool(getattr(_schwab_lock_tls, "skip_lock_wait", False))
     eff_timeout = 0.0 if skip_wait else lock_timeout_sec
@@ -18145,12 +18447,13 @@ def _write_schwab_token_file_atomic(
         with _schwab_token_file_lock(eff_tok, timeout_sec=eff_timeout):
             return _do_atomic_replace()
     except (TimeoutError, OSError):
+        sig_fb = _do_atomic_replace()
         if not skip_wait:
             _log_schwab_token_coord_warn_throttled(
                 "write_lock_timeout",
                 "Schwab token lock busy during token write; completed atomic replace fallback.",
             )
-        return _do_atomic_replace()
+        return sig_fb
 
 
 def _coerce_finite_ts(val):
@@ -19561,6 +19864,11 @@ class SchwabAdapter:
         self._logged_short_sign_syms = set()
         self._rate_limit_until = 0.0
         self._last_429_log_ts = 0.0
+        self._last_quote_warn_ts = 0.0
+        self._api_call_rate_lock = threading.Lock()
+        self._recent_api_call_mono = deque()
+        self._quote_prefetch_in_flight = False
+        self._last_fetch_split_ms = None
         self._fast_auth_deferred = False
         self._token_hard_expired = False
         self._verify_active_until = 0.0
@@ -19678,6 +19986,64 @@ class SchwabAdapter:
             self._last_raw_total_intraday_cf = {}
         if not isinstance(getattr(self, "_last_orders_window_meta", None), dict):
             self._last_orders_window_meta = {}
+        if not hasattr(self, "_api_call_rate_lock") or self._api_call_rate_lock is None:
+            self._api_call_rate_lock = threading.Lock()
+        if not isinstance(getattr(self, "_recent_api_call_mono", None), deque):
+            self._recent_api_call_mono = deque()
+        if not hasattr(self, "_quote_prefetch_in_flight"):
+            self._quote_prefetch_in_flight = False
+        if not hasattr(self, "_last_fetch_split_ms"):
+            self._last_fetch_split_ms = None
+        if not hasattr(self, "_last_quote_warn_ts"):
+            self._last_quote_warn_ts = 0.0
+
+    def _note_schwab_api_call(self, now_mono=None):
+        """Records a Schwab REST call into the rolling 60s monotonic deque
+        and returns the pruned 60s request count."""
+        self._ensure_orders_cache_infra()
+        t_now = time.monotonic() if now_mono is None else float(now_mono)
+        cutoff = t_now - 60.0
+        with self._api_call_rate_lock:
+            dq = self._recent_api_call_mono
+            while dq and dq[0] < cutoff:
+                dq.popleft()
+            dq.append(t_now)
+            return len(dq)
+
+    def get_recent_api_call_count(self, now_mono=None):
+        """Returns the pruned count of Schwab REST calls in the trailing 60s."""
+        self._ensure_orders_cache_infra()
+        t_now = time.monotonic() if now_mono is None else float(now_mono)
+        cutoff = t_now - 60.0
+        with self._api_call_rate_lock:
+            dq = self._recent_api_call_mono
+            while dq and dq[0] < cutoff:
+                dq.popleft()
+            return len(dq)
+
+    def get_poll_pacing_floor_s(self, now_mono=None):
+        """Adaptive background-poll sleep floor as rolling 60s Schwab REST
+        volume approaches the 120 req/min limit (1.6s at >=96, 2.0s at >=108).
+        Never applied to `pace_as_verify=True` or `flatten_equities()`."""
+        cnt = self.get_recent_api_call_count(now_mono=now_mono)
+        if cnt >= 108:
+            return 2.0
+        if cnt >= 96:
+            return 1.6
+        return 0.0
+
+    def _should_log_schwab_quote_warn(self, now_ts=None, min_interval_sec=30.0):
+        self._ensure_orders_cache_infra()
+        with self._cache_lock:
+            now_c = time.time() if now_ts is None else float(now_ts)
+            prev_c = float(getattr(self, "_last_quote_warn_ts", 0.0) or 0.0)
+            if prev_c > now_c:
+                prev_c = 0.0
+                self._last_quote_warn_ts = 0.0
+            if (now_c - prev_c) >= float(min_interval_sec):
+                self._last_quote_warn_ts = now_c
+                return True
+            return False
 
     def get_last_initial_liq_diagnostic(self):
         """Returns `(init_liq_val, raw_eq_true, total_intraday_cf)` captured on
@@ -19846,6 +20212,7 @@ class SchwabAdapter:
             }
             try:
                 try:
+                    self._note_schwab_api_call()
                     resp = self.client.preview_order(acct, order_spec)
                 except Exception as inner_e:
                     if (
@@ -19853,6 +20220,7 @@ class SchwabAdapter:
                         and "token_invalid" in str(inner_e).lower()
                         and self.reconnect_session()
                     ):
+                        self._note_schwab_api_call()
                         resp = self.client.preview_order(acct, order_spec)
                     else:
                         raise
@@ -19861,6 +20229,7 @@ class SchwabAdapter:
                     and allow_reconnect
                     and self.reconnect_session()
                 ):
+                    self._note_schwab_api_call()
                     resp = self.client.preview_order(acct, order_spec)
                 code = getattr(resp, "status_code", None)
                 txt = ""
@@ -19913,12 +20282,14 @@ class SchwabAdapter:
             if self.client is None:
                 return False
             try:
+                self._note_schwab_api_call()
                 resp = self.client.get_account_numbers()
             except Exception as inner_e:
                 if (
                     "token_invalid" in str(inner_e).lower()
                     and self.reconnect_session()
                 ):
+                    self._note_schwab_api_call()
                     resp = self.client.get_account_numbers()
                 else:
                     raise
@@ -20012,6 +20383,7 @@ class SchwabAdapter:
                     if self.accounts:
                         self._fast_auth_deferred = True
                         return True
+                self._note_schwab_api_call()
                 resp = self.client.get_account_numbers()
                 if resp.status_code == 200:
                     self._parse_accounts(resp.json())
@@ -20070,6 +20442,7 @@ class SchwabAdapter:
                         self.client = _build_coordinated_schwab_client(
                             SCHWAB_TOKEN_PATH, self.app_key, self.app_secret
                         )
+                        self._note_schwab_api_call()
                         resp_adopted = self.client.get_account_numbers()
                         if getattr(resp_adopted, "status_code", None) == 200:
                             self._parse_accounts(resp_adopted.json())
@@ -20183,6 +20556,7 @@ class SchwabAdapter:
             builtins.input = orig_input
             logging.getLogger().removeHandler(handler)
 
+        self._note_schwab_api_call()
         resp = self.client.get_account_numbers()
         if resp.status_code == 200:
             self._parse_accounts(resp.json())
@@ -20310,6 +20684,7 @@ class SchwabAdapter:
         )
         from_utc = now_utc - timedelta(seconds=lookback_sec)
         try:
+            self._note_schwab_api_call()
             try:
                 resp = self.client.get_orders_for_account(
                     self.account_id,
@@ -20749,6 +21124,7 @@ class SchwabAdapter:
             def _worker():
                 t_0 = time.monotonic()
                 try:
+                    self._note_schwab_api_call()
                     r_s = cl.get_orders_for_account(
                         acct_id,
                         from_entered_datetime=gtc_start,
@@ -20812,6 +21188,7 @@ class SchwabAdapter:
                 hot_fail_why = "hot_fallback"
                 try:
                     hot_start = cand_memo["split_utc"] - timedelta(minutes=10)
+                    self._note_schwab_api_call()
                     r_hot = cl.get_orders_for_account(
                         acct_id,
                         from_entered_datetime=hot_start,
@@ -20833,6 +21210,7 @@ class SchwabAdapter:
                             for m_oid in m_live_oids:
                                 if m_oid in hot_seen_oids:
                                     continue
+                                self._note_schwab_api_call()
                                 r_mo = get_ord_fn(m_oid, acct_id)
                                 if getattr(r_mo, "status_code", None) != 200:
                                     hot_fail_why = "hot_get_order_err"
@@ -20869,6 +21247,7 @@ class SchwabAdapter:
         if not step1_ok:
             try:
                 fast_start = now_utc - timedelta(hours=120)
+                self._note_schwab_api_call()
                 try:
                     resp1 = cl.get_orders_for_account(
                         acct_id,
@@ -20896,112 +21275,6 @@ class SchwabAdapter:
         s1_ms = (time.monotonic() - t1_0) * 1000.0
         if not step1_ok:
             self.last_cancel_sweep_incomplete = True
-
-        # Shared 2.2s monotonic join deadline across all status sweep threads (never stacking)
-        join_deadline = time.monotonic() + 2.2
-        if t_s2 is not None:
-            t_s2.join(max(0.0, join_deadline - time.monotonic()))
-            s2_ms = float(s2_box.get("ms", 0.0) or 0.0)
-            if isinstance(s2_box["list"], list):
-                s2_cnt = len(s2_box["list"])
-                raw_batches.append(s2_box["list"])
-                step2_ok = True
-            elif not s2_box["type_err"]:
-                self.last_coverage_lookup_failed = True
-                self.last_cancel_sweep_incomplete = True
-                s2_reason = (
-                    "2.2s timeout"
-                    if t_s2.is_alive()
-                    else (
-                        str(s2_box["err"])
-                        if s2_box["err"] is not None
-                        else f"HTTP {s2_box['code']}"
-                    )
-                )
-                if not step1_ok:
-                    if s2_box["code"] is not None:
-                        last_http_err = s2_box["code"]
-                    log_event(
-                        "ERROR",
-                        f"Schwab get_orders_for_account (58d WORKING) failed during cancel: {s2_reason}",
-                    )
-                else:
-                    log_event(
-                        "WARN",
-                        f"Schwab 58d WORKING GTC order sweep incomplete ({s2_reason}); proceeding with available order set.",
-                    )
-
-        if t_s3 is not None:
-            t_s3.join(max(0.0, join_deadline - time.monotonic()))
-            s3_ms = float(s3_box.get("ms", 0.0) or 0.0)
-            if isinstance(s3_box["list"], list):
-                s3_cnt = len(s3_box["list"])
-                raw_batches.append(s3_box["list"])
-                step3_ok = True
-            elif not s3_box["type_err"]:
-                self.last_coverage_lookup_failed = True
-                self.last_cancel_sweep_incomplete = True
-                s3_reason = (
-                    "2.2s timeout"
-                    if t_s3.is_alive()
-                    else (
-                        str(s3_box["err"])
-                        if s3_box["err"] is not None
-                        else f"HTTP {s3_box['code']}"
-                    )
-                )
-                if not step1_ok and not step2_ok:
-                    if s3_box["code"] is not None and last_http_err is None:
-                        last_http_err = s3_box["code"]
-                    log_event(
-                        "ERROR",
-                        f"Schwab get_orders_for_account (58d AWAITING_STOP_CONDITION) failed during cancel: {s3_reason}",
-                    )
-                else:
-                    log_event(
-                        "WARN",
-                        f"Schwab 58d AWAITING_STOP_CONDITION GTC stop sweep incomplete ({s3_reason}); proceeding with available order set.",
-                    )
-
-        wall_ms = (time.monotonic() - t_wall0) * 1000.0
-        if (
-            s1_ms >= 250.0
-            or s2_ms >= 250.0
-            or s3_ms >= 250.0
-            or (s1_cnt + s2_cnt + s3_cnt) >= 200
-        ):
-            memo_sfx = (
-                f"[memo_hot,rechecked={memo_rechecked_cnt}]"
-                if used_memo_hot
-                else (f"[memo_cold:{memo_miss_reason}]" if memo_miss_reason else "")
-            )
-            s3_perf = (
-                f" | 58d_STOP={s3_cnt} row(s) in {s3_ms:.0f}ms"
-                if t_s3 is not None and not s3_box["type_err"]
-                else ""
-            )
-            log_event(
-                "PERF",
-                f"Schwab cancel order-query breakdown: 120h={s1_cnt} row(s) in {s1_ms:.0f}ms{memo_sfx} | "
-                f"58d_WORKING={s2_cnt} row(s) in {s2_ms:.0f}ms{s3_perf} | wall={wall_ms:.0f}ms.",
-            )
-        max_cap_seen = max(s1_cnt, s2_cnt, s3_cnt)
-        if max_cap_seen >= SCHWAB_ORDERS_DEFAULT_MAX_RESULTS:
-            self.last_coverage_lookup_failed = True
-            self.last_cancel_sweep_incomplete = True
-            log_event(
-                "WARN",
-                f"Schwab order query hit {max_cap_seen}-row cap during cancel "
-                f"(120h={s1_cnt}, 58d_WORKING={s2_cnt}, 58d_STOP={s3_cnt}) — failing closed against silent truncation!",
-            )
-
-        if not step1_ok and not step2_ok and not step3_ok:
-            if last_http_err is not None:
-                log_event(
-                    "ERROR",
-                    f"Failed to query working orders: HTTP {last_http_err}",
-                )
-            return False
 
         active_statuses = {
             "WORKING",
@@ -21068,14 +21341,6 @@ class SchwabAdapter:
                     if has_repl:
                         _collect_cancel_candidates(repl_children, oco_gid)
 
-        for batch in raw_batches:
-            _collect_cancel_candidates(batch, None)
-
-        cancelled_any = False
-        preserved_any = False
-        attempted_any = False
-        cancelled_oco_groups = set()
-
         def _collect_active_schwab_leaf_legs(ord_node, _seen=None):
             if not isinstance(ord_node, dict):
                 return []
@@ -21103,32 +21368,27 @@ class SchwabAdapter:
                             )
             return out_legs
 
-        for order, oco_gid in candidates:
-            status = str(order.get("status") or "").upper()
-            if status not in active_statuses:
-                continue
-            order_id = order.get("orderId")
-            masked_oid = _mask_last4(order_id)
-            legs = [
-                lg
-                for lg in (order.get("orderLegCollection") or [])
-                if isinstance(lg, dict)
-            ]
-            if legs and all(
-                is_position_ignored(
-                    (lg.get("instrument") or {}).get("symbol", ""),
-                    is_opt=(
-                        str(
-                            (lg.get("instrument") or {}).get(
-                                "assetType", ""
-                            )
-                        ).upper()
-                        == "OPTION"
-                    ),
-                )
-                or (
-                    not _manual_flatten_in_flight
-                    and is_launch_grace_position(
+        cancelled_any = False
+        preserved_any = False
+        attempted_any = False
+        cancelled_oco_groups = set()
+        last_cancel_ok_mono = 0.0
+
+        def _cancel_new_candidates_from(start_idx):
+            nonlocal cancelled_any, preserved_any, attempted_any, last_cancel_ok_mono
+            for order, oco_gid in candidates[start_idx:]:
+                status = str(order.get("status") or "").upper()
+                if status not in active_statuses:
+                    continue
+                order_id = order.get("orderId")
+                masked_oid = _mask_last4(order_id)
+                legs = [
+                    lg
+                    for lg in (order.get("orderLegCollection") or [])
+                    if isinstance(lg, dict)
+                ]
+                if legs and all(
+                    is_position_ignored(
                         (lg.get("instrument") or {}).get("symbol", ""),
                         is_opt=(
                             str(
@@ -21139,198 +21399,370 @@ class SchwabAdapter:
                             == "OPTION"
                         ),
                     )
-                )
-                for lg in legs
-            ):
-                leg_syms = [
-                    (lg.get("instrument") or {}).get("symbol", "")
-                    for lg in legs
-                ]
-                log_event(
-                    "FLATTEN",
-                    f"Skipping working order {masked_oid} on ignored pre-existing ticker(s): {leg_syms}",
-                )
-                continue
-
-            if not cancel_options:
-                active_leaf_legs = _collect_active_schwab_leaf_legs(order)
-                all_opt_closing = bool(active_leaf_legs) and all(
-                    str(
-                        (lg.get("instrument") or {}).get(
-                            "assetType", ""
+                    or (
+                        not _manual_flatten_in_flight
+                        and is_launch_grace_position(
+                            (lg.get("instrument") or {}).get("symbol", ""),
+                            is_opt=(
+                                str(
+                                    (lg.get("instrument") or {}).get(
+                                        "assetType", ""
+                                    )
+                                ).upper()
+                                == "OPTION"
+                            ),
                         )
-                    ).upper()
-                    == "OPTION"
-                    and str(lg.get("instruction") or "").upper()
-                    in ("SELL_TO_CLOSE", "BUY_TO_CLOSE")
-                    for lg in active_leaf_legs
-                )
-                if all_opt_closing:
-                    preserved_any = True
+                    )
+                    for lg in legs
+                ):
+                    leg_syms = [
+                        (lg.get("instrument") or {}).get("symbol", "")
+                        for lg in legs
+                    ]
                     log_event(
                         "FLATTEN",
-                        f"Preserving protective/closing option order {masked_oid} ({status}) — "
-                        f"Options Auto-Flatten not active for this sweep.",
+                        f"Skipping working order {masked_oid} on ignored pre-existing ticker(s): {leg_syms}",
                     )
                     continue
 
-            order_type = str(order.get("orderType") or "").upper()
-            single_leg = legs[0] if len(legs) == 1 else None
-            leg_sym = (
-                str(
-                    (single_leg.get("instrument") or {}).get(
-                        "symbol", ""
+                if not cancel_options:
+                    active_leaf_legs = _collect_active_schwab_leaf_legs(order)
+                    all_opt_closing = bool(active_leaf_legs) and all(
+                        str(
+                            (lg.get("instrument") or {}).get(
+                                "assetType", ""
+                            )
+                        ).upper()
+                        == "OPTION"
+                        and str(lg.get("instruction") or "").upper()
+                        in ("SELL_TO_CLOSE", "BUY_TO_CLOSE")
+                        for lg in active_leaf_legs
                     )
-                ).strip()
-                if single_leg
-                else ""
-            )
-            leg_instr = (
-                str(single_leg.get("instruction") or "").upper()
-                if single_leg
-                else ""
-            )
-            try:
-                rem_q = float(
-                    order.get("remainingQuantity")
-                    or (single_leg or {}).get("quantity")
-                    or order.get("quantity")
-                    or 0.0
-                )
-            except Exception:
-                rem_q = 0.0
-
-            is_closing_dir = False
-            if leg_sym and leg_sym in preserve_map:
-                open_q = float(preserve_map[leg_sym])
-                if open_q > 0 and leg_instr in (
-                    "SELL",
-                    "SELL_TO_CLOSE",
-                ):
-                    is_closing_dir = True
-                elif open_q < 0 and leg_instr in (
-                    "BUY",
-                    "BUY_TO_COVER",
-                    "BUY_TO_CLOSE",
-                ):
-                    is_closing_dir = True
-
-            eff_q = (
-                rem_q
-                if rem_q > 0
-                else (
-                    abs(float(preserve_map[leg_sym]))
-                    if (leg_sym and leg_sym in preserve_map)
-                    else 0.0
-                )
-            )
-
-            if (
-                is_closing_dir
-                and is_market_hours()
-                and order_type == "MARKET"
-                and eff_q > 0
-                and (
-                    self.last_preserved_close_qty.get(leg_sym, 0.0) + eff_q
-                ) <= (abs(float(preserve_map[leg_sym])) + 1e-6)
-            ):
-                self.last_preserved_close_qty[leg_sym] = (
-                    self.last_preserved_close_qty.get(leg_sym, 0.0)
-                    + eff_q
-                )
-                preserved_any = True
-                log_event(
-                    "FLATTEN",
-                    f"Preserving working Schwab RTH Market close order {masked_oid} "
-                    f"({leg_instr} {eff_q:g} {leg_sym}, {status}) — "
-                    f"keeping halt/auction queue priority.",
-                )
-                continue
-
-            attempted_any = True
-            log_event(
-                "FLATTEN",
-                f"Canceling Schwab order ID: {masked_oid} ({status})"
-            )
-            cancel_ok = False
-            c_code = None
-            try:
-                c_resp = cl.cancel_order(order_id, acct_id)
-                c_code = getattr(c_resp, "status_code", None)
-                log_event(
-                    "FLATTEN",
-                    f"Cancel response {masked_oid}: HTTP {c_code}"
-                )
-                if c_code in (200, 201, 202, 204):
-                    cancelled_any = True
-                    cancel_ok = True
-                    if oco_gid:
-                        cancelled_oco_groups.add(oco_gid)
-                elif c_code in (400, 404, 409, 422):
-                    get_ord_fn = getattr(cl, "get_order", None)
-                    in_cancelled_grp = bool(
-                        oco_gid and oco_gid in cancelled_oco_groups
-                    )
-                    cascade_confirmed = False
-                    if callable(get_ord_fn) and (in_cancelled_grp or cancelled_any):
-                        try:
-                            g_resp = get_ord_fn(order_id, acct_id)
-                            if getattr(g_resp, "status_code", None) == 200:
-                                g_st = str(
-                                    (g_resp.json() or {}).get("status") or ""
-                                ).upper()
-                                cascade_confirmed = g_st in (
-                                    terminal_cascade_statuses
-                                    if in_cancelled_grp
-                                    else {
-                                        "CANCELED",
-                                        "CANCELLED",
-                                        "EXPIRED",
-                                        "REJECTED",
-                                    }
-                                )
-                        except Exception:
-                            cascade_confirmed = False
-                    elif in_cancelled_grp:
-                        cascade_confirmed = True
-                    if cascade_confirmed:
-                        cancel_ok = True
+                    if all_opt_closing:
+                        preserved_any = True
                         log_event(
                             "FLATTEN",
-                            f"Schwab order {masked_oid} already cascade-canceled via OCO sibling.",
+                            f"Preserving protective/closing option order {masked_oid} ({status}) — "
+                            f"Options Auto-Flatten not active for this sweep.",
                         )
-                if not cancel_ok:
-                    log_event(
-                        "WARN",
-                        f"Schwab cancel_order {masked_oid} returned non-2xx (HTTP {c_code}, status={status}); "
-                        f"order may still be working or already filled.",
-                    )
-            except Exception as ce:
-                log_event(
-                    "ERROR",
-                    f"Schwab cancel_order {masked_oid} exception: {ce}",
-                )
-            if not cancel_ok:
-                for lg in legs:
-                    s_nm = str(
-                        (lg.get("instrument") or {}).get(
+                        continue
+
+                order_type = str(order.get("orderType") or "").upper()
+                single_leg = legs[0] if len(legs) == 1 else None
+                leg_sym = (
+                    str(
+                        (single_leg.get("instrument") or {}).get(
                             "symbol", ""
                         )
                     ).strip()
-                    if s_nm:
-                        self.last_cancel_failed_syms.add(s_nm)
-                if is_closing_dir and leg_sym:
-                    eff_q = (
-                        rem_q
-                        if rem_q > 0
-                        else abs(float(preserve_map[leg_sym]))
+                    if single_leg
+                    else ""
+                )
+                leg_instr = (
+                    str(single_leg.get("instruction") or "").upper()
+                    if single_leg
+                    else ""
+                )
+                try:
+                    rem_q = float(
+                        order.get("remainingQuantity")
+                        or (single_leg or {}).get("quantity")
+                        or order.get("quantity")
+                        or 0.0
                     )
+                except Exception:
+                    rem_q = 0.0
+
+                is_closing_dir = False
+                if leg_sym and leg_sym in preserve_map:
+                    open_q = float(preserve_map[leg_sym])
+                    if open_q > 0 and leg_instr in (
+                        "SELL",
+                        "SELL_TO_CLOSE",
+                    ):
+                        is_closing_dir = True
+                    elif open_q < 0 and leg_instr in (
+                        "BUY",
+                        "BUY_TO_COVER",
+                        "BUY_TO_CLOSE",
+                    ):
+                        is_closing_dir = True
+
+                eff_q = (
+                    rem_q
+                    if rem_q > 0
+                    else (
+                        abs(float(preserve_map[leg_sym]))
+                        if (leg_sym and leg_sym in preserve_map)
+                        else 0.0
+                    )
+                )
+
+                if (
+                    is_closing_dir
+                    and is_market_hours()
+                    and order_type == "MARKET"
+                    and eff_q > 0
+                    and (
+                        self.last_preserved_close_qty.get(leg_sym, 0.0) + eff_q
+                    ) <= (abs(float(preserve_map[leg_sym])) + 1e-6)
+                ):
                     self.last_preserved_close_qty[leg_sym] = (
                         self.last_preserved_close_qty.get(leg_sym, 0.0)
                         + eff_q
                     )
+                    preserved_any = True
+                    log_event(
+                        "FLATTEN",
+                        f"Preserving working Schwab RTH Market close order {masked_oid} "
+                        f"({leg_instr} {eff_q:g} {leg_sym}, {status}) — "
+                        f"keeping halt/auction queue priority.",
+                    )
+                    continue
+
+                attempted_any = True
+                leg_desc_parts = []
+                for lg_d in legs[:2]:
+                    lg_inst = str(lg_d.get("instruction") or "").strip().upper()
+                    lg_sym_d = str(
+                        (lg_d.get("instrument") or {}).get("symbol") or ""
+                    ).strip()
+                    try:
+                        lg_q = float(lg_d.get("quantity") or 0.0)
+                        lg_q_str = (
+                            f"{lg_q:g}"
+                            if (math.isfinite(lg_q) and lg_q > 0.0)
+                            else ""
+                        )
+                    except (TypeError, ValueError):
+                        lg_q_str = ""
+                    piece = " ".join(
+                        p for p in (lg_inst, lg_q_str, lg_sym_d) if p
+                    )
+                    if piece:
+                        leg_desc_parts.append(piece)
+                if len(legs) > 2:
+                    leg_desc_parts.append(f"+{len(legs) - 2} leg(s)")
+                detail_items = [status]
+                if leg_desc_parts:
+                    detail_items.append("; ".join(leg_desc_parts))
+                if order_type:
+                    detail_items.append(order_type)
+                log_event(
+                    "FLATTEN",
+                    f"Canceling Schwab order ID: {masked_oid} ({', '.join(detail_items)})",
+                )
+                cancel_ok = False
+                c_code = None
+                try:
+                    self._note_schwab_api_call()
+                    c_resp = cl.cancel_order(order_id, acct_id)
+                    c_code = getattr(c_resp, "status_code", None)
+                    log_event(
+                        "FLATTEN",
+                        f"Cancel response {masked_oid}: HTTP {c_code}",
+                    )
+                    if c_code in (200, 201, 202, 204):
+                        cancelled_any = True
+                        cancel_ok = True
+                        last_cancel_ok_mono = time.monotonic()
+                        if oco_gid:
+                            cancelled_oco_groups.add(oco_gid)
+                    elif c_code in (400, 404, 409, 422):
+                        get_ord_fn = getattr(cl, "get_order", None)
+                        in_cancelled_grp = bool(
+                            oco_gid and oco_gid in cancelled_oco_groups
+                        )
+                        cascade_confirmed = False
+                        if callable(get_ord_fn) and (in_cancelled_grp or cancelled_any):
+                            try:
+                                self._note_schwab_api_call()
+                                g_resp = get_ord_fn(order_id, acct_id)
+                                if getattr(g_resp, "status_code", None) == 200:
+                                    g_st = str(
+                                        (g_resp.json() or {}).get("status") or ""
+                                    ).upper()
+                                    cascade_confirmed = g_st in (
+                                        terminal_cascade_statuses
+                                        if in_cancelled_grp
+                                        else {
+                                            "CANCELED",
+                                            "CANCELLED",
+                                            "EXPIRED",
+                                            "REJECTED",
+                                        }
+                                    )
+                            except Exception:
+                                cascade_confirmed = False
+                        elif in_cancelled_grp:
+                            cascade_confirmed = True
+                        if cascade_confirmed:
+                            cancel_ok = True
+                            log_event(
+                                "FLATTEN",
+                                f"Schwab order {masked_oid} already cascade-canceled via OCO sibling.",
+                            )
+                    if not cancel_ok:
+                        log_event(
+                            "WARN",
+                            f"Schwab cancel_order {masked_oid} returned non-2xx (HTTP {c_code}, status={status}); "
+                            f"order may still be working or already filled.",
+                        )
+                except Exception as ce:
+                    log_event(
+                        "ERROR",
+                        f"Schwab cancel_order {masked_oid} exception: {ce}",
+                    )
+                if not cancel_ok:
+                    for lg in legs:
+                        s_nm = str(
+                            (lg.get("instrument") or {}).get(
+                                "symbol", ""
+                            )
+                        ).strip()
+                        if s_nm:
+                            self.last_cancel_failed_syms.add(s_nm)
+                    if is_closing_dir and leg_sym:
+                        eff_q = (
+                            rem_q
+                            if rem_q > 0
+                            else abs(float(preserve_map[leg_sym]))
+                        )
+                        self.last_preserved_close_qty[leg_sym] = (
+                            self.last_preserved_close_qty.get(leg_sym, 0.0)
+                            + eff_q
+                        )
+
+        # Shared 2.2s monotonic join deadline anchored BEFORE early Step-1 cancels
+        # so Step-1 cancel HTTP calls overlap with concurrent 58d status sweeps.
+        join_deadline = time.monotonic() + 2.2
+        if step1_ok and raw_batches:
+            for s1_batch in raw_batches:
+                _collect_cancel_candidates(s1_batch, None)
+            if candidates:
+                _cancel_new_candidates_from(0)
+
+        late_batches = []
+        if t_s2 is not None:
+            t_s2.join(max(0.05, join_deadline - time.monotonic()))
+            s2_ms = float(s2_box.get("ms", 0.0) or 0.0)
+            if isinstance(s2_box["list"], list):
+                s2_cnt = len(s2_box["list"])
+                raw_batches.append(s2_box["list"])
+                late_batches.append(s2_box["list"])
+                step2_ok = True
+            elif not s2_box["type_err"]:
+                self.last_coverage_lookup_failed = True
+                self.last_cancel_sweep_incomplete = True
+                s2_reason = (
+                    "2.2s timeout"
+                    if t_s2.is_alive()
+                    else (
+                        str(s2_box["err"])
+                        if s2_box["err"] is not None
+                        else f"HTTP {s2_box['code']}"
+                    )
+                )
+                if not step1_ok:
+                    if s2_box["code"] is not None:
+                        last_http_err = s2_box["code"]
+                    log_event(
+                        "ERROR",
+                        f"Schwab get_orders_for_account (58d WORKING) failed during cancel: {s2_reason}",
+                    )
+                else:
+                    log_event(
+                        "WARN",
+                        f"Schwab 58d WORKING GTC order sweep incomplete ({s2_reason}); proceeding with available order set.",
+                    )
+
+        if t_s3 is not None:
+            t_s3.join(max(0.05, join_deadline - time.monotonic()))
+            s3_ms = float(s3_box.get("ms", 0.0) or 0.0)
+            if isinstance(s3_box["list"], list):
+                s3_cnt = len(s3_box["list"])
+                raw_batches.append(s3_box["list"])
+                late_batches.append(s3_box["list"])
+                step3_ok = True
+            elif not s3_box["type_err"]:
+                self.last_coverage_lookup_failed = True
+                self.last_cancel_sweep_incomplete = True
+                s3_reason = (
+                    "2.2s timeout"
+                    if t_s3.is_alive()
+                    else (
+                        str(s3_box["err"])
+                        if s3_box["err"] is not None
+                        else f"HTTP {s3_box['code']}"
+                    )
+                )
+                if not step1_ok and not step2_ok:
+                    if s3_box["code"] is not None and last_http_err is None:
+                        last_http_err = s3_box["code"]
+                    log_event(
+                        "ERROR",
+                        f"Schwab get_orders_for_account (58d AWAITING_STOP_CONDITION) failed during cancel: {s3_reason}",
+                    )
+                else:
+                    log_event(
+                        "WARN",
+                        f"Schwab 58d AWAITING_STOP_CONDITION GTC stop sweep incomplete ({s3_reason}); proceeding with available order set.",
+                    )
+
+        wall_ms = (time.monotonic() - t_wall0) * 1000.0
+        if (
+            s1_ms >= 250.0
+            or s2_ms >= 250.0
+            or s3_ms >= 250.0
+            or (s1_cnt + s2_cnt + s3_cnt) >= 200
+        ):
+            memo_sfx = (
+                f"[memo_hot,rechecked={memo_rechecked_cnt}]"
+                if used_memo_hot
+                else (f"[memo_cold:{memo_miss_reason}]" if memo_miss_reason else "")
+            )
+            s3_perf = (
+                f" | 58d_STOP={s3_cnt} row(s) in {s3_ms:.0f}ms"
+                if t_s3 is not None and not s3_box["type_err"]
+                else ""
+            )
+            log_event(
+                "PERF",
+                f"Schwab cancel order-query breakdown: 120h={s1_cnt} row(s) in {s1_ms:.0f}ms{memo_sfx} | "
+                f"58d_WORKING={s2_cnt} row(s) in {s2_ms:.0f}ms{s3_perf} | wall={wall_ms:.0f}ms.",
+            )
+        max_cap_seen = max(s1_cnt, s2_cnt, s3_cnt)
+        if max_cap_seen >= SCHWAB_ORDERS_DEFAULT_MAX_RESULTS:
+            self.last_coverage_lookup_failed = True
+            self.last_cancel_sweep_incomplete = True
+            log_event(
+                "WARN",
+                f"Schwab order query hit {max_cap_seen}-row cap during cancel "
+                f"(120h={s1_cnt}, 58d_WORKING={s2_cnt}, 58d_STOP={s3_cnt}) — failing closed against silent truncation!",
+            )
+
+        if not step1_ok and not step2_ok and not step3_ok:
+            if last_http_err is not None:
+                log_event(
+                    "ERROR",
+                    f"Failed to query working orders: HTTP {last_http_err}",
+                )
+            return False
+
+        prev_len = len(candidates)
+        for late_batch in late_batches:
+            _collect_cancel_candidates(late_batch, None)
+        if len(candidates) > prev_len:
+            _cancel_new_candidates_from(prev_len)
+
         if cancelled_any:
-            time.sleep(0.2)
+            settle_rem = (
+                max(0.0, 0.2 - (time.monotonic() - last_cancel_ok_mono))
+                if last_cancel_ok_mono > 0.0
+                else 0.2
+            )
+            if settle_rem > 0.0:
+                time.sleep(settle_rem)
         elif not preserved_any and not attempted_any:
             log_event("FLATTEN", "No working orders found to cancel.")
         return cancelled_any
@@ -21642,6 +22074,7 @@ class SchwabAdapter:
                             to_entered_datetime=s_to,
                             status=None,
                         )
+                        self._note_schwab_api_call()
                         r_slice = cl_before.session.get(
                             f"https://api.schwabapi.com/trader/v1/accounts/{acct_before}/orders",
                             params=q_params,
@@ -21778,6 +22211,7 @@ class SchwabAdapter:
                             merged_orders.append(item_o)
                 orders = merged_orders
             else:
+                self._note_schwab_api_call()
                 try:
                     resp = cl_before.get_orders_for_account(
                         acct_before,
@@ -22513,6 +22947,7 @@ class SchwabAdapter:
                 return None
             oid_arg = int(oid_s) if oid_s.isdigit() else oid_s
             try:
+                self._note_schwab_api_call()
                 resp = get_ord_fn(oid_arg, acct_s)
             except Exception as exc:
                 if _is_http_429(exc_v=exc):
@@ -22792,6 +23227,7 @@ class SchwabAdapter:
         except Exception:
             tx_types = None
         try:
+            self._note_schwab_api_call()
             if tx_types is not None:
                 resp = self.client.get_transactions(
                     self.account_id,
@@ -23008,6 +23444,7 @@ class SchwabAdapter:
                 _touch_data_loop_heartbeat()
         try:
             try:
+                self._note_schwab_api_call()
                 resp = self.client.get_account(
                     self.account_id, fields=self.client.Account.Fields.POSITIONS
                 )
@@ -23020,6 +23457,7 @@ class SchwabAdapter:
                         "SESSION",
                         "Schwab in-memory token refreshed from disk after token_invalid."
                     )
+                    self._note_schwab_api_call()
                     resp = self.client.get_account(
                         self.account_id,
                         fields=self.client.Account.Fields.POSITIONS
@@ -23177,6 +23615,7 @@ class SchwabAdapter:
                 _touch_data_loop_heartbeat()
         try:
             try:
+                self._note_schwab_api_call()
                 resp = self.client.get_account(
                     self.account_id, fields=self.client.Account.Fields.POSITIONS
                 )
@@ -23189,6 +23628,7 @@ class SchwabAdapter:
                         "SESSION",
                         "Schwab in-memory token refreshed from disk after token_invalid."
                     )
+                    self._note_schwab_api_call()
                     resp = self.client.get_account(
                         self.account_id,
                         fields=self.client.Account.Fields.POSITIONS
@@ -23411,6 +23851,7 @@ class SchwabAdapter:
                         f"{abs_q} {symbol}"
                     )
                     spec = option_buy_to_close_market(symbol, abs_q).build()
+                    self._note_schwab_api_call()
                     r = self.client.place_order(self.account_id, spec)
                     raw_oid = self._extract_schwab_order_id(r)
                     oid = _mask_last4(raw_oid)
@@ -23444,6 +23885,7 @@ class SchwabAdapter:
                         f"{abs_q} {symbol}"
                     )
                     spec = option_sell_to_close_market(symbol, abs_q).build()
+                    self._note_schwab_api_call()
                     r = self.client.place_order(self.account_id, spec)
                     raw_oid = self._extract_schwab_order_id(r)
                     oid = _mask_last4(raw_oid)
@@ -23525,6 +23967,7 @@ class SchwabAdapter:
         if not use_market:
             symbols = [sym for sym, _ in open_positions]
             try:
+                self._note_schwab_api_call()
                 q_resp = self.client.get_quotes(symbols)
                 if q_resp.status_code == 200:
                     quotes_data = q_resp.json()
@@ -23603,6 +24046,7 @@ class SchwabAdapter:
                             f"Submitting RTH DAY Market Sell: {order_qty:g} {symbol}"
                         )
                         spec = equity_sell_market(symbol, order_qty).build()
+                        self._note_schwab_api_call()
                         r = self.client.place_order(self.account_id, spec)
                         raw_oid = self._extract_schwab_order_id(r)
                         oid = _mask_last4(raw_oid)
@@ -23652,6 +24096,7 @@ class SchwabAdapter:
                         spec = equity_buy_to_cover_market(
                             symbol, order_qty
                         ).build()
+                        self._note_schwab_api_call()
                         r = self.client.place_order(self.account_id, spec)
                         raw_oid = self._extract_schwab_order_id(r)
                         oid = _mask_last4(raw_oid)
@@ -23724,6 +24169,7 @@ class SchwabAdapter:
                             .set_duration(Duration.DAY)
                             .build()
                         )
+                        self._note_schwab_api_call()
                         r = self.client.place_order(self.account_id, spec)
                         if r.status_code == 400:
                             spec_gtc = (
@@ -23734,6 +24180,7 @@ class SchwabAdapter:
                                 .set_duration(Duration.GOOD_TILL_CANCEL)
                                 .build()
                             )
+                            self._note_schwab_api_call()
                             r = self.client.place_order(
                                 self.account_id, spec_gtc
                             )
@@ -23796,6 +24243,7 @@ class SchwabAdapter:
                             .set_duration(Duration.DAY)
                             .build()
                         )
+                        self._note_schwab_api_call()
                         r = self.client.place_order(self.account_id, spec)
                         if r.status_code == 400:
                             spec_gtc = (
@@ -23806,6 +24254,7 @@ class SchwabAdapter:
                                 .set_duration(Duration.GOOD_TILL_CANCEL)
                                 .build()
                             )
+                            self._note_schwab_api_call()
                             r = self.client.place_order(
                                 self.account_id, spec_gtc
                             )
@@ -23890,7 +24339,9 @@ class SchwabAdapter:
     def fetch_account_data(self, pace_as_verify=False):
         """Returns (adj_eq, is_flat, open_pnl, pos_details, has_options)
         tracking BOTH Equities (1x) and Options (100x)."""
+        self._ensure_orders_cache_infra()
         self.last_snapshot_was_cached = False
+        self._last_fetch_split_ms = None
         if pace_as_verify:
             self._verify_active_until = max(
                 float(getattr(self, "_verify_active_until", 0.0) or 0.0),
@@ -23913,9 +24364,115 @@ class SchwabAdapter:
             return None, True, 0.0, {}, False
 
         try:
+            cl = self.client
+            known_syms = []
+            seen_known = set()
+            prev_raw_map = self._last_raw_pos_details.get(start_acct_id)
+            if isinstance(prev_raw_map, dict):
+                for d_prev in prev_raw_map.values():
+                    if not isinstance(d_prev, dict):
+                        continue
+                    a_type_k = str(d_prev.get("asset_type") or "").strip().upper()
+                    if a_type_k not in (
+                        "EQUITY",
+                        "COLLECTIVE_INVESTMENT",
+                        "ETF",
+                        "OPTION",
+                    ):
+                        continue
+                    inst_sub_k = (
+                        str(d_prev.get("inst_subtype") or "").strip().upper()
+                    )
+                    if inst_sub_k in ("MUTUAL_FUND", "MONEY_MARKET"):
+                        continue
+                    try:
+                        qty_k = float(d_prev.get("qty", 0.0) or 0.0)
+                    except (TypeError, ValueError):
+                        continue
+                    if (not math.isfinite(qty_k)) or abs(qty_k) <= 1e-9:
+                        continue
+                    sym_k = str(
+                        d_prev.get("raw_symbol") or d_prev.get("symbol") or ""
+                    ).strip()
+                    if not sym_k:
+                        continue
+                    if a_type_k != "OPTION" and is_uncloseable_fractional_qty(
+                        start_acct_id, sym_k, qty_k
+                    ):
+                        continue
+                    if sym_k not in seen_known:
+                        seen_known.add(sym_k)
+                        known_syms.append(sym_k)
+
+            q_thread = None
+            q_box = None
+            q_requested_syms = []
+            if (
+                cl is not None
+                and known_syms
+                and callable(getattr(cl, "get_quotes", None))
+            ):
+                sess = getattr(cl, "session", None)
+                tok = getattr(sess, "token", None)
+                if not isinstance(tok, dict) or not tok:
+                    tok = getattr(
+                        getattr(cl, "token_metadata", None), "token", None
+                    )
+                raw_lw_obj = getattr(sess, "leeway", 300)
+                if raw_lw_obj is None or isinstance(raw_lw_obj, bool):
+                    raw_lw = 300.0
+                else:
+                    try:
+                        raw_lw = float(raw_lw_obj)
+                        if not math.isfinite(raw_lw):
+                            raw_lw = 300.0
+                    except (TypeError, ValueError):
+                        raw_lw = 300.0
+                refresh_guard_leeway = max(30.0, raw_lw + 5.0)
+                oauth_near_expiry = _is_oauth_token_expired(
+                    tok, leeway_sec=refresh_guard_leeway
+                )
+                if not oauth_near_expiry:
+                    can_prefetch = False
+                    with self._cache_lock:
+                        if not self._quote_prefetch_in_flight:
+                            self._quote_prefetch_in_flight = True
+                            can_prefetch = True
+                    if can_prefetch:
+                        q_requested_syms = list(known_syms)
+                        q_box = {"resp": None, "err": None, "ms": 0.0}
+
+                        def _q_prefetch_worker(
+                            _cl=cl, _syms=q_requested_syms, _box=q_box
+                        ):
+                            t_q0 = time.monotonic()
+                            try:
+                                self._note_schwab_api_call()
+                                _box["resp"] = _cl.get_quotes(_syms)
+                            except Exception as _qe:
+                                _box["err"] = _qe
+                            finally:
+                                _box["ms"] = (time.monotonic() - t_q0) * 1000.0
+                                with self._cache_lock:
+                                    self._quote_prefetch_in_flight = False
+
+                        q_thread = threading.Thread(
+                            target=_q_prefetch_worker, daemon=True
+                        )
+                        try:
+                            q_thread.start()
+                        except Exception:
+                            with self._cache_lock:
+                                self._quote_prefetch_in_flight = False
+                            q_thread = None
+                            q_box = None
+                            q_requested_syms = []
+
+            t_acct0 = time.monotonic()
             try:
-                resp = self.client.get_account(
-                    start_acct_id, fields=self.client.Account.Fields.POSITIONS
+                self._note_schwab_api_call()
+                resp = cl.get_account(
+                    start_acct_id, fields=cl.Account.Fields.POSITIONS
                 )
             except Exception as inner_e:
                 if (
@@ -23926,12 +24483,14 @@ class SchwabAdapter:
                         "SESSION",
                         "Schwab in-memory token refreshed from disk after token_invalid."
                     )
+                    self._note_schwab_api_call()
                     resp = self.client.get_account(
                         start_acct_id,
                         fields=self.client.Account.Fields.POSITIONS
                     )
                 else:
                     raise
+            acct_ms = (time.monotonic() - t_acct0) * 1000.0
             if self.account_id != start_acct_id or broker_reconfig_in_progress:
                 return None, True, 0.0, {}, False
             if resp.status_code == 200:
@@ -24013,6 +24572,7 @@ class SchwabAdapter:
                 now_snap_t = time.time()
 
                 if not open_assets:
+                    self._last_fetch_split_ms = (round(acct_ms, 1), 0.0)
                     if (
                         self.account_id != start_acct_id
                         or broker_reconfig_in_progress
@@ -24051,22 +24611,108 @@ class SchwabAdapter:
                             )
                     return flat_res
 
-                symbols = [
-                    p[0]["instrument"]["symbol"] for p in open_assets
-                ]
+                symbols = list(
+                    dict.fromkeys(
+                        p[0]["instrument"]["symbol"] for p in open_assets
+                    )
+                )
                 total_open_pnl = 0.0
                 total_live_mkt_val = 0.0
                 total_acct_mkt_val = 0.0
                 pos_details = {}
+                q_data = {}
+                quotes_ms = 0.0
 
-                try:
-                    q_resp = self.client.get_quotes(symbols)
-                    q_data = (
-                        q_resp.json() if q_resp.status_code == 200 else {}
-                    )
-                except Exception as qe:
-                    log_event("ERROR", f"Live quote fetch error: {qe}")
-                    q_data = {}
+                def _consume_quote_result(q_resp_obj, q_err_obj=None):
+                    hit_429 = False
+                    if q_err_obj is not None:
+                        if _is_http_429(exc_v=q_err_obj):
+                            hit_429 = True
+                            _, log_q429 = self._record_schwab_429_backoff(
+                                consume_log_slot=True
+                            )
+                            if log_q429:
+                                log_event(
+                                    "WARN",
+                                    "Schwab live quotes rate limit (HTTP 429) — backing off 2.5s.",
+                                )
+                        else:
+                            log_event(
+                                "ERROR",
+                                f"Live quote fetch error: {q_err_obj}",
+                            )
+                        return {}, hit_429
+                    if q_resp_obj is None:
+                        return {}, False
+                    q_code = getattr(q_resp_obj, "status_code", None)
+                    if q_code == 200:
+                        try:
+                            parsed = q_resp_obj.json()
+                            return (parsed if isinstance(parsed, dict) else {}), False
+                        except Exception as je:
+                            log_event("ERROR", f"Live quote fetch error: {je}")
+                            return {}, False
+                    if q_code == 429:
+                        hit_429 = True
+                        _, log_q429 = self._record_schwab_429_backoff(
+                            consume_log_slot=True
+                        )
+                        if log_q429:
+                            log_event(
+                                "WARN",
+                                "Schwab live quotes rate limit (HTTP 429) — backing off 2.5s.",
+                            )
+                        return {}, hit_429
+                    if self._should_log_schwab_quote_warn():
+                        log_event(
+                            "WARN",
+                            f"Schwab get_quotes returned HTTP {q_code}; falling back to account snapshot valuation.",
+                        )
+                    return {}, False
+
+                if q_thread is not None and self.client is cl:
+                    q_thread.join(timeout=4.5)
+                    if q_thread.is_alive():
+                        quotes_ms = 4500.0
+                        log_event(
+                            "ERROR",
+                            "Live quote fetch error: Schwab parallel get_quotes timed out after 4.5s",
+                        )
+                    else:
+                        quotes_ms = float(q_box.get("ms", 0.0) or 0.0)
+                        q_part, q_hit_429 = _consume_quote_result(
+                            q_box.get("resp"), q_box.get("err")
+                        )
+                        q_data.update(q_part)
+                        requested_set = set(q_requested_syms)
+                        missing_syms = [
+                            s for s in symbols if s not in requested_set
+                        ]
+                        if missing_syms and not q_hit_429:
+                            t_qm0 = time.monotonic()
+                            try:
+                                self._note_schwab_api_call()
+                                qm_resp = self.client.get_quotes(missing_syms)
+                                qm_part, _ = _consume_quote_result(qm_resp, None)
+                                q_data.update(qm_part)
+                            except Exception as qme:
+                                _consume_quote_result(None, qme)
+                            quotes_ms += (time.monotonic() - t_qm0) * 1000.0
+                else:
+                    t_qs0 = time.monotonic()
+                    try:
+                        self._note_schwab_api_call()
+                        q_resp = self.client.get_quotes(symbols)
+                        q_part, _ = _consume_quote_result(q_resp, None)
+                        q_data.update(q_part)
+                    except Exception as qe:
+                        _consume_quote_result(None, qe)
+                    quotes_ms = (time.monotonic() - t_qs0) * 1000.0
+
+                self._last_fetch_split_ms = (
+                    round(acct_ms, 1),
+                    round(quotes_ms, 1),
+                )
 
                 if (
                     self.account_id != start_acct_id
@@ -24074,8 +24720,13 @@ class SchwabAdapter:
                 ):
                     return None, True, 0.0, {}, False
 
+                eq_session_open = bool(is_any_equity_session_open(self.name))
+                opt_session_open = bool(eq_session_open and is_market_hours())
+
                 for pos, net_q, a_type in open_assets:
-                    sym = pos["instrument"]["symbol"]
+                    inst_o = pos.get("instrument") or {}
+                    sym = inst_o["symbol"]
+                    inst_sub_o = str(inst_o.get("type") or "").strip().upper()
                     is_opt = (a_type == "OPTION")
                     norm_a_type = "OPTION" if is_opt else "EQUITY"
                     mult = 100.0 if is_opt else 1.0
@@ -24084,7 +24735,12 @@ class SchwabAdapter:
                         if float(net_q).is_integer()
                         else round(float(net_q), 6)
                     )
-                    acct_mkt_val = float(pos.get("marketValue", 0.0))
+                    acct_mv_raw = _parse_explicit_finite_float(
+                        pos.get("marketValue")
+                    )
+                    acct_mkt_val = (
+                        acct_mv_raw if acct_mv_raw is not None else 0.0
+                    )
                     avg_price = float(
                         pos.get("averageLongPrice")
                         or pos.get("averageShortPrice")
@@ -24092,27 +24748,78 @@ class SchwabAdapter:
                         or 0.0
                     )
 
-                    quote_info = q_data.get(sym, {}).get("quote", {})
-                    if is_opt:
-                        live_price = (
-                            quote_info.get("mark")
-                            or quote_info.get("lastPrice")
-                            or quote_info.get("bidPrice")
-                        )
-                    else:
-                        live_price = sanitize_equity_live_price(
-                            raw_last=quote_info.get("lastPrice"),
-                            bid=quote_info.get("bidPrice"),
-                            ask=quote_info.get("askPrice"),
-                            mark=quote_info.get("mark"),
-                            net_qty=net_q
-                        )
-
+                    quote_info = (q_data.get(sym) or {}).get("quote") or {}
+                    q_bid = quote_info.get("bidPrice")
+                    q_ask = quote_info.get("askPrice")
                     acct_lp = (
                         abs(acct_mkt_val / (net_q * mult))
                         if net_q != 0 else avg_price
                     )
-                    if live_price is not None and float(live_price) > 0:
+                    acct_mv_explicit_zero = bool(
+                        "marketValue" in pos
+                        and acct_mv_raw is not None
+                        and abs(acct_lp) <= 1e-9
+                    )
+                    sec_st = str(
+                        quote_info.get("securityStatus")
+                        or quote_info.get("tradeStatus")
+                        or ""
+                    ).strip().upper()
+                    is_sym_halted = sec_st in (
+                        "HALTED",
+                        "HALT",
+                        "PAUSED",
+                        "SUSPENDED",
+                    )
+                    q_halted_or_closed = _is_quote_status_halted_or_closed(
+                        sec_st
+                    )
+                    if is_opt:
+                        q_bid_f = _parse_explicit_finite_float(q_bid)
+                        q_ask_f = _parse_explicit_finite_float(q_ask)
+                        q_mark_f = _parse_explicit_finite_float(
+                            quote_info.get("mark")
+                        )
+                        q_last_f = _parse_explicit_finite_float(
+                            quote_info.get("lastPrice")
+                        )
+                        zero_opt_book_ok = bool(
+                            q_bid_f is not None
+                            and q_ask_f is not None
+                            and q_bid_f == 0.0
+                            and q_ask_f == 0.0
+                            and acct_mv_explicit_zero
+                            and not q_halted_or_closed
+                        )
+                        if q_mark_f is not None and q_mark_f > 0.0:
+                            live_price = q_mark_f
+                        elif (
+                            q_mark_f is not None
+                            and q_mark_f == 0.0
+                            and zero_opt_book_ok
+                        ):
+                            live_price = 0.0
+                        elif q_last_f is not None and q_last_f > 0.0:
+                            live_price = q_last_f
+                        elif q_bid_f is not None and q_bid_f > 0.0:
+                            live_price = q_bid_f
+                        elif zero_opt_book_ok:
+                            live_price = 0.0
+                        else:
+                            live_price = None
+                    else:
+                        live_price = sanitize_equity_live_price(
+                            raw_last=quote_info.get("lastPrice"),
+                            bid=q_bid,
+                            ask=q_ask,
+                            mark=quote_info.get("mark"),
+                            net_qty=net_q
+                        )
+
+                    if live_price is not None and (
+                        float(live_price) > 0.0
+                        or (is_opt and float(live_price) == 0.0)
+                    ):
                         lp = round(float(live_price), 4)
                     else:
                         lp = round(float(acct_lp), 4)
@@ -24121,15 +24828,34 @@ class SchwabAdapter:
                     total_live_mkt_val += live_mkt_val
                     total_acct_mkt_val += acct_mkt_val
 
+                    qt_raw = quote_info.get("quoteTime")
+                    if qt_raw is None:
+                        qt_raw = quote_info.get("quoteTimeInLong")
+                    q_is_today = _is_quote_timestamp_today_et(qt_raw)
+
+                    far_lp, is_far_confirmed = compute_far_book_confirmed_price(
+                        lp=lp,
+                        bid=q_bid,
+                        ask=q_ask,
+                        acct_lp=acct_lp,
+                        net_qty=net_q,
+                        is_opt=is_opt,
+                        session_open=(
+                            opt_session_open if is_opt else eq_session_open
+                        ),
+                        halted_or_closed=q_halted_or_closed,
+                        quote_is_today=q_is_today,
+                    )
+
                     if is_opt:
-                        conf_lp = lp
+                        conf_lp = far_lp
                     else:
                         conf_lp = round(
                             float(
                                 compute_book_confirmed_price(
                                     lp=lp,
-                                    bid=quote_info.get("bidPrice"),
-                                    ask=quote_info.get("askPrice"),
+                                    bid=q_bid,
+                                    ask=q_ask,
                                     mark=quote_info.get("mark"),
                                     acct_lp=acct_lp,
                                     net_qty=net_q,
@@ -24146,20 +24872,13 @@ class SchwabAdapter:
                         (conf_lp - avg_price) * qty_val * mult
                         if avg_price > 0 else pos_open_pnl
                     )
+                    far_open_pnl = (
+                        (far_lp - avg_price) * qty_val * mult
+                        if avg_price > 0 else pos_open_pnl
+                    )
                     total_open_pnl += pos_open_pnl
                     tag = f"{sym} (OPT)" if is_opt else sym
-                    sec_st = str(
-                        quote_info.get("securityStatus")
-                        or quote_info.get("tradeStatus")
-                        or ""
-                    ).strip().upper()
-                    is_sym_halted = sec_st in (
-                        "HALTED",
-                        "HALT",
-                        "PAUSED",
-                        "SUSPENDED",
-                    )
-                    pos_details[tag] = {
+                    pos_entry = {
                         "symbol": sym,
                         "raw_symbol": sym,
                         "qty": qty_val,
@@ -24167,21 +24886,36 @@ class SchwabAdapter:
                         "last": lp,
                         "open_pnl": round(pos_open_pnl, 2),
                         "confirmed_open_pnl": round(conf_open_pnl, 2),
-                        "signed_mkt_val": round(
-                            float(qty_val) * float(avg_price) * mult
-                            + float(pos_open_pnl),
-                            2,
+                        "far_confirmed_open_pnl": round(far_open_pnl, 2),
+                        "book_far_confirmed": bool(
+                            is_far_confirmed and avg_price > 0.0
                         ),
+                        "signed_mkt_val": round(float(live_mkt_val), 6),
+                        "open_pnl_src": "computed",
                         "asset_type": norm_a_type,
+                        "inst_subtype": inst_sub_o,
                         "halted": is_sym_halted,
                         "non_standard_deliverable": (
-                            _is_non_standard_schwab_option_instrument(
-                                pos.get("instrument") or {}
-                            )
+                            _is_non_standard_schwab_option_instrument(inst_o)
                             if is_opt
                             else False
                         ),
                     }
+                    try:
+                        if q_bid is not None and not isinstance(q_bid, bool):
+                            bid_f = float(q_bid)
+                            if math.isfinite(bid_f) and bid_f > 0.0:
+                                pos_entry["bid"] = round(bid_f, 4)
+                    except (TypeError, ValueError):
+                        pass
+                    try:
+                        if q_ask is not None and not isinstance(q_ask, bool):
+                            ask_f = float(q_ask)
+                            if math.isfinite(ask_f) and ask_f > 0.0:
+                                pos_entry["ask"] = round(ask_f, 4)
+                    except (TypeError, ValueError):
+                        pass
+                    pos_details[tag] = pos_entry
 
                 has_cb_mkt_fields = any(
                     k in balances
@@ -28816,10 +29550,11 @@ class WebullAdapter:
             ):
                 if sort_diag_sfx:
                     self._wb_history_sort_diag_logged.add(acct_before)
+                px_dec_max = self._compute_wb_orders_px_dec_max(wb_raw_orders)
                 log_event(
                     "PERF",
                     f"Webull order_history fetched {len(wb_raw_orders)} order(s) in {dt_ms:.0f}ms "
-                    f"(pages={commit_pages_fetched}){sort_diag_sfx}.",
+                    f"(pages={commit_pages_fetched}, px_dec_max={px_dec_max}){sort_diag_sfx}.",
                 )
             now_c_wall = time.time()
             now_c_mono = time.monotonic()
@@ -29483,6 +30218,51 @@ class WebullAdapter:
         ):
             return None
         return tot_fee_out
+
+    @classmethod
+    def _compute_wb_orders_px_dec_max(cls, raw_orders):
+        """Computes privacy-safe max count of fractional digits after '.' across
+        raw non-empty positive filled price strings on fetched Webull orders
+        (including nested legs), returning 0 when none are present."""
+        px_keys = (
+            "avg_filled_price",
+            "filled_price",
+            "avg_price",
+            "average_price",
+            "deal_avg_price",
+        )
+        max_dec = 0
+        for o_item in (raw_orders or ()):
+            if not isinstance(o_item, dict):
+                continue
+            scan_dicts = [o_item]
+            legs_v = o_item.get("legs")
+            if isinstance(legs_v, list):
+                scan_dicts.extend(lg for lg in legs_v if isinstance(lg, dict))
+            for d_obj in scan_dicts:
+                for pk in px_keys:
+                    raw_v = d_obj.get(pk)
+                    if raw_v is None or isinstance(raw_v, bool):
+                        continue
+                    if isinstance(raw_v, str):
+                        s_v = raw_v.strip()
+                    elif isinstance(raw_v, (int, float)):
+                        if not math.isfinite(float(raw_v)):
+                            continue
+                        s_v = str(raw_v).strip()
+                    else:
+                        continue
+                    if not s_v:
+                        continue
+                    fv = _parse_explicit_finite_float(s_v)
+                    if fv is None or fv <= 0.0:
+                        continue
+                    m_dec = re.match(r"^[+-]?\d+\.(\d+)$", s_v)
+                    if m_dec:
+                        d_cnt = len(m_dec.group(1))
+                        if d_cnt > max_dec:
+                            max_dec = d_cnt
+        return max_dec
 
     @classmethod
     def _extract_wb_single_leg_fields(cls, o):
@@ -32309,6 +33089,7 @@ class WebullAdapter:
         open_opt_cache = []
         has_options = False
         raw_qty_avg_map = {}
+        raw_val_src_map = {}
 
         def _try_verify_balance_429_synthesis(reason="balance 429"):
             if (
@@ -32331,6 +33112,7 @@ class WebullAdapter:
                 or anc.get("unrounded_adj_eq") is None
                 or not raw_qty_avg_map
                 or raw_qty_avg_map != anc.get("qty_avg_map")
+                or raw_val_src_map != anc.get("val_src_map")
             ):
                 return None
             delta_mv = total_pos_mkt_val - float(anc.get("total_pos_mkt_val", 0.0))
@@ -32454,6 +33236,8 @@ class WebullAdapter:
                 p_json if isinstance(p_json, list)
                 else p_json.get("data", p_json.get("positions", []))
             )
+            wb_eq_sess_open = bool(is_any_equity_session_open(self.name))
+            wb_opt_sess_open = bool(wb_eq_sess_open and is_market_hours())
 
             for p in pos_list:
                 itype = str(
@@ -32505,91 +33289,92 @@ class WebullAdapter:
                         (opt_meta["display_sym"], qty, opt_meta)
                     )
                 mult = 100.0 if is_opt else 1.0
-
-                avg_price = float(
-                    p.get("cost_price")
-                    or p.get("avg_price")
-                    or p.get("average_price")
-                    or 0.0
-                )
-                raw_lp = float(
-                    p.get("last_price")
-                    or p.get("market_price")
-                    or avg_price
-                )
-                raw_mkt_val = float(
-                    p.get("market_value") or (qty * raw_lp * mult)
-                )
-                acct_lp = (
-                    abs(raw_mkt_val / (qty * mult))
-                    if qty != 0 else avg_price
-                )
-                if not is_opt:
-                    san_lp = sanitize_equity_live_price(
-                        raw_last=raw_lp,
-                        bid=p.get("bid_price") or p.get("bid"),
-                        ask=p.get("ask_price") or p.get("ask"),
-                        mark=p.get("market_price"),
-                        net_qty=qty
-                    )
-                    lp = float(san_lp) if san_lp is not None else raw_lp
-                    conf_lp = compute_book_confirmed_price(
-                        lp=lp,
-                        bid=p.get("bid_price") or p.get("bid"),
-                        ask=p.get("ask_price") or p.get("ask"),
-                        mark=p.get("market_price"),
-                        acct_lp=acct_lp,
-                        net_qty=qty
-                    )
-                    if sym and sym != "UNKNOWN":
-                        open_eq_cache.append((sym, qty, lp))
-                else:
-                    lp = raw_lp
-                    conf_lp = lp
-
                 qty_val = (
                     int(qty)
                     if float(qty).is_integer()
                     else round(float(qty), 6)
                 )
-                lp = round(float(lp), 4)
-                conf_lp = round(float(conf_lp), 4)
-                pos_mkt_val = qty_val * lp * mult
-                if abs(lp - raw_lp) > 0.0001:
-                    pos_open_pnl = (
-                        (lp - avg_price) * qty_val * mult
-                        if avg_price > 0 else 0.0
+                wb_legs = p.get("legs")
+                leg0 = (
+                    wb_legs[0]
+                    if (
+                        isinstance(wb_legs, list)
+                        and len(wb_legs) == 1
+                        and isinstance(wb_legs[0], dict)
                     )
-                else:
-                    if "unrealized_profit_loss" in p and p.get(
-                        "unrealized_profit_loss"
-                    ) is not None:
-                        pos_open_pnl = float(p["unrealized_profit_loss"])
-                    else:
-                        pos_open_pnl = (
-                            (lp - avg_price) * qty_val * mult
-                            if avg_price > 0 else 0.0
-                        )
-                conf_open_pnl = (
-                    (conf_lp - avg_price) * qty_val * mult
-                    if avg_price > 0 else pos_open_pnl
+                    else {}
                 )
-                total_raw_pos_mkt_val += raw_mkt_val
-                total_pos_mkt_val += pos_mkt_val
 
-                total_open_pnl += pos_open_pnl
-                tag = f"{sym} (OPT)" if is_opt else sym
-                if is_position_ignored(tag, is_opt=is_opt):
-                    ignored_raw_pos_mkt_val += raw_mkt_val
-                    ignored_gross_pos_mkt_val += abs(raw_mkt_val)
-                else:
-                    tracked_open_count += 1
-                    tracked_gross_pos_mkt_val += abs(raw_mkt_val)
-                raw_sym_val = (
-                    opt_meta.get("raw_symbol", sym)
-                    if opt_meta is not None
-                    else sym
+                avg_price = 0.0
+                for _avg_cand in (
+                    p.get("cost_price"),
+                    p.get("avg_price"),
+                    p.get("average_price"),
+                    leg0.get("cost_price"),
+                    leg0.get("avg_price"),
+                    leg0.get("average_price"),
+                ):
+                    _avg_f = _parse_explicit_finite_float(_avg_cand)
+                    if _avg_f is not None and _avg_f > 0.0:
+                        avg_price = _avg_f
+                        break
+
+                raw_mv_explicit = _parse_explicit_finite_float(
+                    p.get("market_value")
                 )
+                raw_upl_explicit = _parse_explicit_finite_float(
+                    p.get("unrealized_profit_loss")
+                )
+                if raw_mv_explicit is None:
+                    raw_mv_explicit = _parse_explicit_finite_float(
+                        leg0.get("market_value")
+                    )
+                elif abs(raw_mv_explicit) == 0.0 and leg0:
+                    leg0_mv = _parse_explicit_finite_float(
+                        leg0.get("market_value")
+                    )
+                    if leg0_mv is not None and abs(leg0_mv) > 0.0:
+                        raw_mv_explicit = leg0_mv
+                        if raw_upl_explicit is None or raw_upl_explicit == 0.0:
+                            leg0_upl = _parse_explicit_finite_float(
+                                leg0.get("unrealized_profit_loss")
+                            )
+                            if leg0_upl is not None:
+                                raw_upl_explicit = leg0_upl
+                if raw_upl_explicit is None:
+                    raw_upl_explicit = _parse_explicit_finite_float(
+                        leg0.get("unrealized_profit_loss")
+                    )
+                raw_mkt_px_explicit = _parse_explicit_finite_float(
+                    p.get("market_price")
+                )
+                if raw_mkt_px_explicit is None or raw_mkt_px_explicit <= 0.0:
+                    leg0_mpx = _parse_explicit_finite_float(
+                        leg0.get("market_price")
+                    )
+                    if leg0_mpx is not None and (
+                        leg0_mpx > 0.0 or raw_mkt_px_explicit is None
+                    ):
+                        raw_mkt_px_explicit = leg0_mpx
+
+                _wb_last_f = _parse_explicit_finite_float(p.get("last_price"))
+                if _wb_last_f is None or _wb_last_f <= 0.0:
+                    _wb_last_f = _parse_explicit_finite_float(
+                        leg0.get("last_price")
+                    )
+                raw_lp = (
+                    _wb_last_f
+                    if (_wb_last_f is not None and _wb_last_f > 0.0)
+                    else (
+                        raw_mkt_px_explicit
+                        if (
+                            raw_mkt_px_explicit is not None
+                            and raw_mkt_px_explicit > 0.0
+                        )
+                        else avg_price
+                    )
+                )
+
                 wb_st = str(
                     p.get("status")
                     or p.get("trade_status")
@@ -32604,7 +33389,188 @@ class WebullAdapter:
                     "SUSPENDED",
                     "SUSPEND",
                 )
-                pos_details[tag] = {
+                wb_halted_or_closed = _is_quote_status_halted_or_closed(wb_st)
+
+                use_opt_mv = False
+                if is_opt and raw_mv_explicit is not None:
+                    if abs(raw_mv_explicit) > 0.0:
+                        use_opt_mv = True
+                    elif (
+                        abs(raw_mv_explicit) == 0.0
+                        and not wb_halted_or_closed
+                        and raw_upl_explicit is not None
+                        and (raw_upl_explicit * float(qty_val)) < 0.0
+                        and avg_price > 0.0
+                        and abs(
+                            (0.0 - raw_upl_explicit)
+                            - (float(qty_val) * float(avg_price) * mult)
+                        )
+                        <= (0.01 * abs(float(qty_val)) * mult + 0.05)
+                    ):
+                        use_opt_mv = True
+
+                if raw_mv_explicit is not None and (
+                    abs(raw_mv_explicit) > 0.0 or use_opt_mv
+                ):
+                    raw_mkt_val = (
+                        0.0
+                        if abs(raw_mv_explicit) == 0.0
+                        else math.copysign(abs(raw_mv_explicit), float(qty))
+                    )
+                else:
+                    raw_mkt_val = float(qty) * raw_lp * mult
+
+                acct_lp = (
+                    abs(raw_mkt_val / (qty * mult))
+                    if qty != 0 else avg_price
+                )
+                wb_bid = p.get("bid_price") or p.get("bid")
+                wb_ask = p.get("ask_price") or p.get("ask")
+                wb_qt_raw = (
+                    p.get("quote_time")
+                    if p.get("quote_time") is not None
+                    else p.get("quoteTime")
+                )
+                wb_q_is_today = _is_quote_timestamp_today_et(wb_qt_raw)
+                if not is_opt:
+                    san_lp = sanitize_equity_live_price(
+                        raw_last=raw_lp,
+                        bid=wb_bid,
+                        ask=wb_ask,
+                        mark=p.get("market_price"),
+                        net_qty=qty
+                    )
+                    lp = float(san_lp) if san_lp is not None else raw_lp
+                    conf_lp = compute_book_confirmed_price(
+                        lp=lp,
+                        bid=wb_bid,
+                        ask=wb_ask,
+                        mark=p.get("market_price"),
+                        acct_lp=acct_lp,
+                        net_qty=qty
+                    )
+                    val_src = "eq_lp"
+                    if sym and sym != "UNKNOWN":
+                        open_eq_cache.append((sym, qty, lp))
+                else:
+                    if use_opt_mv:
+                        opt_lp_raw = (
+                            0.0
+                            if abs(raw_mv_explicit) == 0.0
+                            else (
+                                abs(raw_mv_explicit)
+                                / (abs(float(qty)) * mult)
+                            )
+                        )
+                        val_src = "mv"
+                    elif (
+                        raw_mkt_px_explicit is not None
+                        and raw_mkt_px_explicit > 0.0
+                    ):
+                        opt_lp_raw = raw_mkt_px_explicit
+                        val_src = "mkt_px"
+                    else:
+                        opt_lp_raw = raw_lp
+                        val_src = "last_px"
+                    lp = round(float(opt_lp_raw), 4)
+                    conf_lp = lp
+
+                wb_far_lp, wb_is_far_confirmed = compute_far_book_confirmed_price(
+                    lp=lp,
+                    bid=wb_bid,
+                    ask=wb_ask,
+                    acct_lp=acct_lp,
+                    net_qty=qty,
+                    is_opt=is_opt,
+                    session_open=(
+                        wb_opt_sess_open if is_opt else wb_eq_sess_open
+                    ),
+                    halted_or_closed=wb_halted_or_closed,
+                    quote_is_today=wb_q_is_today,
+                )
+                if is_opt:
+                    conf_lp = wb_far_lp
+
+                lp = round(float(lp), 4)
+                conf_lp = round(float(conf_lp), 4)
+                wb_far_lp = round(float(wb_far_lp), 4)
+                pos_mkt_val = float(qty_val) * float(lp) * mult
+                if is_opt:
+                    if use_opt_mv and raw_upl_explicit is not None:
+                        has_broker_upl = True
+                        pos_open_pnl = raw_upl_explicit
+                        open_pnl_src = (
+                            "broker"
+                            if abs(abs(pos_mkt_val) - abs(raw_mv_explicit))
+                            <= 0.02
+                            else "computed"
+                        )
+                    else:
+                        has_broker_upl = False
+                        pos_open_pnl = (
+                            (lp - avg_price) * qty_val * mult
+                            if avg_price > 0 else 0.0
+                        )
+                        open_pnl_src = "computed"
+                else:
+                    if (
+                        abs(lp - raw_lp) <= 0.0001
+                        and raw_upl_explicit is not None
+                    ):
+                        has_broker_upl = True
+                        pos_open_pnl = raw_upl_explicit
+                        if (
+                            raw_mv_explicit is not None
+                            and abs(abs(pos_mkt_val) - abs(raw_mv_explicit))
+                            <= 0.02
+                        ):
+                            open_pnl_src = "broker"
+                        else:
+                            open_pnl_src = "computed"
+                    else:
+                        has_broker_upl = False
+                        pos_open_pnl = (
+                            (lp - avg_price) * qty_val * mult
+                            if avg_price > 0 else 0.0
+                        )
+                        open_pnl_src = "computed"
+
+                if is_opt and has_broker_upl:
+                    conf_open_pnl = (
+                        pos_open_pnl
+                        + (conf_lp - lp) * float(qty_val) * mult
+                    )
+                    far_open_pnl = (
+                        pos_open_pnl
+                        + (wb_far_lp - lp) * float(qty_val) * mult
+                    )
+                else:
+                    conf_open_pnl = (
+                        (conf_lp - avg_price) * qty_val * mult
+                        if avg_price > 0 else pos_open_pnl
+                    )
+                    far_open_pnl = (
+                        (wb_far_lp - avg_price) * qty_val * mult
+                        if avg_price > 0 else pos_open_pnl
+                    )
+                total_raw_pos_mkt_val += raw_mkt_val
+                total_pos_mkt_val += pos_mkt_val
+
+                total_open_pnl += pos_open_pnl
+                tag = f"{sym} (OPT)" if is_opt else sym
+                raw_val_src_map[tag] = val_src
+                if is_position_ignored(tag, is_opt=is_opt):
+                    ignored_raw_pos_mkt_val += raw_mkt_val
+                    ignored_gross_pos_mkt_val += abs(raw_mkt_val)
+                else:
+                    tracked_open_count += 1
+                    tracked_gross_pos_mkt_val += abs(raw_mkt_val)
+                raw_sym_val = (
+                    opt_meta.get("raw_symbol", sym)
+                    if opt_meta is not None
+                    else sym
+                )
+                wb_pos_entry = {
                     "symbol": sym,
                     "raw_symbol": raw_sym_val,
                     "qty": qty_val,
@@ -32612,17 +33578,33 @@ class WebullAdapter:
                     "last": lp,
                     "open_pnl": round(pos_open_pnl, 2),
                     "confirmed_open_pnl": round(conf_open_pnl, 2),
-                    "signed_mkt_val": round(
-                        float(qty_val) * float(avg_price) * mult
-                        + float(pos_open_pnl),
-                        2,
+                    "far_confirmed_open_pnl": round(far_open_pnl, 2),
+                    "book_far_confirmed": bool(
+                        wb_is_far_confirmed and avg_price > 0.0
                     ),
+                    "signed_mkt_val": round(float(pos_mkt_val), 6),
+                    "open_pnl_src": open_pnl_src,
                     "asset_type": "OPTION" if is_opt else "EQUITY",
                     "halted": is_sym_halted,
                     "non_standard_deliverable": (
                         self._is_non_standard_wb_option(p) if is_opt else False
                     ),
                 }
+                try:
+                    if wb_bid is not None and not isinstance(wb_bid, bool):
+                        wb_bid_f = float(wb_bid)
+                        if math.isfinite(wb_bid_f) and wb_bid_f > 0.0:
+                            wb_pos_entry["bid"] = round(wb_bid_f, 4)
+                except (TypeError, ValueError):
+                    pass
+                try:
+                    if wb_ask is not None and not isinstance(wb_ask, bool):
+                        wb_ask_f = float(wb_ask)
+                        if math.isfinite(wb_ask_f) and wb_ask_f > 0.0:
+                            wb_pos_entry["ask"] = round(wb_ask_f, 4)
+                except (TypeError, ValueError):
+                    pass
+                pos_details[tag] = wb_pos_entry
 
             open_opt_cache.sort(
                 key=lambda item: (0 if item[1] < 0 else 1, str(item[0]))
@@ -33115,6 +34097,7 @@ class WebullAdapter:
                         "ts": now_good_ts,
                         "snap_gen": snap_gen_at_start,
                         "qty_avg_map": dict(raw_qty_avg_map),
+                        "val_src_map": dict(raw_val_src_map),
                         "unrounded_adj_eq": float(unrounded_adj_eq),
                         "unrounded_true_live_eq": float(true_live_eq),
                         "total_pos_mkt_val": float(total_pos_mkt_val),
@@ -45206,6 +46189,7 @@ def activate_commit_for_today(
             f"[DEMO] Rehearsed 'Commit Rulebook for Today' in Demo Sandbox ({today_s}) — "
             f"live broker sessions remain unlocked.",
         )
+        log_config_summary_dedup(config)
         return True
     config["committed_session_date"] = today_s
     config["committed_broker"] = b_up
@@ -45223,6 +46207,7 @@ def activate_commit_for_today(
         f"USER ACTIVATED 'COMMIT RULEBOOK FOR TODAY' (until Midnight ET on {today_s}) — "
         f"all risk limits, enforcement toggles, broker/account switching, and baseline resets are now frozen.",
     )
+    log_config_summary_dedup(config)
     return True
 
 
@@ -49024,45 +50009,9 @@ def reconstruct_cold_intraday_session(ctx, cfg):
         )
     )
 
-    net_intraday_sum = 0.0
-    net_open_ov_sum = 0.0
-    for sym in all_syms:
-        if abs(overnight_rem_end.get(sym, 0.0)) <= 1e-6:
-            t_fills = tracked_fills_by_sym.get(sym) or []
-            if t_fills or sym in tracked_pos_details:
-                mv_now_sym = _extract_signed_pos_mkt_val(
-                    tracked_pos_details.get(sym)
-                )
-                cf_sym = sum(
-                    (
-                        (+1.0 if f["side"] == "SELL" else -1.0)
-                        * float(f["total_filled_qty"])
-                        * float(f["price"])
-                        * float(f["multiplier"])
-                    )
-                    - float(f["alloc_fee"])
-                    for f in t_fills
-                )
-                net_intraday_sum += cf_sym + mv_now_sym
-        else:
-            if (not ignore_prepos) and sym in tracked_pos_details:
-                net_open_ov_sum += float(
-                    tracked_pos_details[sym].get("open_pnl", 0.0) or 0.0
-                )
-
-    tracked_net_pnl_today = _round_cents(net_intraday_sum + net_open_ov_sum)
-    start_eq = _round_cents(current_adj_eq - tracked_net_pnl_today)
-    if start_eq <= 0.0:
-        return _unverified("non_positive_start_eq", f"start_equity={start_eq}")
-
-    last_flat_eq = (
-        _round_cents(current_adj_eq)
-        if is_flat_now
-        else _round_cents(current_adj_eq - tracked_broker_open_pnl)
-    )
-    recon_realized_today = _round_cents(last_flat_eq - start_eq)
-
     # Weighted-average round-trip walk across all tracked intraday fills
+    # (executed ahead of start_eq finalization so open-basis truncation
+    # cross-check can compare `c_ledger` against broker open basis)
     flat_tracked_fills = []
     for t_list in tracked_fills_by_sym.values():
         flat_tracked_fills.extend(t_list)
@@ -49208,6 +50157,74 @@ def reconstruct_cold_intraday_session(ctx, cfg):
             "end_qty_mismatch",
             f"ledger={end_ledger_qty_map} vs live={tracked_intraday_live_qty_map}",
         )
+
+    net_intraday_sum = 0.0
+    net_open_ov_sum = 0.0
+    basis_delta_applied = 0.0
+    basis_delta_skipped = []
+    for sym in all_syms:
+        if abs(overnight_rem_end.get(sym, 0.0)) <= 1e-6:
+            t_fills = tracked_fills_by_sym.get(sym) or []
+            if t_fills or sym in tracked_pos_details:
+                mv_now_sym = _extract_signed_pos_mkt_val(
+                    tracked_pos_details.get(sym)
+                )
+                cf_sym = sum(
+                    (
+                        (+1.0 if f["side"] == "SELL" else -1.0)
+                        * float(f["total_filled_qty"])
+                        * float(f["price"])
+                        * float(f["multiplier"])
+                    )
+                    - float(f["alloc_fee"])
+                    for f in t_fills
+                )
+                if (
+                    sym in tracked_pos_details
+                    and sym in c_ledger
+                    and tracked_pos_details[sym].get("open_pnl_src") == "broker"
+                ):
+                    opnl_now_sym = float(
+                        tracked_pos_details[sym].get("open_pnl", 0.0) or 0.0
+                    )
+                    basis_pos = mv_now_sym - opnl_now_sym
+                    basis_ord = (
+                        float(c_ledger[sym]["qty"])
+                        * float(c_ledger[sym]["avg"])
+                        * float(c_ledger[sym]["mult"])
+                    )
+                    raw_bdelta = basis_ord - basis_pos
+                    trunc_cap = (
+                        0.01
+                        * abs(float(c_ledger[sym]["qty"]))
+                        * float(c_ledger[sym]["mult"])
+                        + 0.05
+                    )
+                    if 0.005 <= abs(raw_bdelta) <= trunc_cap:
+                        cf_sym += raw_bdelta
+                        basis_delta_applied += raw_bdelta
+                    elif abs(raw_bdelta) > trunc_cap:
+                        basis_delta_skipped.append(
+                            (sym, round(raw_bdelta, 2), round(trunc_cap, 2))
+                        )
+                net_intraday_sum += cf_sym + mv_now_sym
+        else:
+            if (not ignore_prepos) and sym in tracked_pos_details:
+                net_open_ov_sum += float(
+                    tracked_pos_details[sym].get("open_pnl", 0.0) or 0.0
+                )
+
+    tracked_net_pnl_today = _round_cents(net_intraday_sum + net_open_ov_sum)
+    start_eq = _round_cents(current_adj_eq - tracked_net_pnl_today)
+    if start_eq <= 0.0:
+        return _unverified("non_positive_start_eq", f"start_equity={start_eq}")
+
+    last_flat_eq = (
+        _round_cents(current_adj_eq)
+        if is_flat_now
+        else _round_cents(current_adj_eq - tracked_broker_open_pnl)
+    )
+    recon_realized_today = _round_cents(last_flat_eq - start_eq)
 
     # Spread-safe parent_order_id grouping for W/L and TiltStop scoring
     grouped_buckets = {}
@@ -49407,6 +50424,8 @@ def reconstruct_cold_intraday_session(ctx, cfg):
         "anchor_cash_flow": round(intraday_cf, 2),
         "preseed_roq": preseed_roq,
         "init_liq_residual": init_liq_residual,
+        "basis_delta_applied": _round_cents(basis_delta_applied),
+        "basis_delta_skipped": list(basis_delta_skipped),
     }
 
 
@@ -55030,13 +56049,16 @@ def _compute_poll_sleep_s(
     snap_was_cached=False,
     rate_limit_until=0.0,
     now_wall=None,
+    pacing_floor_s=0.0,
 ):
     """Computes single-shot poll sleep duration for `data_loop()`.
     Uses fixed-cadence subtraction (`max(0.5, poll_sec - iter_elapsed_s)`)
     ONLY on healthy, non-cached Schwab polls with `poll_sec >= 2.0` so real
     cadence tracks the configured interval without crowding Schwab's 120/min
     ceiling (`Poll=1`) or Webull's rate limits, while errors, cached snapshots,
-    and 429 holds strictly preserve legacy full post-completion sleep."""
+    and 429 holds strictly preserve legacy full post-completion sleep.
+    Optional `pacing_floor_s` stretches background poll sleep when rolling
+    60s Schwab REST traffic nears the 120/min limit."""
     try:
         target_s = max(0.0, float(poll_sec))
     except Exception:
@@ -55049,6 +56071,12 @@ def _compute_poll_sleep_s(
         rl_until_f = float(rate_limit_until or 0.0)
     except Exception:
         rl_until_f = 0.0
+    try:
+        p_floor_s = max(0.0, float(pacing_floor_s or 0.0))
+        if not math.isfinite(p_floor_s):
+            p_floor_s = 0.0
+    except Exception:
+        p_floor_s = 0.0
     cur_w = time.time() if now_wall is None else float(now_wall)
     rl_rem = rl_until_f - cur_w if rl_until_f > 0.0 else 0.0
 
@@ -55063,6 +56091,8 @@ def _compute_poll_sleep_s(
         rem_s = max(0.5, target_s - elapsed_s)
     else:
         rem_s = target_s
+    if p_floor_s > 0.0:
+        rem_s = max(rem_s, p_floor_s)
     if rl_rem > 0.0:
         rem_s = max(rem_s, min(5.0, rl_rem + 0.05))
     return rem_s
@@ -55459,6 +56489,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
         poll_iter_t0 = time.monotonic()
         was_poll_1_launch = bool(first_poll_of_launch)
         acct_fetch_ms = 0.0
+        poll_fetch_split_ms = None
         if isinstance(_pending_done_today_push, dict):
             try:
                 if bool(_pending_done_today_push.get("worker_done", False)):
@@ -55535,6 +56566,9 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         poll_ad.fetch_account_data()
                     )
                     acct_fetch_ms = (time.monotonic() - t_acct0) * 1000.0
+                    poll_fetch_split_ms = getattr(
+                        poll_ad, "_last_fetch_split_ms", None
+                    )
                     snap_was_cached = bool(
                         getattr(poll_ad, "last_snapshot_was_cached", False)
                     )
@@ -57059,18 +58093,83 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         and pending_halt_breach is None
                         and eq_v <= active_warn_floor_now
                     )
-                    bk_f = bool(
-                        f_cand and not flat_v and conf_eq_v <= active_floor_now
-                    )
-                    bk_o = bool(
-                        o_cand and not flat_v and eff_ng_conf_opnl <= -open_max
-                    )
-                    bk_w = bool(
-                        w_cand
-                        and not flat_v
-                        and active_warn_floor_now is not None
-                        and conf_eq_v <= active_warn_floor_now
-                    )
+                    active_legs = [
+                        d for d in pos_map.values() if isinstance(d, dict)
+                    ]
+                    active_option_legs = [
+                        d for d in active_legs if d.get("asset_type") == "OPTION"
+                    ]
+                    if has_options or active_option_legs:
+                        all_legs_far_book_confirmed = bool(
+                            active_option_legs
+                        ) and all(
+                            bool(d.get("book_far_confirmed", False))
+                            for d in active_legs
+                        )
+                        ng_far_opnl = round(
+                            sum(
+                                float(
+                                    d.get(
+                                        "far_confirmed_open_pnl",
+                                        d.get("open_pnl", 0.0),
+                                    )
+                                    or 0.0
+                                )
+                                for k_p, d in pos_map.items()
+                                if k_p not in _launch_grace_syms
+                                and isinstance(d, dict)
+                            ),
+                            2,
+                        )
+                        eff_ng_far_opnl = _round_cents(
+                            ng_far_opnl + wv_cand_loss
+                        )
+                        tot_far_opnl = round(
+                            sum(
+                                float(
+                                    d.get(
+                                        "far_confirmed_open_pnl",
+                                        d.get("open_pnl", 0.0),
+                                    )
+                                    or 0.0
+                                )
+                                for d in active_legs
+                            ),
+                            2,
+                        )
+                        far_eq_v = round(eq_v + (tot_far_opnl - tot_opnl), 2)
+                        bk_f = bool(
+                            f_cand
+                            and not flat_v
+                            and all_legs_far_book_confirmed
+                            and far_eq_v <= active_floor_now
+                        )
+                        bk_o = bool(
+                            o_cand
+                            and not flat_v
+                            and all_legs_far_book_confirmed
+                            and eff_ng_far_opnl <= -open_max
+                        )
+                        bk_w = bool(
+                            w_cand
+                            and not flat_v
+                            and all_legs_far_book_confirmed
+                            and active_warn_floor_now is not None
+                            and far_eq_v <= active_warn_floor_now
+                        )
+                    else:
+                        bk_f = bool(
+                            f_cand and not flat_v and conf_eq_v <= active_floor_now
+                        )
+                        bk_o = bool(
+                            o_cand and not flat_v and eff_ng_conf_opnl <= -open_max
+                        )
+                        bk_w = bool(
+                            w_cand
+                            and not flat_v
+                            and active_warn_floor_now is not None
+                            and conf_eq_v <= active_warn_floor_now
+                        )
                     return f_cand, o_cand, w_cand, bk_f, bk_o, bk_w
 
                 (
@@ -57146,6 +58245,20 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     qty_just_changed = snap1_qty_map != {
                         k: v.get("qty") for k, v in prev_pos_snapshot.items()
                     }
+                    prev_split_sfx = ""
+                    if (
+                        isinstance(poll_fetch_split_ms, (tuple, list))
+                        and len(poll_fetch_split_ms) == 2
+                    ):
+                        try:
+                            _a_sp = float(poll_fetch_split_ms[0])
+                            _q_sp = float(poll_fetch_split_ms[1])
+                            if math.isfinite(_a_sp) and math.isfinite(_q_sp):
+                                prev_split_sfx = (
+                                    f", acct={_a_sp:.0f}ms/quotes={_q_sp:.0f}ms"
+                                )
+                        except (TypeError, ValueError):
+                            prev_split_sfx = ""
                     prev_poll_sfx = ""
                     if (
                         _prev_poll_diag["epoch"] == poll_epoch
@@ -57156,12 +58269,62 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             f", PrevPoll(Open={format_dollar(_prev_poll_diag['open'])}, "
                             f"Net={format_dollar(_prev_poll_diag['net'])}, "
                             f"dt={max(0.0, time.time() - _prev_poll_diag['ts']):.1f}s, "
-                            f"fetch={acct_fetch_ms:.0f}ms)"
+                            f"fetch={acct_fetch_ms:.0f}ms{prev_split_sfx})"
+                        )
+                    opt_book_parts = []
+                    for _d_ob in pos_details.values():
+                        if (
+                            not isinstance(_d_ob, dict)
+                            or _d_ob.get("asset_type") != "OPTION"
+                        ):
+                            continue
+                        _b_ob = _d_ob.get("bid")
+                        _a_ob = _d_ob.get("ask")
+                        try:
+                            _bf_ob = (
+                                float(_b_ob)
+                                if (_b_ob is not None and not isinstance(_b_ob, bool))
+                                else None
+                            )
+                            _af_ob = (
+                                float(_a_ob)
+                                if (_a_ob is not None and not isinstance(_a_ob, bool))
+                                else None
+                            )
+                        except (TypeError, ValueError):
+                            _bf_ob = _af_ob = None
+                        if (
+                            _bf_ob is not None
+                            and _af_ob is not None
+                            and math.isfinite(_bf_ob)
+                            and math.isfinite(_af_ob)
+                            and _bf_ob > 0.0
+                            and _af_ob > 0.0
+                        ):
+                            _sym_ob = str(
+                                _d_ob.get("symbol")
+                                or _d_ob.get("raw_symbol")
+                                or ""
+                            ).strip()
+                            if _sym_ob:
+                                opt_book_parts.append(
+                                    f"{_sym_ob}=${_bf_ob:.2f}x${_af_ob:.2f}"
+                                )
+                    opt_book_sfx = ""
+                    if opt_book_parts:
+                        _shown_ob = opt_book_parts[:4]
+                        _extra_ob = (
+                            f", +{len(opt_book_parts) - 4} more"
+                            if len(opt_book_parts) > 4
+                            else ""
+                        )
+                        opt_book_sfx = (
+                            f", OptBook({'; '.join(_shown_ob)}{_extra_ob})"
                         )
                     spike_ctx = (
                         f"Realized={format_dollar(realized_pnl)}, "
                         f"Open={format_dollar(open_pnl)}, "
-                        f"Net={format_dollar(net_pnl)}{prev_poll_sfx}"
+                        f"Net={format_dollar(net_pnl)}{opt_book_sfx}{prev_poll_sfx}"
                     )
                     need_f = bool(floor_breach_cand and not carry_f)
                     need_o = bool(open_breach_cand and not carry_o)
@@ -57181,7 +58344,6 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         )
                         and not is_flat
                         and not qty_just_changed
-                        and not has_options
                     ):
                         if need_f or need_o:
                             log_event(
@@ -57349,7 +58511,6 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                     ((esc_floor and bk2_f) or (esc_open and bk2_o))
                                     and not is_flat
                                     and not qty_chg_p2
-                                    and not has_options
                                 ):
                                     log_event(
                                         "GUARDRAIL",
@@ -57539,8 +58700,9 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                                 log_event(
                                                     "GUARDRAIL",
                                                     f"Open PnL Stop candidate closed flat during escalated "
-                                                    f"{wick_delay_s2:g}s/{pass2_elapsed_s:.2f}s re-verify check "
-                                                    f"(Initial: {spike_ctx} -> Escalated: {v_ctx} -> Flat: {v2_ctx}); "
+                                                    f"re-verify check (Pass1: {wick_delay_s:g}s/{pass1_elapsed_s:.2f}s, "
+                                                    f"Pass2: {wick_delay_s2:g}s/{pass2_elapsed_s:.2f}s | "
+                                                    f"Initial: {spike_ctx} -> Escalated: {v_ctx} -> Flat: {v2_ctx}); "
                                                     f"evaluating closed-trade stop rules.",
                                                 )
                                             else:
@@ -57552,16 +58714,19 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                                 log_event(
                                                     "GUARDRAIL",
                                                     f"Filtered transient single-order wick on escalated breach "
-                                                    f"(Initial: {spike_ctx} -> Escalated: {v_ctx} -> "
+                                                    f"(Pass1: {wick_delay_s:g}s/{pass1_elapsed_s:.2f}s, "
+                                                    f"Pass2: {wick_delay_s2:g}s/{pass2_elapsed_s:.2f}s | "
+                                                    f"Initial: {spike_ctx} -> Escalated: {v_ctx} -> "
                                                     f"Re-verified {wick_delay_s2:g}s/{pass2_elapsed_s:.2f}s later: "
                                                     f"{v2_ctx}). {wick_no_op2}",
                                                 )
                                         else:
                                             log_event(
                                                 "GUARDRAIL",
-                                                f"Escalated breach confirmed after "
-                                                f"{wick_delay_s2:g}s/{pass2_elapsed_s:.2f}s anti-wick check "
-                                                f"(Initial: {spike_ctx} -> Escalated: {v_ctx} -> "
+                                                f"Escalated breach confirmed after anti-wick check "
+                                                f"(Pass1: {wick_delay_s:g}s/{pass1_elapsed_s:.2f}s, "
+                                                f"Pass2: {wick_delay_s2:g}s/{pass2_elapsed_s:.2f}s | "
+                                                f"Initial: {spike_ctx} -> Escalated: {v_ctx} -> "
                                                 f"Verified: {v2_ctx}).",
                                             )
                             else:
@@ -57819,11 +58984,25 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                 lockdown_fired_this_poll = True
                             _urgent_breach_push_fired_this_poll = True
                             _commit_act_seeds(act)
+                            _pp_split_sfx = ""
+                            if (
+                                isinstance(poll_fetch_split_ms, (tuple, list))
+                                and len(poll_fetch_split_ms) == 2
+                            ):
+                                try:
+                                    _a_s1 = float(poll_fetch_split_ms[0])
+                                    _q_s1 = float(poll_fetch_split_ms[1])
+                                    if math.isfinite(_a_s1) and math.isfinite(_q_s1):
+                                        _pp_split_sfx = (
+                                            f", acct={_a_s1:.0f}ms/quotes={_q_s1:.0f}ms"
+                                        )
+                                except (TypeError, ValueError):
+                                    _pp_split_sfx = ""
                             pp_sfx = (
                                 f", PrevPoll(Open={format_dollar(_prev_poll_diag['open'])}, "
                                 f"Net={format_dollar(_prev_poll_diag['net'])}, "
                                 f"dt={max(0.0, time.time() - _prev_poll_diag['ts']):.1f}s, "
-                                f"fetch={acct_fetch_ms:.0f}ms)"
+                                f"fetch={acct_fetch_ms:.0f}ms{_pp_split_sfx})"
                                 if (
                                     _prev_poll_diag["epoch"] == poll_epoch
                                     and _prev_poll_diag["ts"] > 0.0
@@ -57850,11 +59029,25 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     elif act_type == "OPEN_PNL_FLATTEN":
                         if pending_halt_breach is None:
                             _commit_act_seeds(act)
+                            _pp_split_sfx2 = ""
+                            if (
+                                isinstance(poll_fetch_split_ms, (tuple, list))
+                                and len(poll_fetch_split_ms) == 2
+                            ):
+                                try:
+                                    _a_s2 = float(poll_fetch_split_ms[0])
+                                    _q_s2 = float(poll_fetch_split_ms[1])
+                                    if math.isfinite(_a_s2) and math.isfinite(_q_s2):
+                                        _pp_split_sfx2 = (
+                                            f", acct={_a_s2:.0f}ms/quotes={_q_s2:.0f}ms"
+                                        )
+                                except (TypeError, ValueError):
+                                    _pp_split_sfx2 = ""
                             pp_sfx = (
                                 f", PrevPoll(Open={format_dollar(_prev_poll_diag['open'])}, "
                                 f"Net={format_dollar(_prev_poll_diag['net'])}, "
                                 f"dt={max(0.0, time.time() - _prev_poll_diag['ts']):.1f}s, "
-                                f"fetch={acct_fetch_ms:.0f}ms)"
+                                f"fetch={acct_fetch_ms:.0f}ms{_pp_split_sfx2})"
                                 if (
                                     _prev_poll_diag["epoch"] == poll_epoch
                                     and _prev_poll_diag["ts"] > 0.0
@@ -57910,11 +59103,25 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     elif act_type == "OPEN_LOSS_COOLDOWN":
                         if not cooldown_active and pending_halt_breach is None:
                             _commit_act_seeds(act)
+                            _pp_split_sfx3 = ""
+                            if (
+                                isinstance(poll_fetch_split_ms, (tuple, list))
+                                and len(poll_fetch_split_ms) == 2
+                            ):
+                                try:
+                                    _a_s3 = float(poll_fetch_split_ms[0])
+                                    _q_s3 = float(poll_fetch_split_ms[1])
+                                    if math.isfinite(_a_s3) and math.isfinite(_q_s3):
+                                        _pp_split_sfx3 = (
+                                            f", acct={_a_s3:.0f}ms/quotes={_q_s3:.0f}ms"
+                                        )
+                                except (TypeError, ValueError):
+                                    _pp_split_sfx3 = ""
                             pp_sfx = (
                                 f", PrevPoll(Open={format_dollar(_prev_poll_diag['open'])}, "
                                 f"Net={format_dollar(_prev_poll_diag['net'])}, "
                                 f"dt={max(0.0, time.time() - _prev_poll_diag['ts']):.1f}s, "
-                                f"fetch={acct_fetch_ms:.0f}ms)"
+                                f"fetch={acct_fetch_ms:.0f}ms{_pp_split_sfx3})"
                                 if (
                                     _prev_poll_diag["epoch"] == poll_epoch
                                     and _prev_poll_diag["ts"] > 0.0
@@ -58632,6 +59839,14 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                 )
 
         iter_elapsed_s = max(0.0, time.monotonic() - poll_iter_t0)
+        _poll_pacing_floor_s = (
+            float(poll_ad.get_poll_pacing_floor_s() or 0.0)
+            if (
+                poll_ad is not None
+                and callable(getattr(poll_ad, "get_poll_pacing_floor_s", None))
+            )
+            else 0.0
+        )
         rem_sleep = _compute_poll_sleep_s(
             poll_sec=poll_sec,
             iter_elapsed_s=iter_elapsed_s,
@@ -58639,6 +59854,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
             fresh_healthy_poll=fresh_healthy_poll,
             snap_was_cached=snap_was_cached,
             rate_limit_until=_get_poll_rate_limit_until(poll_ad),
+            pacing_floor_s=_poll_pacing_floor_s,
         )
         sleep_deadline = time.monotonic() + rem_sleep
         rem_budget = rem_sleep
@@ -63462,6 +64678,21 @@ def show_preflight_window(
             if ignored_positions
             else ""
         )
+        bd_val = float(recon.get("basis_delta_applied", 0.0) or 0.0)
+        bd_note = (
+            f" | BasisDelta={format_dollar(bd_val)}"
+            if abs(bd_val) >= 0.01
+            else ""
+        )
+        for sk_sym, sk_delta, sk_cap in (
+            recon.get("basis_delta_skipped") or []
+        ):
+            log_event(
+                "WARN",
+                f"[COLD_RECON] Skipped open-basis truncation adjustment on "
+                f"{sk_sym} (delta={format_dollar(sk_delta)} exceeds "
+                f"cap=${abs(float(sk_cap)):,.2f}).",
+            )
         log_event(
             "SESSION",
             f"[COLD_RECON] Reconstructed {b_nm} intraday session from {recon['fill_count']} fill(s): "
@@ -63469,7 +64700,7 @@ def show_preflight_window(
             f"DayNet={format_dollar(recon['tracked_net_pnl_today'])} | "
             f"RulebookHWM={format_dollar(max_equity - start_equity)} | "
             f"{format_trades_wl_inline(win_trades, loss_trades)}"
-            f"{_format_session_acct_suffix(b_nm, a_id)}{ig_note_c}{ov_note}{res_note}",
+            f"{_format_session_acct_suffix(b_nm, a_id)}{ig_note_c}{ov_note}{res_note}{bd_note}",
         )
         _refresh_ignored_positions_pill()
         _render_card3_telemetry_live(force=True)
@@ -70057,20 +71288,6 @@ def show_preflight_window(
                 )
             )
         )
-        _auto_share_guard["suppress"] = True
-        try:
-            restored_auto_share = bool(
-                src.get(
-                    "auto_share_sanitized_logs",
-                    DEFAULT_CONFIG["auto_share_sanitized_logs"],
-                )
-                and config.get("auto_share_sanitized_logs", False)
-            )
-            if bool(var_auto_share_logs.get()) != restored_auto_share:
-                var_auto_share_logs.set(restored_auto_share)
-            config["auto_share_sanitized_logs"] = restored_auto_share
-        finally:
-            _auto_share_guard["suppress"] = False
         rebuild_logs_dropdown()
         _prefs_trace_state["suppress_user_toggle"] = True
         try:
@@ -70278,7 +71495,6 @@ def show_preflight_window(
                 "confirm_quit_on_pacing": bool(
                     var_confirm_quit_on_pacing.get()
                 ),
-                "auto_share_sanitized_logs": bool(var_auto_share_logs.get()),
                 "show_debug_console": bool(var_debug_console.get()),
                 "mute_all_audio": bool(var_mute_all_audio.get()),
                 "alarm_volume_pct": _clamp_alarm_volume_pct(
@@ -70478,6 +71694,7 @@ def show_preflight_window(
                 f"Saved HUD/Audio/System settings {lk_reason_str} "
                 f"(Enforcement & Rulebook Cards 1, 2, 4, 5 stayed locked).",
             )
+            log_config_summary_dedup(new_cfg)
             hud_refresh_failed = False
             try:
                 consecutive_loop_exceptions = 0
@@ -72010,7 +73227,7 @@ def show_preflight_window(
                     _active_weekly_clear_ctx["keys"] = prev_clr_sl
             if bool(new_cfg.get("enable_lockout_sting", False)):
                 ensure_lockout_sting_clips_async()
-            log_event("CONFIG", format_config_summary(new_cfg))
+            log_config_summary_dedup(new_cfg)
             hud_refresh_failed_norm = False
             try:
                 consecutive_loop_exceptions = 0
@@ -78066,67 +79283,223 @@ def show_preflight_window(
         if not _prompt_commit_today_confirm_dialog(already_committed=False):
             return
         if not is_only_in_trade_locked():
+            staged_commit_updates = {}
             try:
-                config["alarms_only_mode"] = bool(var_alarms_only.get())
-                config["enable_open_flatten"] = bool(var_open_flat.get())
+                staged_commit_updates["alarms_only_mode"] = bool(
+                    var_alarms_only.get()
+                )
+                staged_commit_updates["enable_open_flatten"] = bool(
+                    var_open_flat.get()
+                )
                 if not is_tilt_streak_tamper_locked():
-                    config["enable_consec_loss_cooldown"] = bool(var_tilt_cd.get())
-                    config["consec_loss_count"] = max(
-                        2, int(round(abs(float(var_tilt_count.get()))))
+                    staged_commit_updates["enable_consec_loss_cooldown"] = bool(
+                        var_tilt_cd.get()
                     )
-                    config["consec_loss_window_mins"] = max(
-                        0.5, abs(float(var_tilt_window.get()))
+                    staged_commit_updates["consec_loss_count"] = max(
+                        2,
+                        int(
+                            round(
+                                abs(
+                                    _parse_finite_commit_float(
+                                        var_tilt_count.get(),
+                                        "consec_loss_count",
+                                    )
+                                )
+                            )
+                        ),
                     )
-                    config["enable_open_cooldown"] = bool(var_open_cd.get())
-                    config["open_cooldown_mins"] = max(
-                        0.1, abs(float(var_cd_mins.get()))
+                    staged_commit_updates["consec_loss_window_mins"] = max(
+                        0.5,
+                        abs(
+                            _parse_finite_commit_float(
+                                var_tilt_window.get(),
+                                "consec_loss_window_mins",
+                            )
+                        ),
+                    )
+                    staged_commit_updates["enable_open_cooldown"] = bool(
+                        var_open_cd.get()
+                    )
+                    staged_commit_updates["open_cooldown_mins"] = max(
+                        0.1,
+                        abs(
+                            _parse_finite_commit_float(
+                                var_cd_mins.get(), "open_cooldown_mins"
+                            )
+                        ),
                     )
                 _, _, cm_tw_s, cm_tw_e = normalize_trading_window_pair(
                     var_tw_start.get(), var_tw_end.get()
                 )
-                config["enable_trading_window"] = bool(var_tw_enable.get())
-                config["trading_window_start"] = cm_tw_s
-                config["trading_window_end"] = cm_tw_e
-                config["trading_window_flatten_at_end"] = bool(
+                staged_commit_updates["enable_trading_window"] = bool(
+                    var_tw_enable.get()
+                )
+                staged_commit_updates["trading_window_start"] = cm_tw_s
+                staged_commit_updates["trading_window_end"] = cm_tw_e
+                staged_commit_updates["trading_window_flatten_at_end"] = bool(
                     var_tw_flat_end.get()
                 )
-                config["enable_max_trades_per_day"] = bool(var_mt_enable.get())
-                config["max_trades_per_day"] = _clamp_max_trades_per_day(
-                    var_mt_max.get()
+                staged_commit_updates["enable_max_trades_per_day"] = bool(
+                    var_mt_enable.get()
                 )
-                config["enable_auto_flatten"] = bool(var_flatten.get())
-                config["enable_flatten_options"] = bool(var_flatten_options.get())
-                config["enable_kill_tos"] = bool(var_kill_tos.get())
-                config["enable_kill_webull"] = bool(var_kill_wb.get())
-                config["enable_lock_os"] = bool(var_lock_os.get())
-                config["daily_lock_mins"] = max(
-                    0.0, abs(float(var_daily_lock_mins.get()))
+                staged_commit_updates["max_trades_per_day"] = (
+                    _clamp_max_trades_per_day(var_mt_max.get())
                 )
-                config["reset_at_925"] = bool(var_reset925.get())
-                config["ignore_preexisting_positions"] = bool(
+                staged_commit_updates["enable_auto_flatten"] = bool(
+                    var_flatten.get()
+                )
+                staged_commit_updates["enable_flatten_options"] = bool(
+                    var_flatten_options.get()
+                )
+                staged_commit_updates["enable_kill_tos"] = bool(
+                    var_kill_tos.get()
+                )
+                staged_commit_updates["enable_kill_webull"] = bool(
+                    var_kill_wb.get()
+                )
+                staged_commit_updates["enable_lock_os"] = bool(
+                    var_lock_os.get()
+                )
+                staged_commit_updates["daily_lock_mins"] = max(
+                    0.0,
+                    abs(
+                        _parse_finite_commit_float(
+                            var_daily_lock_mins.get(), "daily_lock_mins"
+                        )
+                    ),
+                )
+                staged_commit_updates["enable_weekly_loss_limit"] = bool(
+                    var_weekly_enable.get()
+                )
+                staged_commit_updates["weekly_loss_mode"] = (
+                    _normalize_weekly_loss_mode(var_weekly_mode.get())
+                )
+                staged_commit_updates["enable_weekly_warn"] = bool(
+                    var_weekly_warn_on.get()
+                )
+                staged_commit_updates["reset_at_925"] = bool(
+                    var_reset925.get()
+                )
+                staged_commit_updates["ignore_preexisting_positions"] = bool(
                     var_ignore_preexisting.get()
                 )
-                config["confirm_quit_during_lockout"] = (
+                staged_commit_updates["confirm_quit_during_lockout"] = (
                     True
                     if _is_quit_confirm_tamper_locked()
                     else bool(var_confirm_quit_lockout.get())
                 )
-                config["confirm_quit_on_pacing"] = bool(
+                staged_commit_updates["confirm_quit_on_pacing"] = bool(
                     var_confirm_quit_on_pacing.get()
                 )
-                config["enable_pm_warn_1"] = bool(var_pm_w1_on.get())
-                config["enable_pm_warn_2"] = bool(var_pm_w2_on.get())
-                config["enable_pm_lock"] = bool(var_pm_lock_on.get())
-                config["enable_t1_warn_1"] = bool(var_t1_w1_on.get())
-                config["enable_t1_warn_2"] = bool(var_t1_w2_on.get())
-                config["enable_t2"] = bool(var_t2_on.get())
-                config["enable_t3"] = bool(var_t3_on.get())
-                config["enable_t4"] = bool(var_t4_on.get())
+                staged_commit_updates["enable_pm_warn_1"] = bool(
+                    var_pm_w1_on.get()
+                )
+                staged_commit_updates["enable_pm_warn_2"] = bool(
+                    var_pm_w2_on.get()
+                )
+                staged_commit_updates["enable_pm_lock"] = bool(
+                    var_pm_lock_on.get()
+                )
+                staged_commit_updates["enable_t1_warn_1"] = bool(
+                    var_t1_w1_on.get()
+                )
+                staged_commit_updates["enable_t1_warn_2"] = bool(
+                    var_t1_w2_on.get()
+                )
+                staged_commit_updates["enable_t2"] = bool(var_t2_on.get())
+                staged_commit_updates["enable_t3"] = bool(var_t3_on.get())
+                staged_commit_updates["enable_t4"] = bool(var_t4_on.get())
                 for k in dollar_keys:
-                    raw_v = float(dollar_vars[k].get())
-                    config[k] = raw_v if k in SIGNED_DOLLAR_KEYS else abs(raw_v)
-            except Exception:
-                pass
+                    raw_v = _parse_finite_commit_float(dollar_vars[k].get(), k)
+                    staged_commit_updates[k] = (
+                        raw_v if k in SIGNED_DOLLAR_KEYS else abs(raw_v)
+                    )
+                if is_tilt_streak_tamper_locked():
+                    staged_commit_updates["consec_loss_min_dollars"] = abs(
+                        float(config.get("consec_loss_min_dollars", 25.0))
+                    )
+                    staged_commit_updates["consec_win_reset_dollars"] = abs(
+                        float(config.get("consec_win_reset_dollars", 10.0))
+                    )
+            except ValueError as commit_val_err:
+                hide_all_tooltips()
+                messagebox.showerror(
+                    "Invalid Rulebook Value",
+                    f"Could not commit today's rulebook — please fix the invalid numeric value:\n\n{commit_val_err}",
+                    parent=pf,
+                )
+                return
+            if staged_commit_updates.get("enable_weekly_loss_limit", False):
+                if (
+                    float(
+                        staged_commit_updates.get("weekly_max_loss", 0.0) or 0.0
+                    )
+                    <= 0.0
+                ):
+                    hide_all_tooltips()
+                    messagebox.showerror(
+                        "Invalid Weekly Max Loss",
+                        "Weekly Max Loss ($) must be greater than $0 when Weekly Loss Limit is enabled.",
+                        parent=pf,
+                    )
+                    return
+                if staged_commit_updates.get("enable_weekly_warn", False):
+                    wk_cm_m = float(staged_commit_updates["weekly_max_loss"])
+                    wk_cm_w = float(
+                        staged_commit_updates.get("weekly_warn_loss", 0.0)
+                        or 0.0
+                    )
+                    if wk_cm_m <= 1.0 or wk_cm_w <= 0.0:
+                        staged_commit_updates["enable_weekly_warn"] = False
+                    elif wk_cm_w >= wk_cm_m:
+                        staged_commit_updates["weekly_warn_loss"] = round(
+                            max(1.0, wk_cm_m - 1.0), 2
+                        )
+            cm_broker = str(
+                var_broker.get() or config.get("active_broker", "SCHWAB")
+            ).upper()
+            cm_acct_id = str(getattr(active_adapter, "account_id", "") or "")
+            s_key_cm = get_session_key(cm_broker, cm_acct_id)
+            if s_key_cm and is_weekly_limit_committed(
+                cfg=config, s_key=s_key_cm
+            ):
+                tmp_wk_cfg = dict(config)
+                tmp_wk_cfg.update(staged_commit_updates)
+                wp_cm = resolve_effective_weekly_params(
+                    tmp_wk_cfg, s_key=s_key_cm
+                )
+                staged_commit_updates["enable_weekly_loss_limit"] = bool(
+                    wp_cm["enabled"]
+                )
+                staged_commit_updates["weekly_max_loss"] = float(
+                    wp_cm["max_loss"]
+                )
+                staged_commit_updates["weekly_loss_mode"] = str(wp_cm["mode"])
+                staged_commit_updates["enable_weekly_warn"] = bool(
+                    wp_cm["warn_enabled"]
+                )
+                staged_commit_updates["weekly_warn_loss"] = float(
+                    wp_cm["warn_loss"]
+                )
+                c_ao, c_af, c_kt, c_kw, c_lo, c_lm = (
+                    apply_commit_week_action_clamps(
+                        tmp_wk_cfg, s_key=s_key_cm
+                    )
+                )
+                staged_commit_updates["alarms_only_mode"] = bool(c_ao)
+                staged_commit_updates["enable_auto_flatten"] = bool(c_af)
+                if bool(
+                    (wp_cm.get("locked_actions") or {}).get(
+                        "flatten_options", False
+                    )
+                ) and is_options_waiver_verified(tmp_wk_cfg):
+                    staged_commit_updates["enable_flatten_options"] = True
+                staged_commit_updates["enable_kill_tos"] = bool(c_kt)
+                staged_commit_updates["enable_kill_webull"] = bool(c_kw)
+                staged_commit_updates["enable_lock_os"] = bool(c_lo)
+                staged_commit_updates["daily_lock_mins"] = float(c_lm)
+            config.update(staged_commit_updates)
+            save_config(config)
         activate_commit_for_today()
         _refresh_commit_today_pill()
         refresh_smart_dimming()
