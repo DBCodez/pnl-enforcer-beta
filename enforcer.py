@@ -5,7 +5,7 @@ Not financial advice; no guarantee of loss prevention; not affiliated with Schwa
 See LICENSE.txt for full terms, limitation of liability, and indemnification.
 """
 
-APP_VERSION = "0.9.113"
+APP_VERSION = "0.9.114"
 
 import os
 import io
@@ -45,6 +45,7 @@ import uuid
 import json
 import hashlib
 import ctypes
+import itertools
 import time
 import atexit
 import queue
@@ -4763,6 +4764,25 @@ DEFAULT_CONFIG = {
     "tts_voice": "Zira",
     "enable_upside_chime": True,
     "enable_lockout_sting": False,
+    "vw_consec_mode": "off",
+    "vw_consec_rem": 1,
+    "vw_consec_phrase": "",
+    "vw_pacing_mode": "off",
+    "vw_pacing_rem": 1,
+    "vw_pacing_win_mins": 5,
+    "vw_pacing_phrase": "",
+    "vw_open_mode": "off",
+    "vw_open_unit": "pct",
+    "vw_open_val": 75.0,
+    "vw_open_phrase": "",
+    "vw_daily_mode": "off",
+    "vw_daily_unit": "pct",
+    "vw_daily_val": 20.0,
+    "vw_daily_phrase": "",
+    "vw_weekly_mode": "off",
+    "vw_weekly_unit": "pct",
+    "vw_weekly_val": 20.0,
+    "vw_weekly_phrase": "",
     "hud_columns": [
         "realized_pnl",
         "open_pnl",
@@ -4883,6 +4903,274 @@ PROFILE_RULE_KEYS = (
     "t4_trigger",
     "t4_trail",
 )
+
+VERBAL_WARNING_MODES = ("off", "ping", "voice", "both")
+VERBAL_WARNING_UNITS = ("pct", "dollar")
+VERBAL_WARNING_CONFIG_KEYS = (
+    "vw_consec_mode",
+    "vw_consec_rem",
+    "vw_consec_phrase",
+    "vw_pacing_mode",
+    "vw_pacing_rem",
+    "vw_pacing_win_mins",
+    "vw_pacing_phrase",
+    "vw_open_mode",
+    "vw_open_unit",
+    "vw_open_val",
+    "vw_open_phrase",
+    "vw_daily_mode",
+    "vw_daily_unit",
+    "vw_daily_val",
+    "vw_daily_phrase",
+    "vw_weekly_mode",
+    "vw_weekly_unit",
+    "vw_weekly_val",
+    "vw_weekly_phrase",
+)
+
+
+def _norm_vw_mode(val, default="off"):
+    s = str(val or "").strip().lower()
+    return s if s in VERBAL_WARNING_MODES else str(default)
+
+
+def _norm_vw_unit(val, default="pct"):
+    s = str(val or "").strip().lower()
+    return s if s in VERBAL_WARNING_UNITS else str(default)
+
+
+def _clamp_vw_int(val, lo, hi, default):
+    if val is None or isinstance(val, bool):
+        return int(default)
+    try:
+        raw = str(val).strip() if isinstance(val, str) else val
+        if isinstance(raw, str) and not raw:
+            return int(default)
+        fv = float(raw)
+        if not math.isfinite(fv):
+            return int(default)
+        return max(int(lo), min(int(hi), int(round(fv))))
+    except Exception:
+        return int(default)
+
+
+def _clamp_vw_float(val, lo, hi, default):
+    if val is None or isinstance(val, bool):
+        return round(float(default), 2)
+    try:
+        raw = str(val).strip() if isinstance(val, str) else val
+        if isinstance(raw, str) and not raw:
+            return round(float(default), 2)
+        fv = float(raw)
+        if not math.isfinite(fv):
+            return round(float(default), 2)
+        return round(max(float(lo), min(float(hi), fv)), 2)
+    except Exception:
+        return round(float(default), 2)
+
+
+def _sanitize_vw_phrase(val, max_len=120):
+    if val is None or isinstance(val, bool):
+        return ""
+    try:
+        s = re.sub(r"[\x00-\x1f\x7f]+", " ", str(val))
+        s = " ".join(s.split()).strip()
+        return s[: int(max_len)]
+    except Exception:
+        return ""
+
+
+def sanitize_verbal_warning_fields(src_dict, *, only_present=False):
+    """Returns a sanitized dict of flat `vw_*` scalar config fields clamped to
+    safe bounds. When `only_present=True`, only keys present in `src_dict` are
+    returned (used for sparse `user_defaults` dictionaries)."""
+    s = src_dict if isinstance(src_dict, dict) else {}
+    out = {}
+
+    def _want(k):
+        return (not only_present) or (k in s)
+
+    if _want("vw_consec_mode"):
+        out["vw_consec_mode"] = _norm_vw_mode(
+            s.get("vw_consec_mode", DEFAULT_CONFIG["vw_consec_mode"])
+        )
+    if _want("vw_consec_rem"):
+        out["vw_consec_rem"] = _clamp_vw_int(
+            s.get("vw_consec_rem", DEFAULT_CONFIG["vw_consec_rem"]),
+            1,
+            98,
+            DEFAULT_CONFIG["vw_consec_rem"],
+        )
+    if _want("vw_consec_phrase"):
+        out["vw_consec_phrase"] = _sanitize_vw_phrase(
+            s.get("vw_consec_phrase", DEFAULT_CONFIG["vw_consec_phrase"])
+        )
+
+    if _want("vw_pacing_mode"):
+        out["vw_pacing_mode"] = _norm_vw_mode(
+            s.get("vw_pacing_mode", DEFAULT_CONFIG["vw_pacing_mode"])
+        )
+    if _want("vw_pacing_rem"):
+        out["vw_pacing_rem"] = _clamp_vw_int(
+            s.get("vw_pacing_rem", DEFAULT_CONFIG["vw_pacing_rem"]),
+            1,
+            998,
+            DEFAULT_CONFIG["vw_pacing_rem"],
+        )
+    if _want("vw_pacing_win_mins"):
+        out["vw_pacing_win_mins"] = _clamp_vw_int(
+            s.get("vw_pacing_win_mins", DEFAULT_CONFIG["vw_pacing_win_mins"]),
+            0,
+            120,
+            DEFAULT_CONFIG["vw_pacing_win_mins"],
+        )
+    if _want("vw_pacing_phrase"):
+        out["vw_pacing_phrase"] = _sanitize_vw_phrase(
+            s.get("vw_pacing_phrase", DEFAULT_CONFIG["vw_pacing_phrase"])
+        )
+
+    for rk, pct_lo, pct_hi, pct_def, dol_def in (
+        ("open", 10.0, 95.0, 75.0, 100.0),
+        ("daily", 5.0, 75.0, 20.0, 200.0),
+        ("weekly", 5.0, 75.0, 20.0, 400.0),
+    ):
+        mk = f"vw_{rk}_mode"
+        uk = f"vw_{rk}_unit"
+        vk = f"vw_{rk}_val"
+        pk = f"vw_{rk}_phrase"
+        unit_eff = _norm_vw_unit(s.get(uk, DEFAULT_CONFIG[uk]))
+        if _want(mk):
+            out[mk] = _norm_vw_mode(s.get(mk, DEFAULT_CONFIG[mk]))
+        if _want(uk):
+            out[uk] = unit_eff
+        if _want(vk):
+            if unit_eff == "dollar":
+                out[vk] = _clamp_vw_float(
+                    s.get(vk, dol_def), 1.0, 1_000_000.0, dol_def
+                )
+            else:
+                out[vk] = _clamp_vw_float(
+                    s.get(vk, pct_def), pct_lo, pct_hi, pct_def
+                )
+        if _want(pk):
+            out[pk] = _sanitize_vw_phrase(s.get(pk, DEFAULT_CONFIG[pk]))
+    return out
+
+
+def get_verbal_warnings_effective_summary(state_dict):
+    """Pure effective-rule predicate shared across the Card 3 pill, Verbal
+    Warnings modal badges, `build_flight_plan_summary()`, and
+    `evaluate_verbal_warnings_and_danger_zone()`."""
+    st = state_dict if isinstance(state_dict, dict) else {}
+    vw = sanitize_verbal_warning_fields(st)
+    alarms_only = bool(st.get("alarms_only_mode", False))
+    privacy_on = bool(st.get("privacy_mode", False))
+    audio_silent = is_audio_effectively_silent(st)
+    silence_tag = _audio_silence_tag(st)
+    voice_enabled = bool(st.get("enable_voice_cues", True))
+
+    req_losses = _clamp_vw_int(st.get("consec_loss_count", 3), 2, 99, 3)
+    consec_parent = bool(
+        (not alarms_only)
+        and bool(st.get("enable_consec_loss_cooldown", False))
+        and req_losses >= 2
+    )
+    mt_on = bool(st.get("enable_max_trades_per_day", False))
+    mt_cap = _clamp_max_trades_per_day(st.get("max_trades_per_day", 5))
+    tw_on = bool(st.get("enable_trading_window", False))
+    pacing_trades_active = bool(mt_on and mt_cap >= 2)
+    pacing_win_active = bool(tw_on and vw["vw_pacing_win_mins"] > 0)
+    pacing_parent = bool(pacing_trades_active or pacing_win_active)
+
+    open_max = abs(_fp_safe_num(st.get("open_max_loss", 500.0), 500.0))
+    open_parent = bool(
+        (not alarms_only)
+        and bool(st.get("enable_open_flatten", False))
+        and open_max > 0.0
+    )
+    daily_parent = True
+    wk_max = abs(_fp_safe_num(st.get("weekly_max_loss", 3000.0), 3000.0))
+    weekly_parent = bool(
+        bool(st.get("enable_weekly_loss_limit", False)) and wk_max > 0.0
+    )
+
+    row_defs = (
+        ("consec", consec_parent, "Tilt Cooldown"),
+        ("pacing", pacing_parent, "Session Pacing"),
+        ("open", open_parent, "Open PnL Stop"),
+        ("daily", daily_parent, "Daily Stop"),
+        ("weekly", weekly_parent, "Weekly Cap"),
+    )
+    rows = {}
+    n_cfg = 0
+    n_eff = 0
+    any_voice_eff = False
+    active_labels = []
+    for rk, p_act, r_title in row_defs:
+        mode = vw[f"vw_{rk}_mode"]
+        cfgd = mode != "off"
+        eff = bool(cfgd and p_act)
+        if cfgd:
+            n_cfg += 1
+        if eff:
+            n_eff += 1
+            if mode in ("voice", "both"):
+                any_voice_eff = True
+            if rk == "consec":
+                eff_r = max(1, min(vw["vw_consec_rem"], req_losses - 1))
+                active_labels.append(f"Tilt ({eff_r}L left)")
+            elif rk == "pacing":
+                pp = []
+                if pacing_trades_active:
+                    eff_pr = max(1, min(vw["vw_pacing_rem"], mt_cap - 1))
+                    pp.append(f"{eff_pr}T")
+                if pacing_win_active:
+                    pp.append(f"{vw['vw_pacing_win_mins']}m")
+                active_labels.append(f"Pacing ({'/'.join(pp)})")
+            elif rk == "open":
+                if vw["vw_open_unit"] == "pct":
+                    active_labels.append(f"Open ({vw['vw_open_val']:g}%)")
+                elif privacy_on:
+                    active_labels.append("Open (cushion)")
+                else:
+                    active_labels.append(f"Open (${vw['vw_open_val']:,.0f})")
+            elif rk == "daily":
+                if vw["vw_daily_unit"] == "pct":
+                    active_labels.append(f"Daily ({vw['vw_daily_val']:g}%)")
+                elif privacy_on:
+                    active_labels.append("Daily (cushion)")
+                else:
+                    active_labels.append(f"Daily (${vw['vw_daily_val']:,.0f})")
+            elif rk == "weekly":
+                if vw["vw_weekly_unit"] == "pct":
+                    active_labels.append(f"Weekly ({vw['vw_weekly_val']:g}%)")
+                elif privacy_on:
+                    active_labels.append("Weekly (cushion)")
+                else:
+                    active_labels.append(f"Weekly (${vw['vw_weekly_val']:,.0f})")
+        rows[rk] = {
+            "mode": mode,
+            "configured": cfgd,
+            "parent_active": p_act,
+            "effective": eff,
+            "title": r_title,
+        }
+
+    voice_conflict = bool(any_voice_eff and not voice_enabled)
+    audio_conflict = bool(n_eff > 0 and (audio_silent or voice_conflict))
+    return {
+        "vw": vw,
+        "rows": rows,
+        "configured_count": n_cfg,
+        "effective_count": n_eff,
+        "audio_silent": audio_silent,
+        "silence_tag": silence_tag,
+        "voice_enabled": voice_enabled,
+        "voice_conflict": voice_conflict,
+        "audio_conflict": audio_conflict,
+        "privacy_on": privacy_on,
+        "active_labels": active_labels,
+    }
 
 
 def _clamp_max_trades_per_day(val, default=5):
@@ -5280,6 +5568,45 @@ _pacing_tainted_syms = set()
 _pacing_prev_gates_clear = None
 _pacing_window_end_swept_key = ""
 _pacing_alarm_dedup = set()
+_verbal_warn_seed_pending = True
+_verbal_warn_last_speech_mono = 0.0
+_verbal_warn_state = {
+    "consec": {
+        "latched": False,
+        "in_zone_polls": 0,
+        "last_fired_mono": 0.0,
+        "last_scored_ts": 0.0,
+    },
+    "pacing_trades": {
+        "latched": False,
+        "in_zone_polls": 0,
+        "last_fired_mono": 0.0,
+        "last_scored_ts": 0.0,
+    },
+    "pacing_window": {"fired_sweep_key": ""},
+    "open": {"latched": False, "in_zone_polls": 0, "last_fired_mono": 0.0},
+    "daily": {
+        "latched": False,
+        "in_zone_polls": 0,
+        "last_fired_mono": 0.0,
+        "latched_floor": None,
+        "static_dz_polls": 0,
+        "ratchet_dz_polls": 0,
+    },
+    "weekly": {
+        "latched": False,
+        "in_zone_polls": 0,
+        "last_fired_mono": 0.0,
+        "latched_stop_wtd": None,
+        "static_dz_polls": 0,
+    },
+}
+_danger_zone_sticky_until_mono = 0.0
+_danger_zone_sticky_until_epoch = 0.0
+_danger_zone_sticky_reason = ""
+_danger_zone_sticky_s_key = ""
+_dz_latched_episodes = {}
+_danger_zone_poll_snapshot = None
 _launch_fee_drift_checked = False
 _launch_live_sync_deferred = False
 _restored_session_saved_epoch = 0.0
@@ -5928,7 +6255,9 @@ _active_lockout_quit_dlg = None
 _sync_pf_confirm_quit_var_fn = None
 _sync_pf_confirm_quit_pacing_var_fn = None
 LOCKOUT_QUIT_COUNTDOWN_SEC = 3.0
+DANGER_ZONE_QUIT_COUNTDOWN_SEC = 7.0
 COMMIT_QUIT_COUNTDOWN_SEC = 10.0
+DANGER_ZONE_HOT_STREAK_MAX_SEC = 300.0
 log_lock = threading.Lock()
 prev_pos_snapshot = {}
 _open_wave_realized = {}
@@ -6260,6 +6589,60 @@ def _reset_session_pacing_runtime_state(arm_launch_seed=False):
     _pacing_window_end_swept_key = ""
 
 
+def _reset_verbal_warnings_runtime_state(
+    arm_seed=True, clear_sticky=False, clear_episodes=True
+):
+    """Resets in-memory pre-lockout verbal warning state and optionally clears
+    active Danger-Zone Exit Lock episodes or sticky post-warning holds."""
+    global _verbal_warn_seed_pending, _verbal_warn_last_speech_mono
+    global _danger_zone_sticky_until_mono, _danger_zone_sticky_until_epoch
+    global _danger_zone_sticky_reason, _danger_zone_sticky_s_key
+    global _danger_zone_poll_snapshot
+    _verbal_warn_seed_pending = bool(arm_seed)
+    _verbal_warn_last_speech_mono = 0.0
+    _verbal_warn_state["consec"] = {
+        "latched": False,
+        "in_zone_polls": 0,
+        "last_fired_mono": 0.0,
+        "last_scored_ts": 0.0,
+    }
+    _verbal_warn_state["pacing_trades"] = {
+        "latched": False,
+        "in_zone_polls": 0,
+        "last_fired_mono": 0.0,
+        "last_scored_ts": 0.0,
+    }
+    _verbal_warn_state["pacing_window"] = {"fired_sweep_key": ""}
+    _verbal_warn_state["open"] = {
+        "latched": False,
+        "in_zone_polls": 0,
+        "last_fired_mono": 0.0,
+    }
+    _verbal_warn_state["daily"] = {
+        "latched": False,
+        "in_zone_polls": 0,
+        "last_fired_mono": 0.0,
+        "latched_floor": None,
+        "static_dz_polls": 0,
+        "ratchet_dz_polls": 0,
+    }
+    _verbal_warn_state["weekly"] = {
+        "latched": False,
+        "in_zone_polls": 0,
+        "last_fired_mono": 0.0,
+        "latched_stop_wtd": None,
+        "static_dz_polls": 0,
+    }
+    if clear_episodes:
+        _dz_latched_episodes.clear()
+        _danger_zone_poll_snapshot = None
+    if clear_sticky:
+        _danger_zone_sticky_until_mono = 0.0
+        _danger_zone_sticky_until_epoch = 0.0
+        _danger_zone_sticky_reason = ""
+        _danger_zone_sticky_s_key = ""
+
+
 def _bump_adapter_epoch():
     """Atomically increments _adapter_epoch whenever the active broker, account,
     or Demo Sandbox state is swapped/reset so any in-flight data_loop() poll
@@ -6302,6 +6685,9 @@ def _bump_adapter_epoch():
     _launch_flatten_now_pending = None
     _cold_recon_sync_in_flight = False
     _reset_session_pacing_runtime_state(arm_launch_seed=False)
+    _reset_verbal_warnings_runtime_state(
+        arm_seed=True, clear_sticky=True, clear_episodes=True
+    )
     with _adapter_epoch_lock:
         _adapter_epoch += 1
         _last_fresh_poll_info = None
@@ -11006,6 +11392,14 @@ def build_flight_plan_summary(fp_state):
             hl_segments.append(
                 f"{_wk_lk_p}Weekly cap {_fp_fmt_signed(wk_stop_wtd_fp)}{_wk_m_s}"
             )
+    vw_sum_fp = get_verbal_warnings_effective_summary(st_d)
+    if vw_sum_fp["effective_count"] > 0 and not st_done:
+        if vw_sum_fp["audio_conflict"]:
+            hl_segments.append(
+                f"Verbal ({vw_sum_fp['effective_count']} muted)"
+            )
+        else:
+            hl_segments.append(f"Verbal ({vw_sum_fp['effective_count']})")
     headline = " · ".join(hl_segments)
 
     # Full Rich Hover Tooltip (clean grouped 2-column Key | Value layout)
@@ -11167,6 +11561,12 @@ def build_flight_plan_summary(fp_state):
                 tt_lines.append(
                     f"• 9:30 AM Bell | Switches to RTH Tier 1 {_fp_fmt_loss(rth_stop_v)} ({rst_note})"
                 )
+        if vw_sum_fp["effective_count"] > 0:
+            vw_lbls = ", ".join(vw_sum_fp["active_labels"])
+            vw_muted_sfx = (
+                " (audio/voice muted)" if vw_sum_fp["audio_conflict"] else ""
+            )
+            tt_lines.append(f"• Verbal Cues | {vw_lbls}{vw_muted_sfx}")
 
     tooltip_text = "\n".join(tt_lines)
     return headline, tooltip_text, style_mode
@@ -15164,6 +15564,8 @@ def restore_account_session(
     global pending_baseline_revert, pending_baseline_revert_done_today
     global active_seg_id, seg_flat_realized_high_pnl, net_at_rth_open, net_at_rth_close
     global _pre_rezero_seg_snap, _pending_seg_flat_high_cand
+    global _danger_zone_sticky_until_mono, _danger_zone_sticky_until_epoch
+    global _danger_zone_sticky_reason, _danger_zone_sticky_s_key
 
     _cold_session_reconstructed = False
     _cold_recon_unlaunched = False
@@ -15189,6 +15591,9 @@ def restore_account_session(
     _launch_grace_ref_opnl.clear()
     _launch_grace_ref_net = None
     _reset_session_pacing_runtime_state(arm_launch_seed=True)
+    _reset_verbal_warnings_runtime_state(
+        arm_seed=True, clear_sticky=True, clear_episodes=True
+    )
     _restored_session_saved_epoch = 0.0
     _restored_session_was_flat = True
     _restored_open_positions_at_save.clear()
@@ -15414,6 +15819,32 @@ def restore_account_session(
                     if isinstance(t, (int, float))
                     and 0.0 <= (now_ts - float(t)) < win_sec
                 )
+            if str(broker_name).upper() != "DEMO":
+                try:
+                    raw_dz_ep = float(
+                        s_data.get("danger_zone_hold_until_epoch", 0.0) or 0.0
+                    )
+                except Exception:
+                    raw_dz_ep = 0.0
+                now_ep_dz = time.time()
+                rem_dz_s = min(300.0, raw_dz_ep - now_ep_dz)
+                if math.isfinite(rem_dz_s) and rem_dz_s > 0.5:
+                    dz_rsn_s = (
+                        str(s_data.get("danger_zone_hold_reason") or "").strip()
+                        or "danger_zone_hold"
+                    )
+                    _danger_zone_sticky_until_epoch = round(
+                        now_ep_dz + rem_dz_s, 2
+                    )
+                    _danger_zone_sticky_until_mono = time.monotonic() + rem_dz_s
+                    _danger_zone_sticky_reason = dz_rsn_s
+                    _danger_zone_sticky_s_key = str(s_key or "")
+                    log_event(
+                        "GUARDRAIL",
+                        f"Restored active Danger-Zone Exit Hold on "
+                        f"{_format_acct_mask_for_log(s_key)} "
+                        f"({rem_dz_s:.0f}s remaining, reason={dz_rsn_s}).",
+                    )
             saved_ig = s_data.get("ignored_positions")
             if isinstance(saved_ig, dict):
                 ignored_positions.update(json.loads(json.dumps(saved_ig)))
@@ -15915,6 +16346,11 @@ def load_config(log_restore=False):
                         )
                         saved_user_defs["trading_window_start"] = _uds
                         saved_user_defs["trading_window_end"] = _ude
+                    saved_user_defs.update(
+                        sanitize_verbal_warning_fields(
+                            saved_user_defs, only_present=True
+                        )
+                    )
                     config["user_defaults"] = saved_user_defs
                 clean_profiles = {}
                 if isinstance(saved_profiles, dict):
@@ -15985,6 +16421,7 @@ def load_config(log_restore=False):
                 config["weekly_warn_loss"] = _clamp_weekly_dollar(
                     config.get("weekly_warn_loss", 2000.0), 2000.0
                 )
+                config.update(sanitize_verbal_warning_fields(config))
                 if not isinstance(config.get("cf_unwrap"), dict):
                     config["cf_unwrap"] = {}
                 else:
@@ -16407,6 +16844,30 @@ def save_session_state(
             "win_trades": win_trades,
             "loss_trades": loss_trades,
             "loss_timestamps": [round(float(t), 2) for t in recent_loss_timestamps],
+            "danger_zone_hold_until_epoch": (
+                round(float(_danger_zone_sticky_until_epoch), 2)
+                if (
+                    str(active_b).upper() != "DEMO"
+                    and float(_danger_zone_sticky_until_epoch or 0.0) > now_ep
+                    and (
+                        not _danger_zone_sticky_s_key
+                        or _danger_zone_sticky_s_key == s_key
+                    )
+                )
+                else 0.0
+            ),
+            "danger_zone_hold_reason": (
+                str(_danger_zone_sticky_reason or "")
+                if (
+                    str(active_b).upper() != "DEMO"
+                    and float(_danger_zone_sticky_until_epoch or 0.0) > now_ep
+                    and (
+                        not _danger_zone_sticky_s_key
+                        or _danger_zone_sticky_s_key == s_key
+                    )
+                )
+                else ""
+            ),
             "ignored_positions": json.loads(json.dumps(ignored_positions)),
             "baseline_archive": (
                 json.loads(json.dumps(_baseline_archive))
@@ -37641,6 +38102,9 @@ def _build_master_tone_catalog():
 
     grace_e5 = _synth_note_floats(659.25, 145.0, bell_harm, env_mode="bell", decay_rate=5.2)
 
+    ap_g5 = _synth_note_floats(783.99, 95.0, bell_harm, env_mode="bell", decay_rate=5.4)
+    ap_b5 = _synth_note_floats(987.77, 135.0, bell_harm, env_mode="bell", decay_rate=4.6)
+
     return {
         "warning_pulse": _finalize_master_pcm([(warn_seg, 0.0)], target_peak_ratio=0.95),
         "manual_action_pulse": _finalize_master_pcm(
@@ -37658,6 +38122,9 @@ def _build_master_tone_catalog():
             [(un_c5, 55.0), (un_e5, 55.0), (un_g5, 0.0)], target_peak_ratio=0.74
         ),
         "startup_grace": _finalize_master_pcm([(grace_e5, 0.0)], target_peak_ratio=0.68),
+        "approach_ping": _finalize_master_pcm(
+            [(ap_g5, 22.0), (ap_b5, 0.0)], target_peak_ratio=0.74
+        ),
     }
 
 
@@ -38300,7 +38767,12 @@ def play_unlock_chimes(force=False, volume_override=None):
 _tts_state_lock = threading.Lock()
 _tts_queue = []
 _tts_active_proc = None
+_tts_active_kind = ""
+_tts_active_abort_seq = None
 _tts_worker_running = False
+_tts_stop_seq = 0
+_verbal_warn_abort_counter = itertools.count(1)
+_verbal_warn_abort_seq = 0
 
 
 def _tts_effective_sapi_volume(vol_pct):
@@ -38352,23 +38824,54 @@ def _build_tts_ps_cmd(safe_text="", safe_voice="", vol_pct=DEFAULT_ALARM_VOLUME_
 
 
 def _tts_worker_loop():
-    global _tts_active_proc, _tts_worker_running
+    global _tts_active_proc, _tts_active_kind, _tts_active_abort_seq, _tts_worker_running
     try:
         while True:
             _wait_for_audible_lockout_sting_if_needed()
+            ps_cmd = None
+            child_env = None
+            item_kind = "system"
+            item_abort_seq = None
+            stop_seq_snap = 0
             with _tts_state_lock:
                 if not _tts_queue:
                     _tts_active_proc = None
+                    _tts_active_kind = ""
+                    _tts_active_abort_seq = None
                     _tts_worker_running = False
                     return
                 item = _tts_queue.pop(0)
-                if isinstance(item, tuple) and len(item) >= 3:
+                item_enq_mono = None
+                if isinstance(item, tuple) and len(item) >= 6:
+                    (
+                        safe_text,
+                        safe_voice,
+                        vol_pct,
+                        item_kind,
+                        item_abort_seq,
+                        item_enq_mono,
+                    ) = item[:6]
+                elif isinstance(item, tuple) and len(item) >= 3:
                     safe_text, safe_voice, vol_pct = item[0], item[1], item[2]
+                    item_kind = "system"
                 else:
                     safe_text, safe_voice = item[0], item[1]
                     vol_pct = config.get(
                         "alarm_volume_pct", DEFAULT_ALARM_VOLUME_PCT
                     )
+                    item_kind = "system"
+                item_kind = str(item_kind or "system")
+                if item_kind == "verbal_warn":
+                    if (
+                        item_abort_seq is not None
+                        and int(item_abort_seq) != int(_verbal_warn_abort_seq)
+                    ):
+                        continue
+                    if (
+                        item_enq_mono is not None
+                        and (time.monotonic() - float(item_enq_mono)) > 6.0
+                    ):
+                        continue
                 vol_i = _clamp_alarm_volume_pct(vol_pct)
                 if vol_i <= 0:
                     continue
@@ -38378,28 +38881,53 @@ def _tts_worker_loop():
                     "_ENF_TTS_TEXT": str(safe_text or ""),
                     "_ENF_TTS_VOICE": str(safe_voice or "Zira"),
                 }
-                try:
-                    proc = subprocess.Popen(
-                        [
-                            "powershell",
-                            "-NoProfile",
-                            "-NonInteractive",
-                            "-WindowStyle",
-                            "Hidden",
-                            "-Command",
-                            ps_cmd,
-                        ],
-                        env=child_env,
-                        creationflags=getattr(
-                            subprocess, "CREATE_NO_WINDOW", 0x08000000
-                        ),
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    _tts_active_proc = proc
-                except Exception:
+                stop_seq_snap = int(_tts_stop_seq)
+            try:
+                proc = subprocess.Popen(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-Command",
+                        ps_cmd,
+                    ],
+                    env=child_env,
+                    creationflags=getattr(
+                        subprocess, "CREATE_NO_WINDOW", 0x08000000
+                    ),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except Exception:
+                proc = None
+            killed_before_wait = False
+            with _tts_state_lock:
+                invalidated_vw = bool(
+                    item_kind == "verbal_warn"
+                    and item_abort_seq is not None
+                    and int(item_abort_seq) != int(_verbal_warn_abort_seq)
+                )
+                invalidated_stop = bool(int(_tts_stop_seq) != stop_seq_snap)
+                if proc is not None and (invalidated_vw or invalidated_stop):
+                    killed_before_wait = True
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
                     proc = None
                     _tts_active_proc = None
+                    _tts_active_kind = ""
+                    _tts_active_abort_seq = None
+                else:
+                    _tts_active_proc = proc
+                    _tts_active_kind = item_kind if proc is not None else ""
+                    _tts_active_abort_seq = (
+                        item_abort_seq if proc is not None else None
+                    )
+            if killed_before_wait:
+                continue
             if proc is not None:
                 try:
                     proc.wait(timeout=45)
@@ -38408,20 +38936,41 @@ def _tts_worker_loop():
                         proc.kill()
                     except Exception:
                         pass
+                finally:
+                    with _tts_state_lock:
+                        if _tts_active_proc is proc:
+                            _tts_active_proc = None
+                            _tts_active_kind = ""
+                            _tts_active_abort_seq = None
     finally:
         with _tts_state_lock:
             _tts_active_proc = None
+            _tts_active_kind = ""
+            _tts_active_abort_seq = None
             _tts_worker_running = False
 
 
 def speak_async(
-    text, force=False, voice_override=None, interrupt=False, volume_override=None
+    text,
+    force=False,
+    voice_override=None,
+    interrupt=False,
+    volume_override=None,
+    kind="system",
+    abort_seq=None,
 ):
     """Speaks text asynchronously using Windows OneCore / SAPI speech synthesis
     (supports Zira, Mark, and David voices). Serializes queued phrases so two
     voice cues never talk over each other, or preempts active speech immediately
     when interrupt=True."""
-    global _tts_active_proc, _tts_worker_running
+    global _tts_active_proc, _tts_active_kind, _tts_active_abort_seq, _tts_worker_running, _tts_stop_seq
+    kind_s = str(kind or "system")
+    if (
+        kind_s == "verbal_warn"
+        and abort_seq is not None
+        and int(abort_seq) != int(_verbal_warn_abort_seq)
+    ):
+        return
     if not force and (
         config.get("mute_all_audio", False)
         or not config.get("enable_voice_cues", True)
@@ -38439,6 +38988,8 @@ def speak_async(
         return
     try:
         safe_text = re.sub(r"[\x00\r\n]+", " ", str(text)).strip()
+        if not safe_text:
+            return
         voice_id = (
             voice_override
             or config.get("tts_voice", "Zira")
@@ -38446,7 +38997,14 @@ def speak_async(
         )
         safe_voice = re.sub(r"[\x00\r\n]+", " ", str(voice_id)).strip()
         with _tts_state_lock:
+            if (
+                kind_s == "verbal_warn"
+                and abort_seq is not None
+                and int(abort_seq) != int(_verbal_warn_abort_seq)
+            ):
+                return
             if interrupt:
+                _tts_stop_seq += 1
                 _tts_queue.clear()
                 if _tts_active_proc is not None:
                     try:
@@ -38454,7 +39012,11 @@ def speak_async(
                     except Exception:
                         pass
                     _tts_active_proc = None
-            _tts_queue.append((safe_text, safe_voice, vol_i))
+                    _tts_active_kind = ""
+                    _tts_active_abort_seq = None
+            _tts_queue.append(
+                (safe_text, safe_voice, vol_i, kind_s, abort_seq, time.monotonic())
+            )
             if not _tts_worker_running:
                 _tts_worker_running = True
                 threading.Thread(target=_tts_worker_loop, daemon=True).start()
@@ -38462,12 +39024,133 @@ def speak_async(
         pass
 
 
+def cancel_active_verbal_warning_audio():
+    """Lock-free hot-path preemption for pre-lockout verbal warnings:
+    atomically advances `_verbal_warn_abort_seq` and removes/kills only
+    `kind == 'verbal_warn'` queued or active speech older than `cancel_seq`,
+    never truncating `'system'` flatten/lockout announcements or `'preview'`
+    modal tests."""
+    global _verbal_warn_abort_seq, _tts_active_proc, _tts_active_kind
+    global _tts_active_abort_seq
+    cancel_seq = next(_verbal_warn_abort_counter)
+    _verbal_warn_abort_seq = cancel_seq
+
+    def _is_stale_vw_item(it):
+        if not (
+            isinstance(it, tuple)
+            and len(it) >= 4
+            and str(it[3]) == "verbal_warn"
+        ):
+            return False
+        it_seq = it[4] if len(it) >= 5 else None
+        return bool(it_seq is None or int(it_seq) < cancel_seq)
+
+    def _do_cleanup():
+        global _tts_active_proc, _tts_active_kind, _tts_active_abort_seq
+        _tts_queue[:] = [it for it in _tts_queue if not _is_stale_vw_item(it)]
+        if (
+            _tts_active_proc is not None
+            and str(_tts_active_kind) == "verbal_warn"
+            and (
+                _tts_active_abort_seq is None
+                or int(_tts_active_abort_seq) < cancel_seq
+            )
+        ):
+            try:
+                _tts_active_proc.kill()
+            except Exception:
+                pass
+            _tts_active_proc = None
+            _tts_active_kind = ""
+            _tts_active_abort_seq = None
+
+    if _tts_state_lock.acquire(blocking=False):
+        try:
+            _do_cleanup()
+        finally:
+            _tts_state_lock.release()
+    else:
+        def _bg_cleanup():
+            with _tts_state_lock:
+                _do_cleanup()
+
+        threading.Thread(target=_bg_cleanup, daemon=True).start()
+
+
+def dispatch_verbal_warning_audio(
+    mode, text, abort_seq_snap, *, cfg=None, force=False, kind="verbal_warn"
+):
+    """Dispatches non-blocking `"approach_ping"` and/or SAPI voice cues for a
+    pre-lockout verbal warning (or modal preview) on a daemon thread, skipping
+    ping when a siren or modal suppression is active and re-verifying
+    `abort_seq_snap` before queuing speech."""
+    m_s = _norm_vw_mode(mode, default="off")
+    if m_s == "off":
+        return
+    eff_c = cfg if isinstance(cfg, dict) else config
+    kind_s = str(kind or "verbal_warn")
+
+    def _vw_audio_worker():
+        try:
+            if (
+                kind_s == "verbal_warn"
+                and int(abort_seq_snap) != int(_verbal_warn_abort_seq)
+            ):
+                return
+            if m_s in ("ping", "both"):
+                if force or (
+                    not alarm_active
+                    and not _settings_suppresses_alarms()
+                    and not is_audio_effectively_silent(eff_c)
+                ):
+                    play_wav_tone_sync(
+                        "approach_ping",
+                        force=force,
+                        cfg_override=eff_c,
+                        respect_settings_suppress=(not force),
+                    )
+            if m_s in ("voice", "both") and str(text or "").strip():
+                if kind_s == "verbal_warn":
+                    if int(abort_seq_snap) != int(_verbal_warn_abort_seq):
+                        return
+                    if (
+                        not force
+                        and (
+                            alarm_active
+                            or _settings_suppresses_alarms()
+                            or is_audio_effectively_silent(eff_c)
+                            or not bool(eff_c.get("enable_voice_cues", True))
+                        )
+                    ):
+                        return
+                vol_ov = eff_c.get("alarm_volume_pct", DEFAULT_ALARM_VOLUME_PCT)
+                voice_ov = eff_c.get("tts_voice", "Zira")
+                try:
+                    speak_async(
+                        str(text),
+                        force=force,
+                        voice_override=voice_ov,
+                        volume_override=vol_ov,
+                        kind=kind_s,
+                        abort_seq=(
+                            abort_seq_snap if kind_s == "verbal_warn" else None
+                        ),
+                    )
+                except TypeError:
+                    speak_async(str(text))
+        except Exception:
+            pass
+
+    threading.Thread(target=_vw_audio_worker, daemon=True).start()
+
+
 def stop_active_tts():
     """Clears any queued speech and terminates any currently speaking TTS
     subprocess so unlock chimes or completion announcements start cleanly."""
-    global _tts_active_proc
+    global _tts_active_proc, _tts_active_kind, _tts_active_abort_seq, _tts_stop_seq
     _release_sting_tts_hold()
     with _tts_state_lock:
+        _tts_stop_seq += 1
         _tts_queue.clear()
         if _tts_active_proc is not None:
             try:
@@ -38475,6 +39158,8 @@ def stop_active_tts():
             except Exception:
                 pass
             _tts_active_proc = None
+            _tts_active_kind = ""
+            _tts_active_abort_seq = None
 
 
 def play_upside_tier_chime(force=False, volume_override=None):
@@ -42544,6 +43229,7 @@ def start_cooldown_lock(
             except Exception:
                 pass
         return
+    cancel_active_verbal_warning_audio()
     demo_mode = is_demo_mode_active(adapter)
     gui_demo = bool(demo_mode and hud_root is not None)
     raw_sec = max(5, int(round(float(duration_mins) * 60)))
@@ -42968,6 +43654,7 @@ def flatten_equities(
     settlement delay) that 0 open positions remain."""
     global last_data_loop_heartbeat, _flatten_in_flight_count
     last_data_loop_heartbeat = time.time()
+    cancel_active_verbal_warning_audio()
     if adapter is not None and hasattr(adapter, "_fast_flatten_resweep_pending"):
         try:
             adapter._fast_flatten_resweep_pending = False
@@ -45199,6 +45886,7 @@ def trigger_manual_panic_flatten(
         if callable(on_done_cb):
             on_done_cb(False)
         return False
+    cancel_active_verbal_warning_audio()
     _close_active_settings_window_on_breach(ui_button)
     flt_tok, slot_st, prev_b_name = _acquire_manual_flatten_slot(target_adapter)
     if slot_st == "dup_same":
@@ -45705,6 +46393,7 @@ def activate_done_for_today(
     3. Enables Post-Breach Force-Flatten lockout so any subsequent accidental
        or tilt trade is immediately auto-flattened."""
     global done_for_today, _pending_done_today_push
+    cancel_active_verbal_warning_audio()
     if ui_button is None and mute_btn is not None:
         ui_button = mute_btn
     hud_live_at_entry = _is_live_hud_running()
@@ -46117,6 +46806,14 @@ def unlock_done_for_today(ui_button=None, parent_win=None, mute_btn=None, **_ign
         log_event(
             "GUARDRAIL",
             "Blocked attempt to unlock 'Done for Today' while 'Commit Rulebook for Today' is active.",
+        )
+        return False
+    dz_ulk = get_danger_zone_exit_lock_info(config, from_hud=False)
+    if dz_ulk.get("locked"):
+        log_event(
+            "GUARDRAIL",
+            f"Blocked attempt to unlock 'Done for Today' while Danger-Zone Exit Lock "
+            f"is active ({dz_ulk.get('code')}: {dz_ulk.get('badge')}).",
         )
         return False
     was_done_before_ulk = bool(
@@ -46645,6 +47342,7 @@ def _enter_halt_breach_watch(
     observes 0 open shares (unhalt fill or manual exit), it completes the
     deferred lockdown/cooldown automatically."""
     global pending_halt_breach, alarm_active, active_non_breach_halted_syms
+    cancel_active_verbal_warning_audio()
     active_non_breach_halted_syms.clear()
     watched = {}
     if seed_from_prev_snapshot and isinstance(prev_pos_snapshot, dict):
@@ -47778,6 +48476,7 @@ def trigger_open_pnl_flatten(
     )
     if _is_breach_epoch_superseded(adapter, eff_epoch):
         return
+    cancel_active_verbal_warning_audio()
     _close_active_settings_window_on_breach(ui_button)
     _promote_hud_for_urgent_alert(restore_if_minimized=True)
     sync_active_session_to_ledger(
@@ -48001,6 +48700,7 @@ def trigger_open_loss_cooldown(
     )
     if _is_breach_epoch_superseded(adapter, eff_epoch):
         return
+    cancel_active_verbal_warning_audio()
     _close_active_settings_window_on_breach(ui_button)
     _promote_hud_for_urgent_alert(restore_if_minimized=True)
     sync_active_session_to_ledger(
@@ -48214,6 +48914,7 @@ def trigger_consec_loss_cooldown(
     )
     if _is_breach_epoch_superseded(adapter, eff_epoch):
         return
+    cancel_active_verbal_warning_audio()
     _close_active_settings_window_on_breach(ui_button)
     _promote_hud_for_urgent_alert(restore_if_minimized=True)
     recent_loss_timestamps.clear()
@@ -48533,6 +49234,7 @@ def trigger_lockdown(
         return
     if is_locked_down:
         return
+    cancel_active_verbal_warning_audio()
 
     s_key_lk = (
         get_session_key(adapter.name, adapter.account_id)
@@ -53382,7 +54084,7 @@ def evaluate_stop_decisions(
             f"Open={format_dollar(open_pnl)}, "
             f"Net={format_dollar(net_pnl)}"
         )
-        floor_equity = (
+        daily_active_floor_sup = (
             (
                 max(start_equity - pm_max, eff_max_eq - pm_trail)
                 if (pm_lock_on and max_realized_profit >= pm_trig)
@@ -53399,6 +54101,7 @@ def evaluate_stop_decisions(
                 else start_equity - t1_max
             )
         )
+        floor_equity = daily_active_floor_sup
         if wk_snap["enabled"] and wk_snap["weekly_floor_eq"] is not None:
             floor_equity = max(floor_equity, wk_snap["weekly_floor_eq"])
         terminate_pnl_level = round(floor_equity - start_equity, 2)
@@ -53470,6 +54173,7 @@ def evaluate_stop_decisions(
             "consec_reason": None,
             "is_locked_down": is_locked_down,
             "ctx": ctx,
+            "verbal_inputs": None,
         }
 
     pre_trans_pos_snap = {
@@ -53572,8 +54276,10 @@ def evaluate_stop_decisions(
             _launch_grace_ref_opnl.clear()
             _launch_grace_ref_net = None
 
+    was_rth_mode_switch = False
     if first_poll_of_launch or last_rth_mode != rth_now:
         is_mode_switch = last_rth_mode is not None and last_rth_mode != rth_now
+        was_rth_mode_switch = bool(is_mode_switch)
         if is_mode_switch:
             first_poll_of_launch = True
         last_rth_mode = rth_now
@@ -54946,6 +55652,92 @@ def evaluate_stop_decisions(
                 }
             )
 
+    daily_dist_for_vw = round(current_eq - daily_active_floor, 2)
+    daily_full_leash_vw, _, _ = _compute_leash_metrics(
+        distance_to_terminate=daily_dist_for_vw,
+        floor_equity=daily_active_floor,
+        max_eq_val=eff_max_eq,
+        rth_now=rth_now,
+        pm_max=pm_max,
+        pm_lock_on=pm_lock_on,
+        pm_trig=pm_trig,
+        t1_max=t1_max,
+        t2_on=t2_on,
+        t2_trig=t2_trig,
+        t3_on=t3_on,
+        t3_trig=t3_trig,
+        t4_on=t4_on,
+        t4_trig=t4_trig,
+        max_realized_profit=max_realized_profit,
+        locked_down=is_locked_down,
+    )
+    daily_ratchet_unlocked_vw = (
+        bool(pm_lock_on and max_realized_profit >= pm_trig)
+        if not rth_now
+        else bool(
+            (t4_on and max_realized_profit >= t4_trig)
+            or (t3_on and max_realized_profit >= t3_trig)
+            or (t2_on and max_realized_profit >= t2_trig)
+        )
+    )
+    if not rth_now:
+        if pm_lock_on and max_realized_profit >= pm_trig:
+            final_static_daily_warn_eq_vw = None
+        else:
+            pm_warn_eqs = []
+            if pm_w1_on:
+                pm_warn_eqs.append(round(start_equity - pm_w1, 2))
+            if pm_w2_on:
+                pm_warn_eqs.append(round(start_equity - pm_w2, 2))
+            above_fl = [w for w in pm_warn_eqs if w > daily_active_floor]
+            final_static_daily_warn_eq_vw = (
+                min(above_fl)
+                if above_fl
+                else (min(pm_warn_eqs) if pm_warn_eqs else None)
+            )
+    else:
+        if t4_on and max_realized_profit >= t4_trig:
+            final_static_daily_warn_eq_vw = None
+        elif t3_on and max_realized_profit >= t3_trig:
+            final_static_daily_warn_eq_vw = (
+                round(start_equity, 2) if eff_t3_max < 0 else None
+            )
+        elif t2_on and max_realized_profit >= t2_trig:
+            final_static_daily_warn_eq_vw = (
+                round(start_equity, 2) if eff_t2_max < 0 else None
+            )
+        else:
+            t1_warn_eqs = []
+            if t1_w1_on:
+                t1_warn_eqs.append(round(start_equity - t1_w1, 2))
+            if t1_w2_on:
+                t1_warn_eqs.append(round(start_equity - t1_w2, 2))
+            above_fl = [w for w in t1_warn_eqs if w > daily_active_floor]
+            final_static_daily_warn_eq_vw = (
+                min(above_fl)
+                if above_fl
+                else (min(t1_warn_eqs) if t1_warn_eqs else None)
+            )
+    open_opt_roots_vw = {
+        _extract_option_root_from_pos(k_o, d_o)
+        for k_o, d_o in (pos_details or {}).items()
+        if isinstance(d_o, dict)
+        and d_o.get("asset_type") == "OPTION"
+        and abs(float(d_o.get("qty", 0.0) or 0.0)) > 1e-6
+    }
+    closed_opt_roots_vw = {
+        _extract_option_root_from_pos(k_o, d_o)
+        for k_o, d_o in (pre_trans_pos_snap or {}).items()
+        if isinstance(d_o, dict)
+        and d_o.get("asset_type") == "OPTION"
+        and abs(float(d_o.get("qty", 0.0) or 0.0)) > 1e-6
+        and abs(float(((pos_details or {}).get(k_o) or {}).get("qty", 0.0) or 0.0))
+        <= 1e-6
+    }
+    closed_opt_roots_with_open_sibling_vw = sorted(
+        r for r in (closed_opt_roots_vw & open_opt_roots_vw) if r
+    )
+
     return {
         "actions": actions,
         "action_types": [a["action"] for a in actions],
@@ -54969,6 +55761,1101 @@ def evaluate_stop_decisions(
         "consec_reason": consec_reason,
         "is_locked_down": is_locked_down,
         "ctx": ctx,
+        "verbal_inputs": {
+            "s_key": str(eff_s_key or ""),
+            "was_first_poll_of_launch": bool(was_first_poll_of_launch),
+            "was_rth_mode_switch": bool(was_rth_mode_switch),
+            "rth_now": bool(rth_now),
+            "is_flat": bool(is_flat),
+            "alarms_only": bool(alarms_only),
+            "has_non_grace_open": bool(has_non_grace_open),
+            "eff_open_pnl_for_stop": float(eff_open_pnl_for_stop),
+            "open_max": float(open_max),
+            "daily_active_floor": float(daily_active_floor),
+            "daily_full_leash": max(1.0, float(daily_full_leash_vw or 1.0)),
+            "daily_ratchet_unlocked": bool(daily_ratchet_unlocked_vw),
+            "final_static_daily_warn_eq": final_static_daily_warn_eq_vw,
+            "current_upside_tier": int(current_upside_tier),
+            "trades_done_ev": int(trades_done_ev),
+            "mt_on_ev": bool(mt_on_ev),
+            "mt_cap_ev": int(mt_cap_ev),
+            "tw_on_ev": bool(tw_on_ev),
+            "tw_s_m": int(tw_s_m),
+            "eff_tw_e_m": int(eff_tw_e_m),
+            "et_mins_ev": int(et_mins_ev),
+            "win_blocked_ev": bool(win_blocked_ev),
+            "end_sweep_key_now": str(end_sweep_key_now or ""),
+            "closed_opt_roots_with_open_sibling": closed_opt_roots_with_open_sibling_vw,
+        },
+    }
+
+
+def _extract_option_root_from_pos(tag, info):
+    """Extracts the normalized underlying root ticker (e.g. `'SPY'`, `'NVDA'`)
+    from an option position snapshot entry for 2-leg spread sibling checks."""
+    raw_u = ""
+    if isinstance(info, dict):
+        raw_u = str(
+            info.get("underlying")
+            or info.get("raw_symbol")
+            or info.get("symbol")
+            or ""
+        ).strip()
+    if not raw_u:
+        raw_u = str(tag or "").strip()
+    raw_u = re.sub(r"\s*\(OPT\)\s*$", "", raw_u, flags=re.IGNORECASE).strip()
+    raw_u = re.sub(r"^OPT[:_\s]+", "", raw_u, flags=re.IGNORECASE).strip()
+    m_occ = re.match(r"^([A-Z.]{1,8})\s*\d{6}[CP]\d{5,8}", raw_u.upper())
+    if m_occ:
+        return m_occ.group(1)
+    tok = raw_u.upper().split()[0] if raw_u else ""
+    m_alpha = re.match(r"^([A-Z.]{1,8})", tok)
+    return m_alpha.group(1) if m_alpha else tok
+
+
+_VW_PRIVACY_MONEY_WORD_RE = re.compile(
+    r"\b(?:dollars?|bucks?|usd|cents?)\b", re.IGNORECASE
+)
+_VW_PRIVACY_K_NUM_RE = re.compile(r"\b\d+(?:\.\d+)?\s*k\b", re.IGNORECASE)
+
+
+def format_verbal_warning_callout(
+    trigger_key,
+    *,
+    phrase="",
+    privacy_mode=False,
+    rem=1,
+    mins=5,
+    dist=0.0,
+):
+    """Formats the spoken callout text for a pre-lockout verbal warning,
+    enforcing dynamic `privacy_mode` masking on both built-in and custom
+    phrases so dollar amounts never leak verbally when Privacy Mode is ON."""
+    k = str(trigger_key or "").strip().lower()
+    priv = bool(privacy_mode)
+    rem_i = max(1, int(round(abs(float(rem or 1)))))
+    mins_i = max(1, int(round(abs(float(mins or 1)))))
+    dist_i = max(0, int(round(abs(float(dist or 0.0)))))
+
+    if k == "consec":
+        built_in = (
+            "Heads up. 1 more loss triggers your tilt cooldown."
+            if rem_i == 1
+            else f"Heads up. {rem_i} losses remaining before tilt cooldown."
+        )
+        built_in_masked = built_in
+    elif k == "pacing_trades":
+        built_in = (
+            "Heads up. 1 trade remaining before your daily trade cap."
+            if rem_i == 1
+            else f"Heads up. {rem_i} trades remaining before your daily trade cap."
+        )
+        built_in_masked = built_in
+    elif k == "pacing_window":
+        built_in = (
+            "Heads up. 1 minute remaining in your trading window."
+            if mins_i == 1
+            else f"Heads up. {mins_i} minutes remaining in your trading window."
+        )
+        built_in_masked = built_in
+    elif k == "open":
+        built_in = f"Heads up. {dist_i} dollars left before your open trade stop."
+        built_in_masked = "Heads up. Approaching your open trade stop."
+    elif k == "daily":
+        built_in = f"Heads up. {dist_i} dollars left before your daily stop."
+        built_in_masked = "Heads up. Approaching your daily stop."
+    elif k == "weekly":
+        built_in = (
+            f"Heads up. {dist_i} dollars left before your weekly loss limit."
+        )
+        built_in_masked = "Heads up. Approaching your weekly loss limit."
+    else:
+        built_in = "Heads up. Approaching your risk limit."
+        built_in_masked = built_in
+
+    clean_phrase = _sanitize_vw_phrase(phrase)
+    if not clean_phrase:
+        return built_in_masked if priv else built_in
+
+    if priv:
+        if "{dist}" in clean_phrase:
+            return built_in_masked
+        scrubbed_for_check = (
+            clean_phrase.replace("{rem}", " ").replace("{mins}", " ")
+        )
+        if (
+            "$" in scrubbed_for_check
+            or _VW_PRIVACY_MONEY_WORD_RE.search(scrubbed_for_check)
+            or _VW_PRIVACY_K_NUM_RE.search(scrubbed_for_check)
+            or re.search(r"\d", scrubbed_for_check)
+        ):
+            return built_in_masked
+        return (
+            clean_phrase.replace("{rem}", str(rem_i))
+            .replace("{mins}", str(mins_i))
+            .strip()
+            or built_in_masked
+        )
+
+    expanded = (
+        clean_phrase.replace("{rem}", str(rem_i))
+        .replace("{mins}", str(mins_i))
+        .replace("{dist}", f"{dist_i} dollars")
+        .strip()
+    )
+    return expanded or built_in
+
+
+_VERBAL_HARD_STOP_ACTIONS = frozenset(
+    {
+        "LOCKDOWN",
+        "OPEN_PNL_FLATTEN",
+        "OPEN_LOSS_COOLDOWN",
+        "CONSEC_LOSS_COOLDOWN",
+        "PACING_FLATTEN",
+        "PACING_MANUAL_OPT_WATCH",
+        "POST_BREACH_FLATTEN",
+        "COOLDOWN_FLATTEN",
+    }
+)
+
+
+def _stamp_danger_zone_sticky_hold(
+    reason_key,
+    s_key,
+    *,
+    now_ts,
+    now_mono,
+    poll_epoch=None,
+    poll_ad=None,
+    duration_sec=120.0,
+):
+    """Stamps and persists the 120-second sticky post-warning Danger-Zone Exit
+    Hold BEFORE verbal warning audio is dispatched."""
+    global _danger_zone_sticky_until_mono, _danger_zone_sticky_until_epoch
+    global _danger_zone_sticky_reason, _danger_zone_sticky_s_key
+    dur = max(1.0, float(duration_sec or 120.0))
+    _danger_zone_sticky_until_mono = max(
+        float(_danger_zone_sticky_until_mono or 0.0), float(now_mono) + dur
+    )
+    _danger_zone_sticky_until_epoch = max(
+        float(_danger_zone_sticky_until_epoch or 0.0),
+        round(float(now_ts) + dur, 2),
+    )
+    _danger_zone_sticky_reason = str(reason_key or "danger_zone")
+    _danger_zone_sticky_s_key = str(s_key or "")
+    try:
+        save_session_state(
+            expected_epoch=poll_epoch,
+            adapter_override=poll_ad,
+        )
+    except Exception:
+        pass
+
+
+def evaluate_verbal_warnings_and_danger_zone(
+    dec,
+    pos_details,
+    *,
+    cfg=None,
+    poll_ad=None,
+    poll_epoch=None,
+    daily_warn_newly_fired=False,
+    weekly_warn_newly_fired=False,
+    now_ts=None,
+    now_mono=None,
+):
+    """Isolated post-enforcement engine that evaluates all 5 pre-lockout verbal
+    warning cushions, tracks Danger-Zone Exit Lock episodes with snapshotted
+    recovery targets, atomically publishes `_danger_zone_poll_snapshot` and
+    locks HUD close BEFORE dispatching non-blocking verbal audio."""
+    global _verbal_warn_seed_pending, _verbal_warn_last_speech_mono
+    global _danger_zone_poll_snapshot
+
+    if not isinstance(dec, dict):
+        return None
+    vi = dec.get("verbal_inputs")
+    if not isinstance(vi, dict):
+        return None
+
+    c = cfg if isinstance(cfg, dict) else config
+    is_flat = bool(vi.get("is_flat", True))
+    rth_now = bool(vi.get("rth_now", False))
+    was_first = bool(vi.get("was_first_poll_of_launch", False))
+    was_switch = bool(vi.get("was_rth_mode_switch", False))
+    reset_925 = bool(c.get("reset_at_925", True))
+    is_live_open_no_reset_switch = bool(
+        was_switch and (not reset_925) and (not is_flat)
+    )
+
+    # M4: Preserve flat rulebook boundary clears & seed hydration even if a 1-poll
+    # desync occurs on the exact 9:30 AM / 4:00 PM ET transition poll
+    if was_switch and is_flat and (not rth_now or reset_925):
+        _dz_latched_episodes.pop("daily", None)
+
+    # H1: Skip latch/episode advancement while broker cash/position desync streak is active
+    if int(in_trade_desync_streak or 0) > 0 or int(flat_desync_streak or 0) > 0:
+        if (
+            was_first or (was_switch and (is_flat or reset_925))
+        ) and not is_live_open_no_reset_switch:
+            _verbal_warn_seed_pending = True
+        return {
+            "fired": None,
+            "mode": "off",
+            "text": "",
+            "snapshot": _danger_zone_poll_snapshot,
+            "suppressed": True,
+            "seeded": False,
+        }
+
+    vw = sanitize_verbal_warning_fields(c)
+    t_now = float(now_ts) if now_ts is not None else time.time()
+    m_now = float(now_mono) if now_mono is not None else time.monotonic()
+    ad_ref = poll_ad if poll_ad is not None else active_adapter
+    cur_epoch = int(
+        get_adapter_epoch() if poll_epoch is None else poll_epoch
+    )
+    in_demo = bool(
+        is_demo_mode_active(ad_ref)
+        or str(c.get("active_broker", "")).upper() == "DEMO"
+    )
+    cur_s_key = str(vi.get("s_key") or "")
+    if not cur_s_key and ad_ref is not None and getattr(ad_ref, "account_id", ""):
+        cur_s_key = get_session_key(ad_ref.name, ad_ref.account_id)
+
+    alarms_only = bool(vi.get("alarms_only", False))
+
+    is_seed_poll = bool(
+        (
+            _verbal_warn_seed_pending
+            or was_first
+            or (was_switch and (is_flat or reset_925))
+        )
+        and not is_live_open_no_reset_switch
+    )
+    _verbal_warn_seed_pending = False
+
+    # H4: Book-confirmed anti-wick metrics for floating PnL cushions:
+    # - When options are held and all legs have live far-book confirmation, use `far_confirmed_open_pnl`.
+    # - When options are held and ANY leg lacks `book_far_confirmed`, hold floating-PnL cushion advancement
+    #   (never trusting phantom/one-sided option quotes to trigger verbal warnings or 120s holds).
+    # - Pure equities use `confirmed_open_pnl`.
+    raw_eq = float(dec.get("current_eq", 0.0) or 0.0)
+    raw_eff_open = float(vi.get("eff_open_pnl_for_stop", 0.0) or 0.0)
+    pos_map = pos_details if isinstance(pos_details, dict) else {}
+    active_legs = [
+        (pk_l, pd_l)
+        for pk_l, pd_l in pos_map.items()
+        if isinstance(pd_l, dict)
+        and abs(float(pd_l.get("qty", 0.0) or 0.0)) > 1e-6
+    ]
+    has_opt_legs = any(
+        pd_l.get("asset_type") == "OPTION" for _, pd_l in active_legs
+    )
+    all_far_ok = bool(active_legs) and all(
+        bool(pd_l.get("book_far_confirmed", False)) for _, pd_l in active_legs
+    )
+    opt_book_unconfirmed = bool(has_opt_legs and not all_far_ok)
+    use_far_field = bool(has_opt_legs and all_far_ok)
+    tot_raw_opnl = 0.0
+    tot_conf_opnl = 0.0
+    ng_raw_opnl = 0.0
+    ng_conf_opnl = 0.0
+    for pk_l, pd_l in active_legs:
+        r_op = float(pd_l.get("open_pnl", 0.0) or 0.0)
+        if use_far_field:
+            c_op = float(
+                pd_l.get(
+                    "far_confirmed_open_pnl",
+                    pd_l.get("confirmed_open_pnl", r_op),
+                )
+                or 0.0
+            )
+        else:
+            c_op = float(pd_l.get("confirmed_open_pnl", r_op) or 0.0)
+        tot_raw_opnl += r_op
+        tot_conf_opnl += c_op
+        if done_for_today or (pk_l not in _launch_grace_syms):
+            ng_raw_opnl += r_op
+            ng_conf_opnl += c_op
+    confirmed_eff_open = _round_cents(
+        raw_eff_open + (ng_conf_opnl - ng_raw_opnl)
+    )
+    confirmed_eq = _round_cents(raw_eq + (tot_conf_opnl - tot_raw_opnl))
+    confirmed_open_metric = max(raw_eff_open, confirmed_eff_open)
+    confirmed_eq_metric = max(raw_eq, confirmed_eq)
+
+    wk_snap = dec.get("weekly_snap") or {}
+    wk_en = bool(wk_snap.get("enabled", False))
+    wk_full = max(
+        1.0,
+        abs(
+            float(
+                wk_snap.get("max_loss", c.get("weekly_max_loss", 3000.0))
+                or 3000.0
+            )
+        ),
+    )
+    wk_stop_wtd = float(wk_snap.get("stop_wtd_pnl", -wk_full) or -wk_full)
+    raw_wtd = float(
+        wk_snap.get("wtd_true_net_pnl", dec.get("wtd_net_pnl", 0.0)) or 0.0
+    )
+    confirmed_wtd_metric = _round_cents(
+        raw_wtd + max(0.0, confirmed_eq_metric - raw_eq)
+    )
+
+    req_polls = 2 if not is_flat else 1
+    hard_stop_fired = bool(
+        set(dec.get("action_types") or ()) & _VERBAL_HARD_STOP_ACTIONS
+    )
+    suppress_verbal = bool(
+        hard_stop_fired
+        or is_locked_down
+        or cooldown_active
+        or done_for_today
+        or pending_halt_breach is not None
+    )
+
+    # --- Trigger 1: Consecutive Loss Cooldown ---
+    cur_streak, req_losses, _nxt_s, _full_s, consec_en = get_loss_streak_status(
+        now_ts=t_now
+    )
+    consec_en_eff = bool((not alarms_only) and consec_en and req_losses >= 2)
+    eff_consec_rem = (
+        max(1, min(vw["vw_consec_rem"], req_losses - 1))
+        if req_losses >= 2
+        else 1
+    )
+    consec_warn_at = max(1, req_losses - eff_consec_rem)
+    in_zone_consec = bool(
+        consec_en_eff and consec_warn_at <= cur_streak < req_losses
+    )
+    closed_sibs = vi.get("closed_opt_roots_with_open_sibling") or ()
+    rt_scored_ts = float(
+        (_last_flat_rt_score_ctx or {}).get("scored_ts", 0.0) or 0.0
+    )
+    st_c = _verbal_warn_state["consec"]
+
+    # --- Trigger 2: Session Pacing (Trades Left & Window Mins Left) ---
+    mt_on_ev = bool(vi.get("mt_on_ev", False))
+    mt_cap_ev = int(vi.get("mt_cap_ev", 5))
+    trades_done_ev = int(vi.get("trades_done_ev", 0))
+    win_blocked_ev = bool(vi.get("win_blocked_ev", False))
+    eff_p_rem = (
+        max(1, min(vw["vw_pacing_rem"], mt_cap_ev - 1))
+        if mt_cap_ev >= 2
+        else 1
+    )
+    p_warn_at = max(1, mt_cap_ev - eff_p_rem)
+    in_zone_pt = bool(
+        mt_on_ev
+        and mt_cap_ev >= 2
+        and not win_blocked_ev
+        and p_warn_at <= trades_done_ev < mt_cap_ev
+    )
+    st_pt = _verbal_warn_state["pacing_trades"]
+
+    tw_on_ev = bool(vi.get("tw_on_ev", False))
+    tw_s_m = int(vi.get("tw_s_m", 570))
+    eff_tw_e_m = int(vi.get("eff_tw_e_m", 690))
+    et_mins_ev = int(vi.get("et_mins_ev", 600))
+    end_sweep_key = str(vi.get("end_sweep_key_now") or "")
+    vw_win_mins = int(vw["vw_pacing_win_mins"])
+    mins_left_pw = eff_tw_e_m - et_mins_ev
+    in_zone_pw = bool(
+        tw_on_ev
+        and vw_win_mins > 0
+        and tw_s_m <= et_mins_ev < eff_tw_e_m
+        and 0 < mins_left_pw <= vw_win_mins
+    )
+    st_pw = _verbal_warn_state["pacing_window"]
+
+    # --- Trigger 3: Open PnL Auto-Flatten Cushion ---
+    open_flat_on = bool(
+        (not alarms_only) and bool(c.get("enable_open_flatten", False))
+    )
+    has_ng = bool(vi.get("has_non_grace_open", False))
+    open_max = max(
+        1.0, abs(float(vi.get("open_max", c.get("open_max_loss", 500.0)) or 500.0))
+    )
+    if vw["vw_open_unit"] == "pct":
+        eff_open_buf = round(open_max * (1.0 - vw["vw_open_val"] / 100.0), 2)
+    else:
+        eff_open_buf = min(vw["vw_open_val"], round(0.85 * open_max, 2))
+    eff_open_buf = max(1.0, eff_open_buf)
+    open_dist = round(open_max + confirmed_open_metric, 2)
+    rearm_open_dist = min(
+        round(0.92 * open_max, 2),
+        eff_open_buf
+        + max(15.0, round(0.20 * open_max, 2), round(0.40 * eff_open_buf, 2)),
+    )
+    in_zone_open = bool(
+        open_flat_on
+        and has_ng
+        and (not opt_book_unconfirmed)
+        and 0.0 < open_dist <= eff_open_buf
+    )
+    st_o = _verbal_warn_state["open"]
+
+    # --- Trigger 4: Active Daily / Ratcheted Stop Cushion ---
+    daily_floor = float(vi.get("daily_active_floor", 0.0) or 0.0)
+    daily_full_leash = max(1.0, float(vi.get("daily_full_leash", 1.0) or 1.0))
+    if vw["vw_daily_unit"] == "pct":
+        eff_daily_buf = round(daily_full_leash * (vw["vw_daily_val"] / 100.0), 2)
+    else:
+        eff_daily_buf = min(vw["vw_daily_val"], round(0.75 * daily_full_leash, 2))
+    eff_daily_buf = max(1.0, eff_daily_buf)
+    daily_dist = round(confirmed_eq_metric - daily_floor, 2)
+    rearm_daily_dist = min(
+        round(0.92 * daily_full_leash, 2),
+        eff_daily_buf
+        + max(
+            25.0,
+            min(
+                150.0,
+                round(0.15 * daily_full_leash, 2),
+                round(0.40 * eff_daily_buf, 2),
+            ),
+        ),
+    )
+    in_zone_daily = bool(
+        (not is_locked_down)
+        and (is_flat or not opt_book_unconfirmed)
+        and 0.0 < daily_dist <= eff_daily_buf
+    )
+    st_d = _verbal_warn_state["daily"]
+
+    # --- Trigger 5: Weekly Loss Limit Cushion ---
+    if vw["vw_weekly_unit"] == "pct":
+        eff_wk_buf = round(wk_full * (vw["vw_weekly_val"] / 100.0), 2)
+    else:
+        eff_wk_buf = min(vw["vw_weekly_val"], round(0.75 * wk_full, 2))
+    eff_wk_buf = max(1.0, eff_wk_buf)
+    wk_dist = round(confirmed_wtd_metric - wk_stop_wtd, 2)
+    rearm_wk_dist = min(
+        round(0.92 * wk_full, 2),
+        eff_wk_buf
+        + max(
+            50.0,
+            min(
+                150.0,
+                round(0.15 * wk_full, 2),
+                round(0.40 * eff_wk_buf, 2),
+            ),
+        ),
+    )
+    in_zone_wk = bool(
+        wk_en
+        and (not is_locked_down)
+        and (is_flat or not opt_book_unconfirmed)
+        and (not bool(wk_snap.get("weekly_breached_latched", False)))
+        and 0.0 < wk_dist <= eff_wk_buf
+    )
+    st_w = _verbal_warn_state["weekly"]
+
+    # Update / recover existing Danger-Zone episodes first (even on seed polls so
+    # toggling vw_*_mode='off' never wipes an active episode, while real PnL recovery clears it;
+    # M1: compare relative Net PnL when rearm_pnl is stored so intraday cash flows cannot wedge recovery)
+    if "daily" in _dz_latched_episodes:
+        d_ep = _dz_latched_episodes["daily"]
+        if start_equity is not None and d_ep.get("rearm_pnl") is not None:
+            daily_recovered = (
+                round(confirmed_eq_metric - float(start_equity), 2)
+                >= float(d_ep["rearm_pnl"])
+            )
+        else:
+            daily_recovered = confirmed_eq_metric >= float(
+                d_ep.get("rearm_eq", 0.0)
+            )
+        if (
+            is_locked_down
+            or (cur_s_key and d_ep.get("s_key") and d_ep.get("s_key") != cur_s_key)
+            or daily_recovered
+        ):
+            _dz_latched_episodes.pop("daily", None)
+    if "weekly" in _dz_latched_episodes:
+        w_ep = _dz_latched_episodes["weekly"]
+        if (
+            is_locked_down
+            or (not wk_en)
+            or (cur_s_key and w_ep.get("s_key") and w_ep.get("s_key") != cur_s_key)
+            or confirmed_wtd_metric >= float(w_ep.get("rearm_wtd", 0.0))
+        ):
+            _dz_latched_episodes.pop("weekly", None)
+    if "pacing" in _dz_latched_episodes:
+        p_ep = _dz_latched_episodes["pacing"]
+        still_p_tr = bool(
+            mt_on_ev
+            and mt_cap_ev >= 2
+            and not win_blocked_ev
+            and int(p_ep.get("eff_p_rem", 0)) > 0
+            and (mt_cap_ev - int(p_ep["eff_p_rem"])) <= trades_done_ev < mt_cap_ev
+        )
+        still_p_win = bool(
+            tw_on_ev
+            and int(p_ep.get("min_win_mins", 0)) > 0
+            and tw_s_m <= et_mins_ev < eff_tw_e_m
+            and 0 < (eff_tw_e_m - et_mins_ev) <= int(p_ep["min_win_mins"])
+        )
+        if (
+            (cur_s_key and p_ep.get("s_key") and p_ep.get("s_key") != cur_s_key)
+            or (not (still_p_tr or still_p_win))
+        ):
+            _dz_latched_episodes.pop("pacing", None)
+
+    def _publish_dz_snapshot():
+        global _danger_zone_poll_snapshot
+        _danger_zone_poll_snapshot = {
+            "ts": t_now,
+            "mono": m_now,
+            "epoch": cur_epoch,
+            "s_key": cur_s_key,
+            "is_flat": is_flat,
+            "rth_now": rth_now,
+            "is_locked_down": bool(is_locked_down),
+            "alarms_only": alarms_only,
+            "in_demo": in_demo,
+            "daily_floor": daily_floor,
+            "daily_dist": daily_dist,
+            "weekly_stop_wtd": wk_stop_wtd,
+            "weekly_dist": wk_dist,
+            "daily_episode": (
+                dict(_dz_latched_episodes["daily"])
+                if "daily" in _dz_latched_episodes
+                else None
+            ),
+            "weekly_episode": (
+                dict(_dz_latched_episodes["weekly"])
+                if "weekly" in _dz_latched_episodes
+                else None
+            ),
+            "pacing_episode": (
+                dict(_dz_latched_episodes["pacing"])
+                if "pacing" in _dz_latched_episodes
+                else None
+            ),
+        }
+        # L4: Schedule directly via hud_root.after inside try/except (never calling winfo_exists off Tk thread)
+        h_ref = hud_root
+        if h_ref is not None:
+            try:
+                h_ref.after(0, _sync_hud_close_btn_state)
+            except Exception:
+                pass
+        return _danger_zone_poll_snapshot
+
+    # Seed poll: hydrate verbal latches silently WITHOUT creating flat Danger-Zone episodes
+    if is_seed_poll:
+        st_c["latched"] = bool(in_zone_consec)
+        st_c["in_zone_polls"] = 2 if in_zone_consec else 0
+        st_c["last_scored_ts"] = rt_scored_ts
+        st_pt["latched"] = bool(in_zone_pt)
+        st_pt["in_zone_polls"] = 2 if in_zone_pt else 0
+        st_pt["last_scored_ts"] = rt_scored_ts
+        if in_zone_pw and end_sweep_key:
+            st_pw["fired_sweep_key"] = end_sweep_key
+        st_o["latched"] = bool(in_zone_open)
+        st_o["in_zone_polls"] = 2 if in_zone_open else 0
+        st_d["latched"] = bool(in_zone_daily)
+        st_d["in_zone_polls"] = req_polls if in_zone_daily else 0
+        st_d["latched_floor"] = daily_floor if in_zone_daily else None
+        st_d["static_dz_polls"] = 0
+        st_d["ratchet_dz_polls"] = 0
+        st_w["latched"] = bool(in_zone_wk)
+        st_w["in_zone_polls"] = req_polls if in_zone_wk else 0
+        st_w["latched_stop_wtd"] = wk_stop_wtd if in_zone_wk else None
+        st_w["static_dz_polls"] = 0
+        snap_out = _publish_dz_snapshot()
+        return {
+            "fired": None,
+            "mode": "off",
+            "text": "",
+            "snapshot": snap_out,
+            "suppressed": False,
+            "seeded": True,
+        }
+
+    # Live poll latch/unlatch updates for all 5 triggers
+    # 1. Consec
+    if cur_streak < consec_warn_at and not cooldown_active:
+        st_c["latched"] = False
+        st_c["in_zone_polls"] = 0
+        st_c["last_scored_ts"] = rt_scored_ts
+    elif in_zone_consec:
+        if closed_sibs:
+            st_c["in_zone_polls"] = 0
+        elif rt_scored_ts > 0.0 and rt_scored_ts != st_c.get("last_scored_ts", 0.0):
+            st_c["last_scored_ts"] = rt_scored_ts
+            st_c["in_zone_polls"] = 1
+        else:
+            st_c["in_zone_polls"] = int(st_c.get("in_zone_polls", 0)) + 1
+    else:
+        st_c["in_zone_polls"] = 0
+
+    # 2A. Pacing Trades
+    if trades_done_ev < p_warn_at and not cooldown_active:
+        st_pt["latched"] = False
+        st_pt["in_zone_polls"] = 0
+        st_pt["last_scored_ts"] = rt_scored_ts
+    elif in_zone_pt:
+        if closed_sibs:
+            st_pt["in_zone_polls"] = 0
+        elif rt_scored_ts > 0.0 and rt_scored_ts != st_pt.get("last_scored_ts", 0.0):
+            st_pt["last_scored_ts"] = rt_scored_ts
+            st_pt["in_zone_polls"] = 1
+        else:
+            st_pt["in_zone_polls"] = int(st_pt.get("in_zone_polls", 0)) + 1
+    else:
+        st_pt["in_zone_polls"] = 0
+
+    # 3. Open PnL
+    if not has_ng:
+        st_o["latched"] = False
+        st_o["in_zone_polls"] = 0
+        st_o["last_fired_mono"] = 0.0
+    else:
+        if (
+            st_o["latched"]
+            and open_dist >= rearm_open_dist
+            and (m_now - float(st_o.get("last_fired_mono", 0.0))) >= 60.0
+        ):
+            st_o["latched"] = False
+            st_o["in_zone_polls"] = 0
+        if in_zone_open:
+            st_o["in_zone_polls"] = int(st_o.get("in_zone_polls", 0)) + 1
+        else:
+            st_o["in_zone_polls"] = 0
+
+    # 4. Daily / Ratchet Stop
+    if st_d["latched"] and st_d.get("latched_floor") is not None:
+        if (
+            (daily_floor - float(st_d["latched_floor"]))
+            >= max(10.0, round(0.10 * daily_full_leash, 2))
+            and (m_now - float(st_d.get("last_fired_mono", 0.0))) >= 45.0
+        ):
+            st_d["latched"] = False
+            st_d["in_zone_polls"] = 0
+            st_d["latched_floor"] = daily_floor
+    if (
+        st_d["latched"]
+        and daily_dist >= rearm_daily_dist
+        and (m_now - float(st_d.get("last_fired_mono", 0.0))) >= 90.0
+    ):
+        st_d["latched"] = False
+        st_d["in_zone_polls"] = 0
+        st_d["latched_floor"] = None
+    if in_zone_daily:
+        st_d["in_zone_polls"] = int(st_d.get("in_zone_polls", 0)) + 1
+    else:
+        st_d["in_zone_polls"] = 0
+    if daily_warn_newly_fired and in_zone_daily:
+        st_d["latched"] = True
+        st_d["latched_floor"] = daily_floor
+        st_d["last_fired_mono"] = m_now
+
+    # 5. Weekly Loss Limit
+    if st_w["latched"] and st_w.get("latched_stop_wtd") is not None:
+        if (
+            (wk_stop_wtd - float(st_w["latched_stop_wtd"]))
+            >= max(25.0, round(0.10 * wk_full, 2))
+            and (m_now - float(st_w.get("last_fired_mono", 0.0))) >= 45.0
+        ):
+            st_w["latched"] = False
+            st_w["in_zone_polls"] = 0
+            st_w["latched_stop_wtd"] = wk_stop_wtd
+    if (
+        st_w["latched"]
+        and wk_dist >= rearm_wk_dist
+        and (m_now - float(st_w.get("last_fired_mono", 0.0))) >= 120.0
+    ):
+        st_w["latched"] = False
+        st_w["in_zone_polls"] = 0
+        st_w["latched_stop_wtd"] = None
+    if in_zone_wk:
+        st_w["in_zone_polls"] = int(st_w.get("in_zone_polls", 0)) + 1
+    else:
+        st_w["in_zone_polls"] = 0
+    if weekly_warn_newly_fired and in_zone_wk:
+        st_w["latched"] = True
+        st_w["latched_stop_wtd"] = wk_stop_wtd
+        st_w["last_fired_mono"] = m_now
+
+    # Update live Danger-Zone Exit Lock episodes (non-demo, non-alarms-only, non-locked-down)
+    if not is_locked_down and not alarms_only and not in_demo:
+        # Daily Danger-Zone episode (vw_daily cushion, static final warn striking distance, or ratcheted profit lock)
+        daily_ep_rearm_cands = []
+        daily_ep_reason = ""
+        if (
+            vw["vw_daily_mode"] != "off"
+            and in_zone_daily
+            and st_d["in_zone_polls"] >= req_polls
+        ):
+            daily_ep_rearm_cands.append(round(daily_floor + rearm_daily_dist, 2))
+            daily_ep_reason = "vw_daily"
+
+        final_warn_eq = vi.get("final_static_daily_warn_eq")
+        in_static_dz = bool(
+            final_warn_eq is not None
+            and (is_flat or not opt_book_unconfirmed)
+            and confirmed_eq_metric <= float(final_warn_eq)
+            and 0.0 < daily_dist <= max(250.0, round(0.35 * daily_full_leash, 2))
+        )
+        st_d["static_dz_polls"] = (
+            int(st_d.get("static_dz_polls", 0)) + 1 if in_static_dz else 0
+        )
+        if in_static_dz and st_d["static_dz_polls"] >= req_polls:
+            st_rearm_eq = min(
+                round(daily_floor + round(0.92 * daily_full_leash, 2), 2),
+                round(float(final_warn_eq) + RECOVERY_BUFFER_DOLLARS, 2),
+            )
+            daily_ep_rearm_cands.append(st_rearm_eq)
+            if not daily_ep_reason:
+                daily_ep_reason = "static_daily_warn"
+
+        in_ratchet_dz = bool(
+            vi.get("daily_ratchet_unlocked", False)
+            and (is_flat or not opt_book_unconfirmed)
+            and 0.0 < daily_dist <= round(0.25 * daily_full_leash, 2)
+        )
+        st_d["ratchet_dz_polls"] = (
+            int(st_d.get("ratchet_dz_polls", 0)) + 1 if in_ratchet_dz else 0
+        )
+        if in_ratchet_dz and st_d["ratchet_dz_polls"] >= req_polls:
+            rat_buf = round(0.25 * daily_full_leash, 2)
+            rat_rearm_d = min(
+                round(0.92 * daily_full_leash, 2),
+                rat_buf
+                + max(25.0, min(150.0, round(0.15 * daily_full_leash, 2))),
+            )
+            daily_ep_rearm_cands.append(round(daily_floor + rat_rearm_d, 2))
+            if not daily_ep_reason:
+                daily_ep_reason = "ratchet_cushion"
+
+        if daily_ep_rearm_cands:
+            prev_d_ep = _dz_latched_episodes.get("daily")
+            cand_rearm_eq = max(daily_ep_rearm_cands)
+            if start_equity is not None:
+                cand_rearm_pnl = round(cand_rearm_eq - float(start_equity), 2)
+                prev_d_pnl = (
+                    float(prev_d_ep["rearm_pnl"])
+                    if (
+                        isinstance(prev_d_ep, dict)
+                        and prev_d_ep.get("rearm_pnl") is not None
+                    )
+                    else None
+                )
+                best_rearm_pnl = (
+                    max(prev_d_pnl, cand_rearm_pnl)
+                    if prev_d_pnl is not None
+                    else cand_rearm_pnl
+                )
+                best_rearm_eq = round(float(start_equity) + best_rearm_pnl, 2)
+            else:
+                prev_d_rearm = (
+                    float(prev_d_ep.get("rearm_eq", 0.0))
+                    if isinstance(prev_d_ep, dict)
+                    else 0.0
+                )
+                best_rearm_eq = max(prev_d_rearm, cand_rearm_eq)
+                best_rearm_pnl = None
+            _dz_latched_episodes["daily"] = {
+                "rearm_eq": best_rearm_eq,
+                "rearm_pnl": best_rearm_pnl,
+                "s_key": cur_s_key,
+                "reason": daily_ep_reason or "daily_danger_zone",
+                "floor_eq": daily_floor,
+            }
+
+        # H3: Latch active Session Pacing approach thresholds so editing vw_pacing_win_mins=0
+        # or shrinking vw_pacing_rem while Committed cannot clear an active Pacing Danger Zone
+        if in_zone_pt or in_zone_pw:
+            prev_p_ep = _dz_latched_episodes.get("pacing") or {}
+            _dz_latched_episodes["pacing"] = {
+                "s_key": cur_s_key,
+                "eff_p_rem": max(
+                    int(prev_p_ep.get("eff_p_rem", 0)),
+                    eff_p_rem if in_zone_pt else 0,
+                ),
+                "min_win_mins": max(
+                    int(prev_p_ep.get("min_win_mins", 0)),
+                    vw_win_mins if in_zone_pw else 0,
+                ),
+            }
+
+        # Weekly Danger-Zone episode (vw_weekly cushion or today-tripped static weekly warn)
+        if wk_en and not bool(wk_snap.get("weekly_breached_latched", False)):
+            wk_ep_rearm_cands = []
+            wk_ep_reason = ""
+            if (
+                vw["vw_weekly_mode"] != "off"
+                and in_zone_wk
+                and st_w["in_zone_polls"] >= req_polls
+            ):
+                wk_ep_rearm_cands.append(round(wk_stop_wtd + rearm_wk_dist, 2))
+                wk_ep_reason = "vw_weekly"
+
+            warn_wtd_v = wk_snap.get("warn_wtd_pnl")
+            g_wk_dz = (
+                get_weekly_guard_entry(cur_s_key, cfg=c) if cur_s_key else {}
+            )
+            wk_warn_tripped = bool(
+                weekly_warn_newly_fired
+                or (
+                    bool(wk_snap.get("is_weekly_warn", False))
+                    and g_wk_dz.get("warn_fired_week_start")
+                    == wk_snap.get("week_start")
+                )
+            )
+            in_wk_static_dz = bool(
+                warn_wtd_v is not None
+                and (is_flat or not opt_book_unconfirmed)
+                and wk_warn_tripped
+                and confirmed_wtd_metric <= float(warn_wtd_v)
+                and 0.0 < wk_dist <= max(500.0, round(0.35 * wk_full, 2))
+            )
+            st_w["static_dz_polls"] = (
+                int(st_w.get("static_dz_polls", 0)) + 1
+                if in_wk_static_dz
+                else 0
+            )
+            if in_wk_static_dz and st_w["static_dz_polls"] >= req_polls:
+                wk_st_rearm = min(
+                    round(wk_stop_wtd + round(0.92 * wk_full, 2), 2),
+                    round(float(warn_wtd_v) + RECOVERY_BUFFER_DOLLARS, 2),
+                )
+                wk_ep_rearm_cands.append(wk_st_rearm)
+                if not wk_ep_reason:
+                    wk_ep_reason = "static_weekly_warn"
+
+            if wk_ep_rearm_cands:
+                prev_w_ep = _dz_latched_episodes.get("weekly")
+                prev_w_rearm = (
+                    float(prev_w_ep.get("rearm_wtd", -1e12))
+                    if isinstance(prev_w_ep, dict)
+                    else -1e12
+                )
+                _dz_latched_episodes["weekly"] = {
+                    "rearm_wtd": max(prev_w_rearm, max(wk_ep_rearm_cands)),
+                    "s_key": cur_s_key,
+                    "reason": wk_ep_reason or "weekly_danger_zone",
+                    "stop_wtd": wk_stop_wtd,
+                }
+
+    # Hard-stop precedence: suppress all verbal warning audio while updating latches silently
+    if suppress_verbal:
+        if in_zone_consec:
+            st_c["latched"] = True
+        if in_zone_pt:
+            st_pt["latched"] = True
+        if in_zone_pw and end_sweep_key:
+            st_pw["fired_sweep_key"] = end_sweep_key
+        if in_zone_open:
+            st_o["latched"] = True
+        if in_zone_daily:
+            st_d["latched"] = True
+            st_d["latched_floor"] = daily_floor
+        if in_zone_wk:
+            st_w["latched"] = True
+            st_w["latched_stop_wtd"] = wk_stop_wtd
+        snap_out = _publish_dz_snapshot()
+        return {
+            "fired": None,
+            "mode": "off",
+            "text": "",
+            "snapshot": snap_out,
+            "suppressed": True,
+            "seeded": False,
+        }
+
+    # Collect ready verbal warning candidates in strict priority order:
+    # open > binding(daily, weekly) > other(daily, weekly) > consec > pacing
+    cand_open = None
+    if (
+        vw["vw_open_mode"] != "off"
+        and in_zone_open
+        and not st_o["latched"]
+        and st_o["in_zone_polls"] >= 2
+    ):
+        cand_open = {
+            "key": "open",
+            "mode": vw["vw_open_mode"],
+            "phrase": vw["vw_open_phrase"],
+            "dist": open_dist,
+        }
+
+    cand_daily = None
+    if (
+        vw["vw_daily_mode"] != "off"
+        and in_zone_daily
+        and not st_d["latched"]
+        and st_d["in_zone_polls"] >= req_polls
+    ):
+        cand_daily = {
+            "key": "daily",
+            "mode": vw["vw_daily_mode"],
+            "phrase": vw["vw_daily_phrase"],
+            "dist": daily_dist,
+        }
+
+    cand_weekly = None
+    if (
+        vw["vw_weekly_mode"] != "off"
+        and in_zone_wk
+        and not st_w["latched"]
+        and st_w["in_zone_polls"] >= req_polls
+    ):
+        cand_weekly = {
+            "key": "weekly",
+            "mode": vw["vw_weekly_mode"],
+            "phrase": vw["vw_weekly_phrase"],
+            "dist": wk_dist,
+        }
+
+    cand_consec = None
+    if (
+        vw["vw_consec_mode"] != "off"
+        and in_zone_consec
+        and not st_c["latched"]
+        and st_c["in_zone_polls"] >= 2
+    ):
+        cand_consec = {
+            "key": "consec",
+            "mode": vw["vw_consec_mode"],
+            "phrase": vw["vw_consec_phrase"],
+            "rem": max(1, req_losses - cur_streak),
+        }
+
+    cand_pt = None
+    if (
+        vw["vw_pacing_mode"] != "off"
+        and in_zone_pt
+        and not st_pt["latched"]
+        and st_pt["in_zone_polls"] >= 2
+    ):
+        cand_pt = {
+            "key": "pacing_trades",
+            "mode": vw["vw_pacing_mode"],
+            "phrase": vw["vw_pacing_phrase"],
+            "rem": max(1, mt_cap_ev - trades_done_ev),
+        }
+
+    cand_pw = None
+    if (
+        vw["vw_pacing_mode"] != "off"
+        and in_zone_pw
+        and end_sweep_key
+        and st_pw.get("fired_sweep_key") != end_sweep_key
+    ):
+        cand_pw = {
+            "key": "pacing_window",
+            "mode": vw["vw_pacing_mode"],
+            "phrase": vw["vw_pacing_phrase"],
+            "mins": max(1, mins_left_pw),
+        }
+
+    ordered_cands = []
+    if cand_open is not None:
+        ordered_cands.append(cand_open)
+    if cand_daily is not None and cand_weekly is not None:
+        if daily_dist <= wk_dist:
+            ordered_cands.extend([cand_daily, cand_weekly])
+        else:
+            ordered_cands.extend([cand_weekly, cand_daily])
+    elif cand_daily is not None:
+        ordered_cands.append(cand_daily)
+    elif cand_weekly is not None:
+        ordered_cands.append(cand_weekly)
+    if cand_consec is not None:
+        ordered_cands.append(cand_consec)
+    if cand_pt is not None:
+        ordered_cands.append(cand_pt)
+    if cand_pw is not None:
+        ordered_cands.append(cand_pw)
+
+    spacing_ok = bool(
+        _verbal_warn_last_speech_mono <= 0.0
+        or (m_now - float(_verbal_warn_last_speech_mono)) >= 8.0
+    )
+    winner = ordered_cands[0] if (ordered_cands and spacing_ok) else None
+    fired_key = None
+    fired_mode = "off"
+    spoken_text = ""
+
+    if winner is not None:
+        wk_key = winner["key"]
+        fired_key = wk_key
+        fired_mode = winner["mode"]
+        if wk_key == "open":
+            st_o["latched"] = True
+            st_o["last_fired_mono"] = m_now
+        elif wk_key == "daily":
+            st_d["latched"] = True
+            st_d["last_fired_mono"] = m_now
+            st_d["latched_floor"] = daily_floor
+        elif wk_key == "weekly":
+            st_w["latched"] = True
+            st_w["last_fired_mono"] = m_now
+            st_w["latched_stop_wtd"] = wk_stop_wtd
+        elif wk_key == "consec":
+            st_c["latched"] = True
+            st_c["last_fired_mono"] = m_now
+        elif wk_key == "pacing_trades":
+            st_pt["latched"] = True
+            st_pt["last_fired_mono"] = m_now
+        elif wk_key == "pacing_window":
+            st_pw["fired_sweep_key"] = end_sweep_key
+
+        _verbal_warn_last_speech_mono = m_now
+
+        # Zero-race atomic order: stamp sticky 120s hold & publish snapshot BEFORE audio
+        if not in_demo and not alarms_only:
+            _stamp_danger_zone_sticky_hold(
+                wk_key,
+                cur_s_key,
+                now_ts=t_now,
+                now_mono=m_now,
+                poll_epoch=cur_epoch,
+                poll_ad=ad_ref,
+                duration_sec=120.0,
+            )
+
+        priv_now = bool(c.get("privacy_mode", False))
+        spoken_text = format_verbal_warning_callout(
+            wk_key,
+            phrase=winner.get("phrase", ""),
+            privacy_mode=priv_now,
+            rem=winner.get("rem", 1),
+            mins=winner.get("mins", 5),
+            dist=winner.get("dist", 0.0),
+        )
+        has_custom = bool(_sanitize_vw_phrase(winner.get("phrase", "")))
+        log_event(
+            "GUARDRAIL",
+            f"Pre-Lockout Verbal Warning fired (trigger={wk_key}, mode={fired_mode}, "
+            f"privacy={'ON' if priv_now else 'OFF'}, custom_phrase={'yes' if has_custom else 'no'}).",
+        )
+
+    # Atomically publish snapshot and schedule HUD close button sync BEFORE dispatching audio
+    snap_out = _publish_dz_snapshot()
+
+    if winner is not None:
+        abort_snap = int(_verbal_warn_abort_seq)
+        dispatch_verbal_warning_audio(
+            fired_mode,
+            spoken_text,
+            abort_snap,
+            cfg=c,
+            force=False,
+            kind="verbal_warn",
+        )
+
+    return {
+        "fired": fired_key,
+        "mode": fired_mode,
+        "text": spoken_text,
+        "snapshot": snap_out,
+        "suppressed": False,
+        "seeded": False,
     }
 
 
@@ -55776,6 +57663,9 @@ def _apply_pending_baseline_revert(
     _last_flat_rt_score_ctx = None
     first_poll_of_launch = True
     _reset_open_wave_state(cold_launch=True)
+    _reset_verbal_warnings_runtime_state(
+        arm_seed=True, clear_sticky=False, clear_episodes=True
+    )
     _off_session_pending_boundary = None
     if is_rth() or is_after_hours():
         _pm_last_fresh = None
@@ -56768,6 +58658,9 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     first_poll_of_launch = True
                     _launch_grace_pending = False
                     _reset_session_pacing_runtime_state(arm_launch_seed=False)
+                    _reset_verbal_warnings_runtime_state(
+                        arm_seed=True, clear_sticky=True, clear_episodes=True
+                    )
                     _launch_fee_drift_checked = True
                     _launch_live_sync_deferred = False
                     _off_session_reconciled = True
@@ -57205,6 +59098,9 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     first_poll_of_launch = True
                     _launch_grace_pending = False
                     _reset_session_pacing_runtime_state(arm_launch_seed=False)
+                    _reset_verbal_warnings_runtime_state(
+                        arm_seed=True, clear_sticky=False, clear_episodes=True
+                    )
                     _launch_fee_drift_checked = True
                     _launch_live_sync_deferred = False
                     _off_session_reconciled = True
@@ -58854,6 +60750,8 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         )
 
                 lockdown_fired_this_poll = False
+                daily_warn_newly_fired_this_poll = False
+                weekly_warn_newly_fired_this_poll = False
                 _urgent_breach_push_fired_this_poll = bool(
                     int(_lockdown_latch_seq) != _pre_dec_lk_seq
                     or (
@@ -59065,8 +60963,32 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             )
                     elif act_type == "ALARM":
                         _commit_act_seeds(act)
-                        trigger_alarm(act["reason"], mute_btn, act["ctx"])
+                        _ar_l = str(act.get("reason") or "")
+                        _was_already_known_al = bool(
+                            _ar_l in triggered_alarms or _ar_l in _deferred_alarms
+                        )
+                        _fired_al_now = bool(
+                            trigger_alarm(act["reason"], mute_btn, act["ctx"])
+                        )
+                        if (
+                            _fired_al_now
+                            or (
+                                (not _was_already_known_al)
+                                and _settings_suppresses_alarms()
+                            )
+                        ) and any(
+                            _tok in _ar_l
+                            for _tok in (
+                                "Warn 1",
+                                "Warn 2",
+                                "(Tier 1)",
+                                "(Tier 2)",
+                                "(Tier 3)",
+                            )
+                        ):
+                            daily_warn_newly_fired_this_poll = True
                     elif act_type == "WEEKLY_WARN":
+                        weekly_warn_newly_fired_this_poll = True
                         if act.get("s_key"):
                             sync_weekly_guard_checkpoint(
                                 act["s_key"], mark_warn_fired=True, persist=True
@@ -59254,6 +61176,30 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                 0,
                                 lambda: apply_idle_button_config(mute_btn),
                             )
+
+                if (
+                    _poll_still_valid()
+                    and _initial_positions_verified
+                    and not snap_was_cached
+                    and not _intra_flatten_held
+                    and not reverify_deferred_cached
+                ):
+                    try:
+                        evaluate_verbal_warnings_and_danger_zone(
+                            dec,
+                            pos_details,
+                            cfg=config,
+                            poll_ad=poll_ad,
+                            poll_epoch=poll_epoch,
+                            daily_warn_newly_fired=daily_warn_newly_fired_this_poll,
+                            weekly_warn_newly_fired=weekly_warn_newly_fired_this_poll,
+                        )
+                    except Exception as _vw_err:
+                        log_event(
+                            "WARN",
+                            f"Verbal warning / danger-zone evaluator hiccup "
+                            f"({type(_vw_err).__name__}: {_vw_err}).",
+                        )
 
                 if (
                     _poll_still_valid()
@@ -60402,6 +62348,10 @@ _HIDE_NEVER_ASK_QUIT_REASONS = frozenset(
         "daily_breach",
         "done_red",
         "fail_closed",
+        "dz_daily",
+        "dz_weekly",
+        "dz_pacing",
+        "dz_long_streak",
     }
 )
 
@@ -60538,6 +62488,1227 @@ def _get_close_hard_block_reason(from_hud=False):
     ):
         return "in_position"
     return ""
+
+
+_DZ_MINIMIZE_TIP_LINE = (
+    "Click '—' beside this icon anytime to minimize HUD to your Taskbar."
+)
+
+
+def get_danger_zone_exit_lock_info(
+    cfg=None, *, from_hud=True, now_et=None, now_ts=None, now_mono=None
+):
+    """Fail-safe synchronous predicate evaluating Tier 1 of the Hybrid
+    Danger-Zone Exit Lock — hard HUD `'🔒'` lock (`close_app` / `<Alt-F4>`
+    refused) strictly for In-Trade & Short Self-Expiring 'Hot Reflex' Windows:
+      1. Active tracked position open (`from_hud=True` and `not current_is_flat`,
+         preserving the `>= 5` consecutive failure / hard-expired token disconnect
+         rule during any active danger zone).
+      2. `120s` Sticky Post-Warning Cool-Off (`_danger_zone_sticky_until_mono` /
+         persisted `danger_zone_hold_until_epoch`).
+      3. Hot Rolling Loss Streak (`cur_streak >= 1` within `min(window, 300s)` —
+         max 5 minutes from the most recent qualifying loss).
+
+    Every automatic flat Tier 1 lock has a short self-expiring countdown (`<= 5m`)
+    to `0:00`. Longer-lived flat danger zones (Daily/Ratchet Stop proximity,
+    Weekly Loss proximity, Session Pacing, and `> 5m` long-window loss streaks)
+    are evaluated by Tier 2 `evaluate_hud_danger_zone_quit_check()` (clickable `'✕'`
+    -> `7s` non-bypassable confirmation modal).
+
+    Returns `{"locked": bool, "code": str, "badge": str, "tooltip": str}`.
+    Fails open (`locked=False`) on unexpected internal errors so
+    `evaluate_lockout_quit_check()` remains the fallback safeguard."""
+    unlocked = {"locked": False, "code": "", "badge": "", "tooltip": ""}
+    if _programmatic_exit_in_progress or _desktop_tidy_in_progress:
+        return unlocked
+    try:
+        with _config_io_lock:
+            c = cfg if isinstance(cfg, dict) else config
+            ad_cur = active_adapter
+            in_demo_now = bool(
+                is_demo_mode_active(ad_cur)
+                or str(c.get("active_broker", "")).upper() == "DEMO"
+            )
+            dt_et = now_et if now_et is not None else get_eastern_now()
+            today_str = dt_et.strftime("%Y-%m-%d")
+            wk_start_dz = get_week_start_str(today_str)
+            ep_now = float(now_ts) if now_ts is not None else time.time()
+            m_now = float(now_mono) if now_mono is not None else time.monotonic()
+
+            act_brk = str(
+                (getattr(ad_cur, "name", "") if ad_cur is not None else "")
+                or c.get("active_broker", "")
+            ).upper()
+            act_aid = (
+                getattr(ad_cur, "account_id", "") if ad_cur is not None else ""
+            ) or (
+                c.get("brokers", {})
+                .get(act_brk, {})
+                .get("selected_account_id", "")
+            )
+            act_s_key = (
+                get_session_key(act_brk, act_aid)
+                if (not in_demo_now and act_brk and act_aid)
+                else ""
+            )
+            alarms_only_raw, _, _, _, _, _ = apply_commit_week_action_clamps(
+                c, s_key=act_s_key or None, week_start=wk_start_dz
+            )
+            if bool(alarms_only_raw):
+                return unlocked
+
+            sess_items = [
+                (str(sk), dict(sv))
+                for sk, sv in list((c.get("account_sessions") or {}).items())
+                if isinstance(sv, dict) and not str(sk).upper().startswith("DEMO")
+            ]
+
+            # Scan persisted real-account sticky holds & hot streaks even when active_broker == DEMO (H1 / #6B)
+            disk_sticky_rem = 0.0
+            disk_sticky_reason = ""
+            other_acct_disk_sticky_rem = 0.0
+            other_acct_disk_sticky_reason = ""
+            for _sk, sv in sess_items:
+                if sv.get("session_date") and sv.get("session_date") != today_str:
+                    continue
+                try:
+                    sv_dz_ep = float(
+                        sv.get("danger_zone_hold_until_epoch", 0.0) or 0.0
+                    )
+                except Exception:
+                    sv_dz_ep = 0.0
+                if sv_dz_ep > ep_now:
+                    rem_d = min(300.0, sv_dz_ep - ep_now)
+                    rsn_d = str(sv.get("danger_zone_hold_reason") or "").strip()
+                    if rem_d > disk_sticky_rem:
+                        disk_sticky_rem = rem_d
+                        disk_sticky_reason = rsn_d or disk_sticky_reason
+                    if (not act_s_key) or (_sk != act_s_key):
+                        if rem_d > other_acct_disk_sticky_rem:
+                            other_acct_disk_sticky_rem = rem_d
+                            other_acct_disk_sticky_reason = (
+                                rsn_d or other_acct_disk_sticky_reason
+                            )
+
+            # Pre-compute tilt parameters so both DEMO real-account scan & live path share one definition
+            tilt_en = bool(c.get("enable_consec_loss_cooldown", False))
+            tilt_win_sec = (
+                max(0.5, float(c.get("consec_loss_window_mins", 15.0) or 15.0))
+                * 60.0
+            )
+            hot_cap_sec = min(tilt_win_sec, DANGER_ZONE_HOT_STREAK_MAX_SEC)
+            req_l = max(
+                2,
+                int(round(abs(_fp_safe_num(c.get("consec_loss_count", 3), 3.0)))),
+            )
+
+            if in_demo_now:
+                if is_quit_check_window_open(dt_et):
+                    if disk_sticky_rem > 0.0:
+                        rem_fmt_d = _format_countdown_mm_ss(
+                            int(math.ceil(disk_sticky_rem))
+                        )
+                        rsn_lbl_d = (
+                            disk_sticky_reason or "pre-lockout warning"
+                        ).replace("_", " ")
+                        return {
+                            "locked": True,
+                            "code": "sticky_hold",
+                            "badge": f"DANGER HOLD ({rem_fmt_d})",
+                            "tooltip": (
+                                f"HUD Exit Locked — Active Real-Account Danger-Zone Hold ({rem_fmt_d} remaining):\n"
+                                f"• Triggered by active pre-lockout warning ({rsn_lbl_d}).\n"
+                                "• Releases automatically once the 2-minute hold clears.\n"
+                                f"• {_DZ_MINIMIZE_TIP_LINE}"
+                            ),
+                        }
+                    if tilt_en:
+                        demo_hot_rem = 0.0
+                        demo_hot_cnt = 0
+                        demo_hot_nxt = 0
+                        for _sk, sv in sess_items:
+                            if (
+                                sv.get("session_date")
+                                and sv.get("session_date") != today_str
+                            ):
+                                continue
+                            saved_lts_d = (
+                                sv.get("loss_timestamps")
+                                if "loss_timestamps" in sv
+                                else sv.get("recent_loss_timestamps")
+                            ) or ()
+                            v_ts_d = []
+                            for l_ts in saved_lts_d:
+                                if isinstance(l_ts, bool):
+                                    continue
+                                try:
+                                    fv_ts = float(l_ts)
+                                    if 0.0 <= (ep_now - fv_ts) < tilt_win_sec:
+                                        v_ts_d.append(fv_ts)
+                                except (TypeError, ValueError):
+                                    continue
+                            if v_ts_d:
+                                v_ts_d.sort()
+                                rem_d_hot = (v_ts_d[-1] + hot_cap_sec) - ep_now
+                                if rem_d_hot > demo_hot_rem:
+                                    demo_hot_rem = rem_d_hot
+                                    demo_hot_cnt = len(v_ts_d)
+                                    demo_hot_nxt = max(
+                                        1,
+                                        int(
+                                            math.ceil(
+                                                (v_ts_d[0] + tilt_win_sec)
+                                                - ep_now
+                                            )
+                                        ),
+                                    )
+                        if demo_hot_rem > 0.0 and demo_hot_cnt >= 1:
+                            hot_fmt_d = _format_countdown_mm_ss(
+                                int(math.ceil(demo_hot_rem))
+                            )
+                            rst_fmt_d = _format_countdown_mm_ss(
+                                max(demo_hot_nxt, 1)
+                            )
+                            return {
+                                "locked": True,
+                                "code": "loss_streak",
+                                "badge": f"LOSS STREAK ({demo_hot_cnt}/{req_l} · {hot_fmt_d})",
+                                "tooltip": (
+                                    f"HUD Exit Locked — Active Real-Account Hot Loss Streak ({demo_hot_cnt}/{req_l}, {hot_fmt_d} remaining):\n"
+                                    f"• Short post-loss reflex hold clears automatically at 0:00 (streak RST {rst_fmt_d}).\n"
+                                    f"• {_DZ_MINIMIZE_TIP_LINE}"
+                                ),
+                            }
+                return unlocked
+
+            # #10: When a live monotonic sticky hold matches this account in the current process,
+            # trust monotonic time for act_s_key (immune to backward NTP wall-clock jumps),
+            # while still honoring persisted holds on OTHER real accounts or restarts.
+            has_live_mono_hold = bool(
+                float(_danger_zone_sticky_until_mono or 0.0) > 0.0
+                and (
+                    not _danger_zone_sticky_s_key
+                    or not act_s_key
+                    or _danger_zone_sticky_s_key == act_s_key
+                )
+            )
+            sticky_mono_rem = (
+                max(0.0, float(_danger_zone_sticky_until_mono) - m_now)
+                if has_live_mono_hold
+                else 0.0
+            )
+            if has_live_mono_hold:
+                if sticky_mono_rem >= other_acct_disk_sticky_rem:
+                    sticky_rem_s = sticky_mono_rem
+                    sticky_reason = (
+                        str(_danger_zone_sticky_reason or "")
+                        or disk_sticky_reason
+                    )
+                else:
+                    sticky_rem_s = other_acct_disk_sticky_rem
+                    sticky_reason = other_acct_disk_sticky_reason
+            else:
+                sticky_ep_rem = disk_sticky_rem
+                sticky_reason = disk_sticky_reason or str(
+                    _danger_zone_sticky_reason or ""
+                )
+                if (
+                    float(_danger_zone_sticky_until_epoch or 0.0) > ep_now
+                    and (
+                        not _danger_zone_sticky_s_key
+                        or not act_s_key
+                        or _danger_zone_sticky_s_key == act_s_key
+                    )
+                ):
+                    mem_ep_rem = min(
+                        300.0, float(_danger_zone_sticky_until_epoch) - ep_now
+                    )
+                    if mem_ep_rem >= sticky_ep_rem:
+                        sticky_ep_rem = mem_ep_rem
+                        sticky_reason = (
+                            str(_danger_zone_sticky_reason or "") or sticky_reason
+                        )
+                sticky_rem_s = sticky_ep_rem
+
+            # L1: Inspect fresh atomic poll snapshot using monotonic clock primarily
+            # (immune to backward NTP steps), with explicit injected-timestamp fallback
+            rth_now_dz = bool(
+                dt_time(9, 30) <= dt_et.time() < get_rth_close_time(dt_et)
+            )
+            snap = _danger_zone_poll_snapshot
+            snap_fresh = False
+            if isinstance(snap, dict) and not snap.get("in_demo", False):
+                if int(snap.get("epoch", -1)) == int(get_adapter_epoch()) and (
+                    not act_s_key
+                    or not snap.get("s_key")
+                    or str(snap.get("s_key")) == str(act_s_key)
+                ):
+                    hb_age_ts = ep_now - float(snap.get("ts", 0.0) or 0.0)
+                    hb_age_m = m_now - float(snap.get("mono", 0.0) or 0.0)
+                    if now_ts is None:
+                        snap_fresh = bool(0.0 <= hb_age_m <= 45.0)
+                    else:
+                        ts_ok = bool(-2.0 <= hb_age_ts <= 45.0)
+                        mono_ok = (
+                            bool(0.0 <= hb_age_m <= 45.0)
+                            if now_mono is not None
+                            else True
+                        )
+                        snap_fresh = bool(ts_ok and mono_ok)
+            snap_crossed_daily_boundary = bool(
+                snap_fresh
+                and snap.get("rth_now") is not None
+                and bool(snap.get("rth_now")) != rth_now_dz
+                and (not rth_now_dz or bool(c.get("reset_at_925", True)))
+            )
+            daily_ep = (
+                snap.get("daily_episode")
+                if (
+                    snap_fresh
+                    and not is_locked_down
+                    and not snap_crossed_daily_boundary
+                )
+                else None
+            )
+            weekly_ep = (
+                snap.get("weekly_episode")
+                if (snap_fresh and not is_locked_down)
+                else None
+            )
+            pacing_ep = (
+                snap.get("pacing_episode")
+                if (snap_fresh and isinstance(snap.get("pacing_episode"), dict))
+                else None
+            )
+
+            # #5 & #7: Non-destructively compute active rolling loss streak & hot-reflex cap
+            # against `c`'s `tilt_win_sec` without mutating global `recent_loss_timestamps`,
+            # skipping stale disk copy of `act_s_key` when a live session is loaded in memory.
+            best_streak = 0
+            best_hot_rem_s = 0.0
+            hot_streak_cnt = 0
+            hot_next_s = 0
+            skip_act_disk_lts = bool(
+                c is config
+                and ad_cur is not None
+                and act_s_key
+                and (active_session_date is None or active_session_date == today_str)
+                and start_equity is not None
+            )
+            if tilt_en:
+                live_valid = []
+                for l_ts in list(recent_loss_timestamps):
+                    if isinstance(l_ts, bool):
+                        continue
+                    try:
+                        fv_ts = float(l_ts)
+                        if 0.0 <= (ep_now - fv_ts) < tilt_win_sec:
+                            live_valid.append(fv_ts)
+                    except (TypeError, ValueError):
+                        continue
+                best_streak = len(live_valid)
+                if live_valid:
+                    live_valid.sort()
+                    rem_live_hot = (live_valid[-1] + hot_cap_sec) - ep_now
+                    if rem_live_hot > best_hot_rem_s:
+                        best_hot_rem_s = rem_live_hot
+                        hot_streak_cnt = len(live_valid)
+                        hot_next_s = max(
+                            1,
+                            int(
+                                math.ceil(
+                                    (live_valid[0] + tilt_win_sec) - ep_now
+                                )
+                            ),
+                        )
+                for _sk, sv in sess_items:
+                    if skip_act_disk_lts and _sk == act_s_key:
+                        continue
+                    if sv.get("session_date") and sv.get("session_date") != today_str:
+                        continue
+                    saved_lts = (
+                        sv.get("loss_timestamps")
+                        if "loss_timestamps" in sv
+                        else sv.get("recent_loss_timestamps")
+                    ) or ()
+                    valid_ts = []
+                    for l_ts in saved_lts:
+                        if isinstance(l_ts, bool):
+                            continue
+                        try:
+                            fv_ts = float(l_ts)
+                            if 0.0 <= (ep_now - fv_ts) < tilt_win_sec:
+                                valid_ts.append(fv_ts)
+                        except (TypeError, ValueError):
+                            continue
+                    if valid_ts:
+                        valid_ts.sort()
+                        sv_next_s = max(
+                            1, int(math.ceil((valid_ts[0] + tilt_win_sec) - ep_now))
+                        )
+                        if len(valid_ts) > best_streak:
+                            best_streak = len(valid_ts)
+                        rem_sv_hot = (valid_ts[-1] + hot_cap_sec) - ep_now
+                        if rem_sv_hot > best_hot_rem_s:
+                            best_hot_rem_s = rem_sv_hot
+                            hot_streak_cnt = len(valid_ts)
+                            hot_next_s = sv_next_s
+
+            # Position-Bound Lock (H2: active danger zone — Tier 1 or Tier 2 — requires
+            # genuinely sustained outage >= 5 consecutive failures or hard-expired token!)
+            if from_hud and not current_is_flat:
+                pst = get_session_pacing_status(c, now_et=dt_et)
+                pacing_dz_open = False
+                if pst["enabled"]:
+                    vw_dz = sanitize_verbal_warning_fields(c)
+                    trades_done = int(pst["trades_done"])
+                    mt_cap = int(pst["max_cap"])
+                    eff_p_rem = (
+                        max(1, min(vw_dz["vw_pacing_rem"], mt_cap - 1))
+                        if mt_cap >= 2
+                        else 1
+                    )
+                    if isinstance(pacing_ep, dict) and mt_cap >= 2:
+                        eff_p_rem = max(
+                            eff_p_rem,
+                            min(int(pacing_ep.get("eff_p_rem", 0)), mt_cap - 1),
+                        )
+                    in_trades_left = bool(
+                        pst["max_on"]
+                        and mt_cap >= 2
+                        and (mt_cap - eff_p_rem) <= trades_done < mt_cap
+                        and not pst["window_blocked"]
+                    )
+                    et_m = (dt_et.hour * 60) + dt_et.minute
+                    eff_win_m = int(vw_dz["vw_pacing_win_mins"])
+                    if isinstance(pacing_ep, dict):
+                        eff_win_m = max(
+                            eff_win_m, int(pacing_ep.get("min_win_mins", 0))
+                        )
+                    in_win_countdown = bool(
+                        pst["window_on"]
+                        and eff_win_m > 0
+                        and pst["start_m"] <= et_m < pst["eff_end_m"]
+                        and 0 < (pst["eff_end_m"] - et_m) <= eff_win_m
+                    )
+                    rth_c_m = get_rth_close_minutes(dt_et)
+                    is_post_rth_on_rth_win = bool(
+                        pst["end_m"] == rth_c_m and et_m >= rth_c_m
+                    )
+                    confirm_pacing_on = bool(c.get("confirm_quit_on_pacing", True))
+                    mt_hit = bool(
+                        confirm_pacing_on
+                        and pst["max_on"]
+                        and trades_done > 0
+                        and trades_done >= mt_cap
+                    )
+                    win_cutoff_hit = bool(
+                        confirm_pacing_on
+                        and pst["after_window"]
+                        and trades_done > 0
+                        and not is_post_rth_on_rth_win
+                    )
+                    pacing_dz_open = bool(
+                        in_trades_left or in_win_countdown or mt_hit or win_cutoff_hit
+                    )
+
+                in_any_dz_now = bool(
+                    sticky_rem_s > 0.0
+                    or best_streak >= 1
+                    or daily_ep is not None
+                    or pacing_dz_open
+                    or weekly_ep is not None
+                )
+                if in_any_dz_now:
+                    tok_hard_exp = bool(
+                        ad_cur is not None
+                        and getattr(ad_cur, "_token_hard_expired", False)
+                    )
+                    can_escape_disc = bool(
+                        api_disconnect_alerted
+                        and (consecutive_api_failures >= 5 or tok_hard_exp)
+                    )
+                else:
+                    can_escape_disc = bool(
+                        consecutive_api_failures >= 2 or api_disconnect_alerted
+                    )
+                if not can_escape_disc:
+                    return {
+                        "locked": True,
+                        "code": "in_position",
+                        "badge": "IN POSITION",
+                        "tooltip": (
+                            "HUD Exit Locked — Active Tracked Position Open:\n"
+                            "• Close your open daytrade flat before exiting PnL Enforcer.\n"
+                            f"• {_DZ_MINIMIZE_TIP_LINE}"
+                        ),
+                    }
+                return unlocked
+
+            # Active-Hours Gate When Flat (4:00 AM - 8:00 PM ET weekdays; 5:00 PM early close)
+            if current_is_flat and not is_quit_check_window_open(dt_et):
+                return unlocked
+
+            # 1. Sticky Post-Warning Hold (120s — holds even across breach or Done Today)
+            if sticky_rem_s > 0.0:
+                rem_fmt = _format_countdown_mm_ss(int(math.ceil(sticky_rem_s)))
+                rsn_lbl = (sticky_reason or "pre-lockout warning").replace("_", " ")
+                return {
+                    "locked": True,
+                    "code": "sticky_hold",
+                    "badge": f"DANGER HOLD ({rem_fmt})",
+                    "tooltip": (
+                        f"HUD Exit Locked — Danger-Zone Cooling-Off Hold ({rem_fmt} remaining):\n"
+                        f"• Triggered by active pre-lockout warning ({rsn_lbl}).\n"
+                        "• Releases automatically once the 2-minute hold clears.\n"
+                        f"• {_DZ_MINIMIZE_TIP_LINE}"
+                    ),
+                }
+
+            # 2. Hot Rolling Loss Streak (<= min(window, 300s) from most recent qualifying loss)
+            if best_hot_rem_s > 0.0 and hot_streak_cnt >= 1:
+                disp_cnt = hot_streak_cnt
+                hot_fmt = _format_countdown_mm_ss(int(math.ceil(best_hot_rem_s)))
+                rst_fmt = _format_countdown_mm_ss(max(hot_next_s, 1))
+                if tilt_win_sec > DANGER_ZONE_HOT_STREAK_MAX_SEC + 1e-6:
+                    tip_body = (
+                        f"HUD Exit Locked — Hot Loss Streak Reflex Guard ({disp_cnt}/{req_l}, {hot_fmt} remaining):\n"
+                        f"• Short 5-minute post-loss hold releases to clickable '✕' (7s check) at 0:00 (streak RST {rst_fmt}).\n"
+                        "• Unlocks immediately if a qualifying win clears your streak.\n"
+                        f"• {_DZ_MINIMIZE_TIP_LINE}"
+                    )
+                else:
+                    tip_body = (
+                        f"HUD Exit Locked — Active Loss Streak ({disp_cnt}/{req_l}, {hot_fmt} remaining):\n"
+                        "• Unlocks automatically at 0:00 when the rolling streak timer resets (or on a qualifying win).\n"
+                        f"• {_DZ_MINIMIZE_TIP_LINE}"
+                    )
+                return {
+                    "locked": True,
+                    "code": "loss_streak",
+                    "badge": f"LOSS STREAK ({disp_cnt}/{req_l} · {hot_fmt})",
+                    "tooltip": tip_body,
+                }
+
+            return unlocked
+    except Exception as exc:
+        try:
+            log_event(
+                "WARN",
+                f"get_danger_zone_exit_lock_info failed open ({type(exc).__name__}: {exc}).",
+            )
+        except Exception:
+            pass
+        return unlocked
+
+
+def evaluate_hud_danger_zone_quit_check(
+    cfg=None, *, now_et=None, now_ts=None, now_mono=None
+):
+    """Evaluates Tier 2 of the Hybrid Danger-Zone Exit Lock for live HUD exit
+    while flat (`current_is_flat=True`): clickable `'✕'` -> non-bypassable 7s
+    confirmation modal (`allow_never_ask=False`, active even when
+    `confirm_quit_during_lockout=False`) during `is_quit_check_window_open`.
+
+    Covers:
+      1. Active Daily / Ratchet Stop proximity (direct flat distance OR fresh
+         latched `_dz_latched_episodes['daily']`).
+      2. Weekly Loss Limit proximity (direct WTD distance OR fresh latched
+         `_dz_latched_episodes['weekly']`).
+      3. Session Pacing danger zone (`Trades Left`, final `Win Mins` countdown
+         with latched `pacing_episode`, or active intraday pacing cap when
+         `confirm_quit_on_pacing=True`; exempts voluntary green `Done Today`).
+      4. Long-window Loss Streak (`cur_streak >= 1` after the `300s` Tier 1
+         flat hot-lock cap has elapsed).
+
+    Never fires when a Tier 1 hard lock (`locked=True`), Cooldown lock,
+    Demo Mode, Alarms Only, or off-hours window is active."""
+    empty_res = {
+        "should_prompt": False,
+        "reasons": (),
+        "allow_never_ask": False,
+        "badge": "",
+        "countdown_sec": DANGER_ZONE_QUIT_COUNTDOWN_SEC,
+        "dz_detail_text": "",
+        "dz_tooltip": "",
+    }
+    if (
+        _programmatic_exit_in_progress
+        or _desktop_tidy_in_progress
+        or not current_is_flat
+        or dry_run_lock_active
+        or (cooldown_active and not is_demo_mode_active())
+    ):
+        return empty_res
+    try:
+        # #9: Snapshot config & account_sessions under `_config_io_lock`, then release BEFORE
+        # calling ledger/weekly/floor helpers so hover tooltips never stall `data_loop()` saves.
+        with _config_io_lock:
+            c_ref = cfg if isinstance(cfg, dict) else config
+            c_is_global = c_ref is config
+            c = dict(c_ref)
+            ad_cur = active_adapter
+            in_demo_now = bool(
+                is_demo_mode_active(ad_cur)
+                or str(c.get("active_broker", "")).upper() == "DEMO"
+            )
+            if in_demo_now:
+                return empty_res
+
+            dt_et = now_et if now_et is not None else get_eastern_now()
+            if not is_quit_check_window_open(dt_et):
+                return empty_res
+
+            today_str = dt_et.strftime("%Y-%m-%d")
+            wk_start_dz = get_week_start_str(today_str)
+            ep_now = float(now_ts) if now_ts is not None else time.time()
+            m_now = float(now_mono) if now_mono is not None else time.monotonic()
+
+            act_brk = str(
+                (getattr(ad_cur, "name", "") if ad_cur is not None else "")
+                or c.get("active_broker", "")
+            ).upper()
+            act_aid = (
+                getattr(ad_cur, "account_id", "") if ad_cur is not None else ""
+            ) or (
+                c.get("brokers", {})
+                .get(act_brk, {})
+                .get("selected_account_id", "")
+            )
+            act_s_key = (
+                get_session_key(act_brk, act_aid)
+                if (act_brk and act_aid)
+                else ""
+            )
+            alarms_only_raw, _, _, _, _, _ = apply_commit_week_action_clamps(
+                c, s_key=act_s_key or None, week_start=wk_start_dz
+            )
+            if bool(alarms_only_raw):
+                return empty_res
+
+            priv_on = bool(c.get("privacy_mode", False))
+            vw_dz = sanitize_verbal_warning_fields(c)
+            sess_items = [
+                (str(sk), dict(sv))
+                for sk, sv in list((c.get("account_sessions") or {}).items())
+                if isinstance(sv, dict) and not str(sk).upper().startswith("DEMO")
+            ]
+            loss_ts_snap = list(recent_loss_timestamps)
+            act_sess_date_q = active_session_date
+            act_done_q = bool(done_for_today)
+            act_locked_q = bool(is_locked_down)
+            act_start_eq_q = start_equity
+            act_last_flat_eq_q = last_flat_equity
+            act_b_arch_q = (
+                dict(_baseline_archive)
+                if isinstance(_baseline_archive, dict)
+                else None
+            )
+            reanchor_pend = bool(force_reanchor or _manual_reanchor_pending)
+            snap = _danger_zone_poll_snapshot
+            cur_epoch_q = int(get_adapter_epoch())
+
+        # Tier 1 hard lock takes strict precedence over Tier 2 modal
+        t1_info = get_danger_zone_exit_lock_info(
+            c_ref,
+            from_hud=True,
+            now_et=dt_et,
+            now_ts=ep_now,
+            now_mono=m_now,
+        )
+        if t1_info.get("locked"):
+            return empty_res
+
+        act_done_red_dz = bool(
+            act_done_q
+            and _is_done_today_red_for_quit_check(
+                today_str,
+                False,
+                True,
+                act_sess_date_q,
+                act_start_eq_q,
+                act_last_flat_eq_q,
+                act_s_key,
+                act_b_arch_q,
+                sess_items,
+            )
+        )
+        act_done_green_dz = bool(
+            act_done_q
+            and (act_sess_date_q is None or act_sess_date_q == today_str)
+            and not act_done_red_dz
+        )
+
+        # Inspect fresh monotonic snapshot for latched episodes (tamper protection)
+        rth_now_q = bool(
+            dt_time(9, 30) <= dt_et.time() < get_rth_close_time(dt_et)
+        )
+        snap_fresh = False
+        if isinstance(snap, dict) and not snap.get("in_demo", False):
+            if int(snap.get("epoch", -1)) == cur_epoch_q and (
+                not act_s_key
+                or not snap.get("s_key")
+                or str(snap.get("s_key")) == str(act_s_key)
+            ):
+                hb_age_ts = ep_now - float(snap.get("ts", 0.0) or 0.0)
+                hb_age_m = m_now - float(snap.get("mono", 0.0) or 0.0)
+                if now_ts is None:
+                    snap_fresh = bool(0.0 <= hb_age_m <= 45.0)
+                else:
+                    ts_ok = bool(-2.0 <= hb_age_ts <= 45.0)
+                    mono_ok = (
+                        bool(0.0 <= hb_age_m <= 45.0)
+                        if now_mono is not None
+                        else True
+                    )
+                    snap_fresh = bool(ts_ok and mono_ok)
+        # #2: Drop prior-window daily_ep immediately across 9:30 AM / 4:00 PM boundary
+        snap_crossed_daily_boundary = bool(
+            snap_fresh
+            and snap.get("rth_now") is not None
+            and bool(snap.get("rth_now")) != rth_now_q
+            and (not rth_now_q or bool(c.get("reset_at_925", True)))
+        )
+        daily_ep = (
+            snap.get("daily_episode")
+            if (
+                snap_fresh
+                and not act_locked_q
+                and not snap_crossed_daily_boundary
+            )
+            else None
+        )
+        weekly_ep = (
+            snap.get("weekly_episode")
+            if (snap_fresh and not act_locked_q)
+            else None
+        )
+        pacing_ep = (
+            snap.get("pacing_episode")
+            if (snap_fresh and isinstance(snap.get("pacing_episode"), dict))
+            else None
+        )
+
+        reasons = []
+        primary_badge = ""
+        primary_detail = ""
+        primary_tip = ""
+
+        eff_start_q = (
+            float(act_start_eq_q)
+            if (
+                act_start_eq_q is not None
+                and float(act_start_eq_q) > 0.0
+                and (
+                    act_sess_date_q is None
+                    or act_sess_date_q == today_str
+                )
+            )
+            else None
+        )
+        flat_eq_q = (
+            float(act_last_flat_eq_q)
+            if (
+                act_last_flat_eq_q is not None
+                and float(act_last_flat_eq_q) > 0.0
+                and (
+                    act_sess_date_q is None
+                    or act_sess_date_q == today_str
+                )
+            )
+            else None
+        )
+        if (
+            flat_eq_q is None
+            and snap_fresh
+            and snap.get("is_flat")
+            and snap.get("daily_floor") is not None
+            and snap.get("daily_dist") is not None
+        ):
+            flat_eq_q = round(
+                float(snap["daily_floor"]) + float(snap["daily_dist"]), 2
+            )
+
+        # 1. Active Daily / Ratchet Stop Proximity (direct flat distance OR latched episode)
+        if not act_locked_q and not act_done_green_dz and not reanchor_pend:
+            direct_daily_hit = False
+            d_dist_val = None
+            d_st_pnl_val = None
+            d_short_lbl = "Daily Stop"
+            if eff_start_q is not None and flat_eq_q is not None:
+                eff_hwm_q = _get_effective_rulebook_hwm_equity(
+                    cfg=c,
+                    rth_mode=rth_now_q,
+                    start_eq=eff_start_q,
+                    hwm_eq=None,
+                    last_flat_eq=flat_eq_q,
+                    s_key=act_s_key or None,
+                    now_et=dt_et,
+                )
+                if eff_hwm_q is None or eff_hwm_q < eff_start_q:
+                    eff_hwm_q = eff_start_q
+                (
+                    d_fl_eq,
+                    d_st_pnl,
+                    _d_tag,
+                    d_short,
+                    _,
+                    _,
+                ) = describe_active_floor(
+                    cfg=c,
+                    rth_mode=rth_now_q,
+                    start_eq=eff_start_q,
+                    hwm_eq=eff_hwm_q,
+                    s_key=act_s_key or None,
+                    include_weekly=False,
+                )
+                if d_fl_eq is not None:
+                    d_dist_val = round(float(flat_eq_q) - float(d_fl_eq), 2)
+                    d_st_pnl_val = float(d_st_pnl)
+                    d_short_lbl = str(d_short or "Daily Stop")
+                    max_rp_q = round(float(eff_hwm_q) - float(eff_start_q), 2)
+                    pm_max_q = float(c.get("pm_max_loss", 1500.0))
+                    pm_lock_q = bool(c.get("enable_pm_lock", True))
+                    pm_trig_q = float(c.get("pm_lock_trigger", 500.0))
+                    t1_max_q = float(c.get("t1_max_loss", 2000.0))
+                    t2_on_q = bool(c.get("enable_t2", True))
+                    t2_trig_q = float(c.get("t2_trigger", 250.0))
+                    t2_max_q = float(c.get("t2_max_loss", -1000.0))
+                    t3_on_q = bool(c.get("enable_t3", True))
+                    t3_trig_q = float(c.get("t3_trigger", 500.0))
+                    t3_max_q = float(c.get("t3_max_loss", -500.0))
+                    t4_on_q = bool(c.get("enable_t4", True))
+                    t4_trig_q = float(c.get("t4_trigger", 1000.0))
+                    d_full_leash_q, _, _ = _compute_leash_metrics(
+                        d_dist_val,
+                        float(d_fl_eq),
+                        float(eff_hwm_q),
+                        rth_now_q,
+                        pm_max_q,
+                        pm_lock_q,
+                        pm_trig_q,
+                        t1_max_q,
+                        t2_on_q,
+                        t2_trig_q,
+                        t3_on_q,
+                        t3_trig_q,
+                        t4_on_q,
+                        t4_trig_q,
+                        max_rp_q,
+                        False,
+                    )
+                    d_ratchet_q = (
+                        bool(pm_lock_q and max_rp_q >= pm_trig_q)
+                        if not rth_now_q
+                        else bool(
+                            (t4_on_q and max_rp_q >= t4_trig_q)
+                            or (t3_on_q and max_rp_q >= t3_trig_q)
+                            or (t2_on_q and max_rp_q >= t2_trig_q)
+                        )
+                    )
+                    # #1: Exact underscore config keys & > 0 gate matching evaluate_stop_decisions()
+                    if not rth_now_q:
+                        if pm_lock_q and max_rp_q >= pm_trig_q:
+                            f_warn_eq = None
+                        else:
+                            pm_w1_v = abs(float(c.get("pm_warn_1", 500.0) or 0.0))
+                            pm_w2_v = abs(float(c.get("pm_warn_2", 1000.0) or 0.0))
+                            pm_w_eqs = []
+                            if bool(c.get("enable_pm_warn_1", True)) and pm_w1_v > 0.0:
+                                pm_w_eqs.append(round(eff_start_q - pm_w1_v, 2))
+                            if bool(c.get("enable_pm_warn_2", True)) and pm_w2_v > 0.0:
+                                pm_w_eqs.append(round(eff_start_q - pm_w2_v, 2))
+                            abv = [w for w in pm_w_eqs if w > float(d_fl_eq)]
+                            f_warn_eq = (
+                                min(abv)
+                                if abv
+                                else (min(pm_w_eqs) if pm_w_eqs else None)
+                            )
+                    else:
+                        _, eff_t2_q, eff_t3_q = _get_effective_rth_tier_stops(
+                            t1_max_q, t2_on_q, t2_max_q, t3_on_q, t3_max_q
+                        )
+                        if t4_on_q and max_rp_q >= t4_trig_q:
+                            f_warn_eq = None
+                        elif t3_on_q and max_rp_q >= t3_trig_q:
+                            f_warn_eq = (
+                                round(eff_start_q, 2) if eff_t3_q < 0 else None
+                            )
+                        elif t2_on_q and max_rp_q >= t2_trig_q:
+                            f_warn_eq = (
+                                round(eff_start_q, 2) if eff_t2_q < 0 else None
+                            )
+                        else:
+                            t1_w1_v = abs(float(c.get("t1_warn_1", 1000.0) or 0.0))
+                            t1_w2_v = abs(float(c.get("t1_warn_2", 1500.0) or 0.0))
+                            t1_w_eqs = []
+                            if bool(c.get("enable_t1_warn_1", True)) and t1_w1_v > 0.0:
+                                t1_w_eqs.append(round(eff_start_q - t1_w1_v, 2))
+                            if bool(c.get("enable_t1_warn_2", True)) and t1_w2_v > 0.0:
+                                t1_w_eqs.append(round(eff_start_q - t1_w2_v, 2))
+                            abv = [w for w in t1_w_eqs if w > float(d_fl_eq)]
+                            f_warn_eq = (
+                                min(abv)
+                                if abv
+                                else (min(t1_w_eqs) if t1_w_eqs else None)
+                            )
+                    if vw_dz["vw_daily_unit"] == "pct":
+                        eff_d_buf = round(
+                            d_full_leash_q * (vw_dz["vw_daily_val"] / 100.0),
+                            2,
+                        )
+                    else:
+                        eff_d_buf = min(
+                            vw_dz["vw_daily_val"],
+                            round(0.75 * d_full_leash_q, 2),
+                        )
+                    eff_d_buf = max(1.0, eff_d_buf)
+                    hit_vw_d = bool(
+                        vw_dz["vw_daily_mode"] != "off"
+                        and 0.0 < d_dist_val <= eff_d_buf
+                    )
+                    hit_static_d = bool(
+                        f_warn_eq is not None
+                        and float(flat_eq_q) <= float(f_warn_eq)
+                        and 0.0
+                        < d_dist_val
+                        <= max(250.0, round(0.35 * d_full_leash_q, 2))
+                    )
+                    hit_ratchet_d = bool(
+                        d_ratchet_q
+                        and 0.0 < d_dist_val <= round(0.25 * d_full_leash_q, 2)
+                    )
+                    direct_daily_hit = bool(
+                        hit_vw_d or hit_static_d or hit_ratchet_d
+                    )
+
+            if direct_daily_hit or isinstance(daily_ep, dict):
+                reasons.append("dz_daily")
+                if not primary_badge:
+                    primary_badge = "DAILY DANGER ZONE"
+                    if priv_on:
+                        primary_detail = (
+                            "You are approaching your active Daily Stop. "
+                            "Exiting closes PnL Enforcer and turns off your stops — "
+                            "only exit if your broker is closed for the day."
+                        )
+                        primary_tip = (
+                            "Approaching your active Daily Stop (amounts hidden in Privacy Mode)."
+                        )
+                    elif direct_daily_hit and d_dist_val is not None:
+                        st_s = (
+                            f" ({format_dollar(d_st_pnl_val)})"
+                            if d_st_pnl_val is not None
+                            else ""
+                        )
+                        primary_detail = (
+                            f"You are ${d_dist_val:,.2f} away from your active {d_short_lbl}{st_s}. "
+                            "Exiting closes PnL Enforcer and turns off your stops — "
+                            "only exit if your broker is closed for the day."
+                        )
+                        primary_tip = (
+                            f"${d_dist_val:,.2f} from your active {d_short_lbl}{st_s}."
+                        )
+                    else:
+                        primary_detail = (
+                            "You recently entered your active Daily Stop danger zone and Net PnL "
+                            "has not yet recovered safely. Exiting closes PnL Enforcer and turns off "
+                            "your stops — only exit if your broker is closed for the day."
+                        )
+                        primary_tip = (
+                            "Active Daily Stop danger zone (waiting for Net PnL recovery)."
+                        )
+
+        # 2. Weekly Loss Limit Proximity (direct WTD distance OR latched episode)
+        if not act_locked_q and not act_done_green_dz and not reanchor_pend:
+            direct_wk_hit = False
+            wk_dist_val = None
+            wk_stop_val = None
+            if bool(c.get("enable_weekly_loss_limit", False)):
+                live_seg_net_q = (
+                    _round_cents(float(flat_eq_q) - float(eff_start_q))
+                    if (eff_start_q is not None and flat_eq_q is not None)
+                    else None
+                )
+                wk_snap_q = get_live_weekly_status_snapshot(
+                    cfg=c,
+                    s_key=act_s_key or None,
+                    today_str=today_str,
+                    start_eq=eff_start_q,
+                    live_seg_net_pnl=live_seg_net_q,
+                )
+                if wk_snap_q.get("enabled") and not bool(
+                    wk_snap_q.get("weekly_breached_latched", False)
+                ):
+                    wk_full_q = max(
+                        1.0,
+                        abs(
+                            float(
+                                wk_snap_q.get(
+                                    "max_loss",
+                                    c.get("weekly_max_loss", 3000.0),
+                                )
+                                or 3000.0
+                            )
+                        ),
+                    )
+                    wk_stop_val = float(
+                        wk_snap_q.get("stop_wtd_pnl", -wk_full_q)
+                        or -wk_full_q
+                    )
+                    wtd_cur_q = float(
+                        wk_snap_q.get("wtd_true_net_pnl", 0.0) or 0.0
+                    )
+                    wk_dist_val = round(wtd_cur_q - wk_stop_val, 2)
+                    if vw_dz["vw_weekly_unit"] == "pct":
+                        eff_w_buf = round(
+                            wk_full_q * (vw_dz["vw_weekly_val"] / 100.0), 2
+                        )
+                    else:
+                        eff_w_buf = min(
+                            vw_dz["vw_weekly_val"],
+                            round(0.75 * wk_full_q, 2),
+                        )
+                    eff_w_buf = max(1.0, eff_w_buf)
+                    hit_vw_w = bool(
+                        vw_dz["vw_weekly_mode"] != "off"
+                        and 0.0 < wk_dist_val <= eff_w_buf
+                    )
+                    warn_wtd_q = wk_snap_q.get("warn_wtd_pnl")
+                    hit_static_w = bool(
+                        warn_wtd_q is not None
+                        and wtd_cur_q <= float(warn_wtd_q)
+                        and 0.0
+                        < wk_dist_val
+                        <= max(500.0, round(0.35 * wk_full_q, 2))
+                    )
+                    direct_wk_hit = bool(hit_vw_w or hit_static_w)
+
+            if direct_wk_hit or isinstance(weekly_ep, dict):
+                reasons.append("dz_weekly")
+                if not primary_badge:
+                    primary_badge = "WEEKLY DANGER ZONE"
+                    if priv_on:
+                        primary_detail = (
+                            "You are approaching your Weekly Loss Limit. "
+                            "Exiting closes PnL Enforcer and turns off your stops — "
+                            "only exit if your broker is closed for the day."
+                        )
+                        primary_tip = (
+                            "Approaching your Weekly Loss Limit (amounts hidden in Privacy Mode)."
+                        )
+                    elif direct_wk_hit and wk_dist_val is not None:
+                        primary_detail = (
+                            f"You are ${wk_dist_val:,.2f} away from your Weekly Loss Limit "
+                            f"({format_dollar(wk_stop_val)} WTD). Exiting closes PnL Enforcer "
+                            "and turns off your stops — only exit if your broker is closed for the day."
+                        )
+                        primary_tip = (
+                            f"${wk_dist_val:,.2f} from your Weekly Loss Limit ({format_dollar(wk_stop_val)} WTD)."
+                        )
+                    else:
+                        primary_detail = (
+                            "You recently entered your Weekly Loss Limit danger zone and WTD PnL "
+                            "has not yet recovered safely. Exiting closes PnL Enforcer and turns off "
+                            "your stops — only exit if your broker is closed for the day."
+                        )
+                        primary_tip = (
+                            "Active Weekly Loss Limit danger zone (waiting for WTD PnL recovery)."
+                        )
+
+        # 3. Session Pacing Danger Zone (Trades Left, Win Mins countdown, or post-cap when lockout quit-check off)
+        pst = get_session_pacing_status(c, now_et=dt_et)
+        if pst["enabled"] and not act_done_green_dz:
+            trades_done = int(pst["trades_done"])
+            mt_cap = int(pst["max_cap"])
+            confirm_pacing_on = bool(c.get("confirm_quit_on_pacing", True))
+            confirm_lockout_on = bool(c.get("confirm_quit_during_lockout", True))
+            eff_p_rem = (
+                max(1, min(vw_dz["vw_pacing_rem"], mt_cap - 1))
+                if mt_cap >= 2
+                else 1
+            )
+            if isinstance(pacing_ep, dict) and mt_cap >= 2:
+                eff_p_rem = max(
+                    eff_p_rem,
+                    min(int(pacing_ep.get("eff_p_rem", 0)), mt_cap - 1),
+                )
+            pacing_tr_armed = bool(
+                confirm_pacing_on
+                or vw_dz["vw_pacing_mode"] != "off"
+                or (
+                    isinstance(pacing_ep, dict)
+                    and int(pacing_ep.get("eff_p_rem", 0)) > 0
+                )
+            )
+            in_trades_left = bool(
+                pacing_tr_armed
+                and pst["max_on"]
+                and mt_cap >= 2
+                and (mt_cap - eff_p_rem) <= trades_done < mt_cap
+                and not pst["window_blocked"]
+            )
+            et_m = (dt_et.hour * 60) + dt_et.minute
+            eff_win_m = int(vw_dz["vw_pacing_win_mins"])
+            if isinstance(pacing_ep, dict):
+                eff_win_m = max(
+                    eff_win_m, int(pacing_ep.get("min_win_mins", 0))
+                )
+            pacing_win_armed = bool(
+                (confirm_pacing_on and trades_done > 0)
+                or vw_dz["vw_pacing_mode"] != "off"
+                or (
+                    isinstance(pacing_ep, dict)
+                    and int(pacing_ep.get("min_win_mins", 0)) > 0
+                )
+            )
+            in_win_countdown = bool(
+                pacing_win_armed
+                and pst["window_on"]
+                and eff_win_m > 0
+                and pst["start_m"] <= et_m < pst["eff_end_m"]
+                and 0 < (pst["eff_end_m"] - et_m) <= eff_win_m
+            )
+            rth_c_m = get_rth_close_minutes(dt_et)
+            is_post_rth_on_rth_win = bool(
+                pst["end_m"] == rth_c_m and et_m >= rth_c_m
+            )
+            # #4: When confirm_quit_during_lockout=True, leave post-cap mt_hit / win_cutoff_hit
+            # to evaluate_lockout_quit_check() so 'Exit & Mute Pacing Check' (confirm_quit_on_pacing)
+            # remains usable; when confirm_quit_during_lockout=False, Tier 2 still guards post-cap.
+            mt_hit = bool(
+                (not confirm_lockout_on)
+                and confirm_pacing_on
+                and pst["max_on"]
+                and trades_done > 0
+                and trades_done >= mt_cap
+            )
+            win_cutoff_hit = bool(
+                (not confirm_lockout_on)
+                and confirm_pacing_on
+                and pst["after_window"]
+                and trades_done > 0
+                and not is_post_rth_on_rth_win
+            )
+            if in_trades_left or in_win_countdown or mt_hit or win_cutoff_hit:
+                reasons.append("dz_pacing")
+                if in_win_countdown:
+                    mins_l = max(1, int(pst["eff_end_m"] - et_m))
+                    p_line = f"Trading Window cutoff in {mins_l}m ({pst['win_compact']} ET)."
+                elif in_trades_left:
+                    rem_t = max(1, mt_cap - trades_done)
+                    p_line = f"{rem_t} trade{'s' if rem_t != 1 else ''} remaining before your daily cap ({trades_done}/{mt_cap})."
+                else:
+                    p_line = f"Intraday Session Pacing cap is active ({trades_done}/{mt_cap} trades · {pst['win_compact']} ET)."
+                if not primary_badge:
+                    primary_badge = "PACING DANGER ZONE"
+                    primary_detail = (
+                        f"{p_line} Exiting closes PnL Enforcer and turns off your stops — "
+                        "only exit if your broker is closed for the day."
+                    )
+                    primary_tip = p_line
+
+        # 4. Long-Window Loss Streak (cur_streak >= 1 after 300s Tier 1 hot-lock cap elapsed)
+        tilt_en = bool(c.get("enable_consec_loss_cooldown", False))
+        if tilt_en:
+            tilt_win_sec = (
+                max(
+                    0.5,
+                    float(c.get("consec_loss_window_mins", 15.0) or 15.0),
+                )
+                * 60.0
+            )
+            req_l = max(
+                2,
+                int(
+                    round(abs(_fp_safe_num(c.get("consec_loss_count", 3), 3.0)))
+                ),
+            )
+            live_valid_t2 = []
+            for l_ts in loss_ts_snap:
+                if isinstance(l_ts, bool):
+                    continue
+                try:
+                    fv_ts = float(l_ts)
+                    if 0.0 <= (ep_now - fv_ts) < tilt_win_sec:
+                        live_valid_t2.append(fv_ts)
+                except (TypeError, ValueError):
+                    continue
+            best_streak = len(live_valid_t2)
+            best_next_s = 0
+            if live_valid_t2:
+                live_valid_t2.sort()
+                best_next_s = max(
+                    1,
+                    int(math.ceil((live_valid_t2[0] + tilt_win_sec) - ep_now)),
+                )
+            skip_act_disk_t2 = bool(
+                c_is_global
+                and ad_cur is not None
+                and act_s_key
+                and (act_sess_date_q is None or act_sess_date_q == today_str)
+                and act_start_eq_q is not None
+            )
+            for _sk, sv in sess_items:
+                if skip_act_disk_t2 and _sk == act_s_key:
+                    continue
+                if sv.get("session_date") and sv.get("session_date") != today_str:
+                    continue
+                saved_lts = (
+                    sv.get("loss_timestamps")
+                    if "loss_timestamps" in sv
+                    else sv.get("recent_loss_timestamps")
+                ) or ()
+                valid_ts = []
+                for l_ts in saved_lts:
+                    if isinstance(l_ts, bool):
+                        continue
+                    try:
+                        fv_ts = float(l_ts)
+                        if 0.0 <= (ep_now - fv_ts) < tilt_win_sec:
+                            valid_ts.append(fv_ts)
+                    except (TypeError, ValueError):
+                        continue
+                if len(valid_ts) > best_streak:
+                    valid_ts.sort()
+                    best_streak = len(valid_ts)
+                    best_next_s = max(
+                        1, int(math.ceil((valid_ts[0] + tilt_win_sec) - ep_now))
+                    )
+            if best_streak >= 1:
+                reasons.append("dz_long_streak")
+                rst_str = _format_countdown_mm_ss(max(1, best_next_s))
+                if not primary_badge:
+                    primary_badge = f"LOSS STREAK ({best_streak}/{req_l})"
+                    primary_detail = (
+                        f"You still have an active rolling loss streak ({best_streak}/{req_l}, "
+                        f"resets in {rst_str}). Exiting closes PnL Enforcer and turns off your stops — "
+                        "only exit if your broker is closed for the day."
+                    )
+                    primary_tip = (
+                        f"Active rolling loss streak ({best_streak}/{req_l}, RST {rst_str})."
+                    )
+
+        if not reasons:
+            return empty_res
+        return {
+            "should_prompt": True,
+            "reasons": tuple(reasons),
+            "allow_never_ask": False,
+            "badge": primary_badge or "DANGER ZONE CHECK",
+            "countdown_sec": DANGER_ZONE_QUIT_COUNTDOWN_SEC,
+            "dz_detail_text": primary_detail,
+            "dz_tooltip": primary_tip,
+        }
+    except Exception as exc:
+        try:
+            log_event(
+                "WARN",
+                f"evaluate_hud_danger_zone_quit_check failed open ({type(exc).__name__}: {exc}).",
+            )
+        except Exception:
+            pass
+        return empty_res
 
 
 def evaluate_lockout_quit_check(
@@ -60990,6 +64161,155 @@ def should_prompt_lockout_quit_check(
     )
 
 
+def _evaluate_standalone_preflight_quit_check(cfg=None, *, now_et=None, now_ts=None):
+    """Standalone Pre-Flight (`parent is None and not _is_live_hud_running()`)
+    quit check wrapper: preserves `evaluate_lockout_quit_check()` verbatim while
+    escalating any active persisted `danger_zone_hold_until_epoch > ep_now` or
+    active `tilt_streak` to a 10s cooling-off countdown (`allow_never_ask=False`)
+    so offline/expired-token users are never trapped in an unlaunchable window."""
+    q_ev = evaluate_lockout_quit_check(
+        cfg,
+        from_preflight=True,
+        hud_running=False,
+        force=False,
+        now_et=now_et,
+        now_ts=now_ts,
+    )
+    if _programmatic_exit_in_progress or _desktop_tidy_in_progress:
+        return q_ev
+    try:
+        # #8: Snapshot config & account_sessions under `_config_io_lock`, pass `s_key`,
+        # and override stale pacing badge when `danger_zone_hold` escalates the modal.
+        with _config_io_lock:
+            c = cfg if isinstance(cfg, dict) else config
+            ad_cur = active_adapter
+            in_demo = bool(
+                is_demo_mode_active(ad_cur)
+                or str(c.get("active_broker", "")).upper() == "DEMO"
+            )
+            dt_et = now_et if now_et is not None else get_eastern_now()
+            if not is_quit_check_window_open(dt_et):
+                return q_ev
+            today_str = dt_et.strftime("%Y-%m-%d")
+            ep_now = float(now_ts) if now_ts is not None else time.time()
+            act_brk_sa = str(
+                (getattr(ad_cur, "name", "") if ad_cur is not None else "")
+                or c.get("active_broker", "")
+            ).upper()
+            act_aid_sa = (
+                getattr(ad_cur, "account_id", "") if ad_cur is not None else ""
+            ) or (
+                c.get("brokers", {})
+                .get(act_brk_sa, {})
+                .get("selected_account_id", "")
+            )
+            act_s_key_sa = (
+                get_session_key(act_brk_sa, act_aid_sa)
+                if (not in_demo and act_brk_sa and act_aid_sa)
+                else ""
+            )
+            alarms_only_raw, _, _, _, _, _ = apply_commit_week_action_clamps(
+                c,
+                s_key=act_s_key_sa or None,
+                week_start=get_week_start_str(today_str),
+            )
+            if bool(alarms_only_raw):
+                return q_ev
+            sess_items_sa = [
+                (str(sk), dict(sv))
+                for sk, sv in list((c.get("account_sessions") or {}).items())
+                if isinstance(sv, dict) and not str(sk).upper().startswith("DEMO")
+            ]
+            tilt_en_sa = bool(c.get("enable_consec_loss_cooldown", False))
+            tilt_win_s_sa = (
+                max(0.5, float(c.get("consec_loss_window_mins", 15.0) or 15.0))
+                * 60.0
+            )
+            tilt_req_sa = max(
+                2,
+                int(round(abs(_fp_safe_num(c.get("consec_loss_count", 3), 3.0)))),
+            )
+            loss_ts_sa = list(recent_loss_timestamps)
+            dz_hold_active = bool(
+                (not in_demo)
+                and float(_danger_zone_sticky_until_epoch or 0.0) > ep_now
+            )
+
+        # H1 & M2: Always scan real non-DEMO account_sessions for persisted sticky holds
+        # and active rolling loss streaks (even if active_broker == DEMO or confirm_quit_during_lockout=False)
+        direct_tilt_cnt = 0
+        if tilt_en_sa and not in_demo:
+            for l_ts in loss_ts_sa:
+                if isinstance(l_ts, (int, float)) and not isinstance(l_ts, bool):
+                    if 0.0 <= (ep_now - float(l_ts)) < tilt_win_s_sa:
+                        direct_tilt_cnt += 1
+        for _sk, sv in sess_items_sa:
+            if sv.get("session_date") and sv.get("session_date") != today_str:
+                continue
+            try:
+                if float(sv.get("danger_zone_hold_until_epoch", 0.0) or 0.0) > ep_now:
+                    dz_hold_active = True
+            except Exception:
+                pass
+            if tilt_en_sa:
+                saved_lts = (
+                    sv.get("loss_timestamps")
+                    if "loss_timestamps" in sv
+                    else sv.get("recent_loss_timestamps")
+                ) or ()
+                sv_t_cnt = 0
+                for l_ts in saved_lts:
+                    if isinstance(l_ts, bool):
+                        continue
+                    try:
+                        if 0.0 <= (ep_now - float(l_ts)) < tilt_win_s_sa:
+                            sv_t_cnt += 1
+                    except (TypeError, ValueError):
+                        continue
+                if sv_t_cnt > direct_tilt_cnt:
+                    direct_tilt_cnt = sv_t_cnt
+
+        reasons_l = list(q_ev.get("reasons") or ())
+        has_tilt = bool(("tilt_streak" in reasons_l) or (direct_tilt_cnt >= 1))
+        if dz_hold_active or has_tilt:
+            if dz_hold_active and "danger_zone_hold" not in reasons_l:
+                reasons_l.insert(0, "danger_zone_hold")
+            if has_tilt and "tilt_streak" not in reasons_l:
+                reasons_l.append("tilt_streak")
+            q_out = dict(q_ev)
+            q_out["should_prompt"] = True
+            q_out["reasons"] = tuple(reasons_l)
+            q_out["allow_never_ask"] = False
+            q_out["countdown_sec"] = max(
+                float(q_out.get("countdown_sec", 0.0) or 0.0),
+                float(COMMIT_QUIT_COUNTDOWN_SEC),
+            )
+            if direct_tilt_cnt >= 1:
+                q_out["tilt_streak_count"] = max(
+                    int(q_out.get("tilt_streak_count", 0) or 0), direct_tilt_cnt
+                )
+                q_out["tilt_streak_limit"] = tilt_req_sa
+            has_hi_prio = any(
+                r in reasons_l
+                for r in (
+                    "commit_today",
+                    "commit_week",
+                    "weekly_breach",
+                    "daily_breach",
+                    "done_red",
+                    "cooldown",
+                )
+            )
+            if dz_hold_active and not has_hi_prio:
+                q_out["badge"] = "DANGER ZONE HOLD"
+            elif not q_out.get("badge"):
+                q_out["badge"] = f"LOSS STREAK ({max(1, direct_tilt_cnt)}/{tilt_req_sa})"
+            return q_out
+    except Exception:
+        pass
+    return q_ev
+
+
 def prompt_lockout_quit_check_dialog(
     parent_win,
     *,
@@ -61044,6 +64364,10 @@ def prompt_lockout_quit_check_dialog(
         and (not is_commit_quit)
         and only_pacing_reasons
     )
+    is_dz_tier2_q = any(
+        r in q_reasons
+        for r in ("dz_daily", "dz_weekly", "dz_pacing", "dz_long_streak")
+    )
     badge_txt = str(
         q_info.get("badge")
         or (
@@ -61053,9 +64377,21 @@ def prompt_lockout_quit_check_dialog(
                 "WEEKLY LIMIT LOCKED UNTIL MON"
                 if is_commit_week_q
                 else (
-                    "LOSS STREAK ACTIVE"
-                    if "tilt_streak" in q_reasons
-                    else "SESSION LOCK ACTIVE"
+                    "DAILY DANGER ZONE"
+                    if "dz_daily" in q_reasons
+                    else (
+                        "WEEKLY DANGER ZONE"
+                        if "dz_weekly" in q_reasons
+                        else (
+                            "PACING DANGER ZONE"
+                            if "dz_pacing" in q_reasons
+                            else (
+                                "LOSS STREAK ACTIVE"
+                                if ("tilt_streak" in q_reasons or "dz_long_streak" in q_reasons)
+                                else "SESSION LOCK ACTIVE"
+                            )
+                        )
+                    )
                 )
             )
         )
@@ -61065,7 +64401,11 @@ def prompt_lockout_quit_check_dialog(
             "countdown_sec",
             COMMIT_QUIT_COUNTDOWN_SEC
             if is_commit_quit
-            else LOCKOUT_QUIT_COUNTDOWN_SEC,
+            else (
+                DANGER_ZONE_QUIT_COUNTDOWN_SEC
+                if is_dz_tier2_q
+                else LOCKOUT_QUIT_COUNTDOWN_SEC
+            ),
         )
     )
     eff_cd_sec = max(
@@ -61125,6 +64465,11 @@ def prompt_lockout_quit_check_dialog(
             pass
 
     init_s = max(1, int(math.ceil(eff_cd_sec))) if eff_cd_sec > 0.0 else 0
+    dz_locked_at_open = bool(
+        from_hud
+        and not is_preview
+        and get_danger_zone_exit_lock_info(config, from_hud=True).get("locked")
+    )
     cd_state = {
         "started": False,
         "unlocked": eff_cd_sec <= 0.0,
@@ -61209,6 +64554,15 @@ def prompt_lockout_quit_check_dialog(
                 )
                 _close_modal("keep")
                 return
+            if from_hud:
+                dz_now = get_danger_zone_exit_lock_info(config, from_hud=True)
+                if dz_now.get("locked"):
+                    log_event(
+                        "GUARDRAIL",
+                        f"Post-lockout quit check auto-dismissed (danger_zone:{dz_now.get('code')} engaged).",
+                    )
+                    _close_modal("keep")
+                    return
         _close_modal("quit_once")
 
     def _on_quit_never():
@@ -61225,14 +64579,29 @@ def prompt_lockout_quit_check_dialog(
             )
             _close_modal("keep")
             return
+        if from_hud:
+            dz_now = get_danger_zone_exit_lock_info(config, from_hud=True)
+            if dz_now.get("locked"):
+                log_event(
+                    "GUARDRAIL",
+                    f"Post-lockout quit check auto-dismissed (danger_zone:{dz_now.get('code')} engaged).",
+                )
+                _close_modal("keep")
+                return
         re_ev = evaluate_lockout_quit_check(
             config,
             from_preflight=(not from_hud),
             hud_running=from_hud,
         )
         re_reasons = tuple(re_ev.get("reasons") or ())
-        if (not re_ev.get("allow_never_ask", False)) or (
-            re_reasons and not (set(re_reasons) <= {"session_pacing"})
+        t2_re_hit = bool(
+            from_hud
+            and evaluate_hud_danger_zone_quit_check(config).get("should_prompt")
+        )
+        if (
+            t2_re_hit
+            or (not re_ev.get("allow_never_ask", False))
+            or (re_reasons and not (set(re_reasons) <= {"session_pacing"}))
         ):
             if btn_quit_never is not None and btn_quit_never.winfo_exists():
                 try:
@@ -61391,6 +64760,38 @@ def prompt_lockout_quit_check_dialog(
             "Exiting closes PnL Enforcer and turns off your stops — "
             "only exit if your broker is closed for the day."
         )
+    elif "danger_zone_hold" in q_reasons:
+        body_msg_txt = (
+            "A recent Pre-Lockout Danger-Zone cooling-off hold is still active on your account. "
+            "Exiting closes PnL Enforcer and turns off your stops — "
+            "only exit if your broker is closed for the day."
+        )
+    elif q_info.get("dz_detail_text") and is_dz_tier2_q:
+        body_msg_txt = str(q_info["dz_detail_text"])
+    elif "dz_daily" in q_reasons:
+        body_msg_txt = (
+            "You are approaching your active Daily Stop. "
+            "Exiting closes PnL Enforcer and turns off your stops — "
+            "only exit if your broker is closed for the day."
+        )
+    elif "dz_weekly" in q_reasons:
+        body_msg_txt = (
+            "You are approaching your Weekly Loss Limit. "
+            "Exiting closes PnL Enforcer and turns off your stops — "
+            "only exit if your broker is closed for the day."
+        )
+    elif "dz_pacing" in q_reasons:
+        body_msg_txt = (
+            "You are inside your Session Pacing danger zone. "
+            "Exiting closes PnL Enforcer and turns off your stops — "
+            "only exit if your broker is closed for the day."
+        )
+    elif "dz_long_streak" in q_reasons:
+        body_msg_txt = (
+            "You still have an active rolling loss streak on the clock. "
+            "Exiting closes PnL Enforcer and turns off your stops — "
+            "only exit if your broker is closed for the day."
+        )
     elif "tilt_streak" in q_reasons:
         tilt_lead = (
             f"You have {tilt_cnt} recent losses in your Tilt Streak window."
@@ -61433,7 +64834,9 @@ def prompt_lockout_quit_check_dialog(
         if init_s > 0
         else quit_once_base_lbl
     )
-    once_res_sec = max(10 if is_commit_quit else 3, init_s)
+    once_res_sec = max(
+        10 if is_commit_quit else (7 if is_dz_tier2_q else 3), init_s
+    )
     btn_quit_once = make_stadium_button(
         btn_row,
         text=once_init_txt,
@@ -61539,6 +64942,15 @@ def prompt_lockout_quit_check_dialog(
                 )
                 _close_modal("keep")
                 return
+            if from_hud and not dz_locked_at_open:
+                dz_tick = get_danger_zone_exit_lock_info(config, from_hud=True)
+                if dz_tick.get("locked"):
+                    log_event(
+                        "GUARDRAIL",
+                        f"Post-lockout quit check auto-dismissed (danger_zone:{dz_tick.get('code')} engaged).",
+                    )
+                    _close_modal("keep")
+                    return
         if not cd_state["unlocked"]:
             cur_once_lbl = quit_once_state["base_lbl"]
             rem = cd_state["end_mono"] - time.monotonic()
@@ -61657,7 +65069,8 @@ def prompt_lockout_quit_check_dialog(
             pass
 
     try:
-        host_win.wait_window(dlg)
+        if not cd_state["closed"] and dlg.winfo_exists():
+            host_win.wait_window(dlg)
     finally:
         _lockout_quit_dialog_open = False
         if _active_lockout_quit_dlg is dlg:
@@ -62126,12 +65539,7 @@ def show_preflight_window(
             and parent is None
             and not _is_live_hud_running()
         ):
-            q_ev_pf = evaluate_lockout_quit_check(
-                config,
-                from_preflight=True,
-                hud_running=False,
-                force=False,
-            )
+            q_ev_pf = _evaluate_standalone_preflight_quit_check(config)
             if q_ev_pf["should_prompt"]:
                 q_act_pf = prompt_lockout_quit_check_dialog(
                     pf,
@@ -62528,6 +65936,7 @@ def show_preflight_window(
     btn_review_ignored = None
     btn_commit_today_pill = None
     btn_done_today_pill = None
+    btn_verbal_warnings = None
     btn_preset_menu = None
     btn_session_pacing = None
     lbl_session_pacing = None
@@ -62542,6 +65951,48 @@ def show_preflight_window(
     var_weekly_warn_on = tk.BooleanVar(
         value=bool(config.get("enable_weekly_warn", True))
     )
+    _vw_init_cfg = sanitize_verbal_warning_fields(config)
+
+    def _fmt_vw_var_val(k_vw, v_vw):
+        if k_vw in ("vw_open_val", "vw_daily_val", "vw_weekly_val"):
+            return f"{float(v_vw):g}"
+        return str(v_vw)
+
+    vw_vars = {
+        k_vw: tk.StringVar(value=_fmt_vw_var_val(k_vw, _vw_init_cfg[k_vw]))
+        for k_vw in VERBAL_WARNING_CONFIG_KEYS
+    }
+
+    def _collect_ui_vw_dict():
+        return sanitize_verbal_warning_fields(
+            {k_vw: v_vw.get() for k_vw, v_vw in vw_vars.items()}
+        )
+
+    def _set_ui_vw_vars_from_dict(raw_vw_d):
+        clean_vw = sanitize_verbal_warning_fields(raw_vw_d)
+        for k_vw in VERBAL_WARNING_CONFIG_KEYS:
+            vw_vars[k_vw].set(_fmt_vw_var_val(k_vw, clean_vw[k_vw]))
+
+    def _collect_ui_vw_summary_state():
+        st_vw = {
+            "alarms_only_mode": bool(var_alarms_only.get()),
+            "privacy_mode": bool(var_privacy_mode.get()),
+            "mute_all_audio": bool(var_mute_all_audio.get()),
+            "alarm_volume_pct": _clamp_alarm_volume_pct(var_alarm_volume.get()),
+            "enable_voice_cues": bool(var_voice_cues.get()),
+            "enable_consec_loss_cooldown": bool(var_tilt_cd.get()),
+            "consec_loss_count": var_tilt_count.get(),
+            "enable_max_trades_per_day": bool(var_mt_enable.get()),
+            "max_trades_per_day": var_mt_max.get(),
+            "enable_trading_window": bool(var_tw_enable.get()),
+            "enable_open_flatten": bool(var_open_flat.get()),
+            "open_max_loss": dollar_vars["open_max_loss"].get(),
+            "enable_weekly_loss_limit": bool(var_weekly_enable.get()),
+            "weekly_max_loss": dollar_vars["weekly_max_loss"].get(),
+        }
+        st_vw.update(_collect_ui_vw_dict())
+        return st_vw
+
     _pf_weekly_loosen_ack = {"sig": None}
     var_reanchor = tk.BooleanVar(value=False)
     var_revert_baseline = tk.BooleanVar(value=False)
@@ -63380,6 +66831,25 @@ def show_preflight_window(
             return False
         return is_tilt_streak_tamper_locked()
 
+    def _get_pf_danger_zone_lock_info():
+        return get_danger_zone_exit_lock_info(config, from_hud=False)
+
+    def _is_danger_zone_tamper_locked():
+        return bool(_get_pf_danger_zone_lock_info().get("locked", False))
+
+    def _is_rezero_blocked_by_danger_zone():
+        dz_rz = _get_pf_danger_zone_lock_info()
+        if not dz_rz.get("locked"):
+            return False
+        if (
+            dz_rz.get("code") == "loss_streak"
+            and parent is None
+            and _cold_session_reconstructed
+            and not is_committed_for_today()
+        ):
+            return False
+        return True
+
     def is_only_in_trade_locked():
         """Returns True strictly when the Settings window is opened from the
         live HUD while a tracked daytrade position is open or before the first
@@ -63409,7 +66879,11 @@ def show_preflight_window(
         or in an active Daily Breach / Cooldown lockout."""
         if not bool(config.get("confirm_quit_during_lockout", True)):
             return False
-        if is_in_trade_tamper_locked() or is_tilt_streak_tamper_locked():
+        if (
+            is_in_trade_tamper_locked()
+            or is_tilt_streak_tamper_locked()
+            or _is_danger_zone_tamper_locked()
+        ):
             return True
         if (
             not is_demo_mode_active()
@@ -66885,7 +70359,15 @@ def show_preflight_window(
 
     def on_account_select(chosen_lbl):
         global broker_reconfig_in_progress, _initial_positions_verified
-        if is_in_trade_tamper_locked():
+        if is_in_trade_tamper_locked() or _is_danger_zone_tamper_locked():
+            if _is_danger_zone_tamper_locked() and default_status_lbl is not None:
+                try:
+                    default_status_lbl.config(
+                        text="🔒 Account switching is locked while a Danger-Zone Exit Lock is active.",
+                        fg="#fbbf24",
+                    )
+                except Exception:
+                    pass
             return
         var_account_label.set(chosen_lbl)
         if active_adapter is not None:
@@ -66961,9 +70443,24 @@ def show_preflight_window(
             and chosen in ("SCHWAB", "WEBULL")
             and not is_real_broker_committed_for_today(config)
         )
-        if is_in_trade_tamper_locked() and not exiting_demo:
-            if active_adapter is not None and var_broker.get() != active_adapter.name:
-                var_broker.set(active_adapter.name)
+        if (
+            is_in_trade_tamper_locked() or _is_danger_zone_tamper_locked()
+        ) and not exiting_demo:
+            revert_brk = (
+                active_adapter.name
+                if active_adapter is not None
+                else str(config.get("active_broker", "SCHWAB") or "SCHWAB").upper()
+            )
+            if var_broker.get() != revert_brk:
+                var_broker.set(revert_brk)
+            if _is_danger_zone_tamper_locked() and default_status_lbl is not None:
+                try:
+                    default_status_lbl.config(
+                        text="🔒 Broker switching is locked while a Danger-Zone Exit Lock is active.",
+                        fg="#fbbf24",
+                    )
+                except Exception:
+                    pass
             return
         if chosen in ("SCHWAB", "WEBULL"):
             _last_real_broker = chosen
@@ -70109,7 +73606,10 @@ def show_preflight_window(
             return False
         tamper_lk = is_tilt_streak_tamper_locked()
         open_cd_lk = bool(tamper_lk and config.get("enable_open_cooldown", False))
-        ao_lk = bool(tamper_lk and not config.get("alarms_only_mode", False))
+        ao_lk = bool(
+            (tamper_lk or _is_danger_zone_tamper_locked())
+            and not config.get("alarms_only_mode", False)
+        )
         prev_ao = bool(var_alarms_only.get())
 
         _tilt_cd_popup_guard["suppress"] = True
@@ -70895,6 +74395,7 @@ def show_preflight_window(
             "tts_voice": str(var_tts_voice.get()),
             "dollars": dollars,
             "hud_columns": list(selected_hud_columns),
+            "vw": _collect_ui_vw_dict(),
         }
 
     def _capture_pf_undo_snapshot():
@@ -70910,7 +74411,10 @@ def show_preflight_window(
         cur = _collect_pf_undo_state()
         tamper_lk = is_tilt_streak_tamper_locked()
         open_cd_lk = bool(tamper_lk and config.get("enable_open_cooldown", False))
-        ao_lk = bool(tamper_lk and not config.get("alarms_only_mode", False))
+        ao_lk = bool(
+            (tamper_lk or _is_danger_zone_tamper_locked())
+            and not config.get("alarms_only_mode", False)
+        )
         quit_chk_lk = _is_quit_confirm_tamper_locked()
         _sk_u, wk_comm_u, wg_u, lk_a_u = _get_pf_commit_week_state()
 
@@ -70975,6 +74479,8 @@ def show_preflight_window(
             if norm_d != snap["dollars"][k][1]:
                 return True
         if cur["hud_columns"] != snap["hud_columns"]:
+            return True
+        if cur.get("vw") != snap.get("vw"):
             return True
         return False
 
@@ -71047,6 +74553,8 @@ def show_preflight_window(
     _pf_undo_hooks["is_dirty"] = _has_unsaved_pf_edits
     var_confirm_quit_lockout.trace_add("write", _schedule_undo_btn_refresh)
     var_confirm_quit_on_pacing.trace_add("write", _schedule_undo_btn_refresh)
+    for _vw_tv in vw_vars.values():
+        _vw_tv.trace_add("write", _schedule_undo_btn_refresh)
 
     def undo_preflight_edits():
         if is_in_trade_tamper_locked() or not _pf_undo_snapshot["ready"]:
@@ -71056,7 +74564,10 @@ def show_preflight_window(
             return
         tamper_lk = is_tilt_streak_tamper_locked()
         open_cd_lk = bool(tamper_lk and config.get("enable_open_cooldown", False))
-        ao_lk = bool(tamper_lk and not config.get("alarms_only_mode", False))
+        ao_lk = bool(
+            (tamper_lk or _is_danger_zone_tamper_locked())
+            and not config.get("alarms_only_mode", False)
+        )
         quit_chk_lk = _is_quit_confirm_tamper_locked()
         _pf_undo_busy["suppress"] = True
         _tilt_cd_popup_guard["suppress"] = True
@@ -71103,6 +74614,8 @@ def show_preflight_window(
                 ):
                     continue
                 dollar_vars[k].set(snap["dollars"][k][0])
+            if isinstance(snap.get("vw"), dict):
+                _set_ui_vw_vars_from_dict(snap["vw"])
             _enforce_commit_week_ui_clamps()
         finally:
             _ignore_prepos_guard["suppress"] = False
@@ -71202,7 +74715,10 @@ def show_preflight_window(
                     )
                 )
             )
-            if not tamper_lk:
+            if not (
+                (tamper_lk or _is_danger_zone_tamper_locked())
+                and not config.get("alarms_only_mode", False)
+            ):
                 var_alarms_only.set(
                     src.get("alarms_only_mode", DEFAULT_CONFIG["alarms_only_mode"])
                 )
@@ -71375,6 +74891,7 @@ def show_preflight_window(
         var_poll.set(
             str(int(src.get("poll_interval", DEFAULT_CONFIG["poll_interval"])))
         )
+        _set_ui_vw_vars_from_dict(src)
         apply_dollar_preset(src)
         refresh_smart_dimming()
         _refresh_undo_edits_btn()
@@ -71521,6 +75038,7 @@ def show_preflight_window(
                     raw_v if k in SIGNED_DOLLAR_KEYS else abs(raw_v)
                 )
                 dollar_vars[k].set(_fmt_ui_dollar(k, custom_def[k]))
+            custom_def.update(_collect_ui_vw_dict())
 
             config["user_defaults"] = custom_def
             config["signed_tier_stops"] = True
@@ -71557,6 +75075,7 @@ def show_preflight_window(
         global _cold_session_reconstructed, _cold_recon_unlaunched, _cold_recon_ctx_cache
         global _cold_recon_unverified_state, _cold_recon_sync_in_flight
         global _cold_recon_owed_tilt_cd, _launch_flatten_now_pending
+        global _verbal_warn_seed_pending
 
         _release_stale_pf_grab()
         if dry_run_lock_active or (
@@ -71664,6 +75183,14 @@ def show_preflight_window(
                 new_cfg["confirm_quit_on_pacing"] = bool(
                     var_confirm_quit_on_pacing.get()
                 )
+                vw_clean_lk = _collect_ui_vw_dict()
+                vw_changed_lk = any(
+                    vw_clean_lk.get(k_vw) != config.get(k_vw)
+                    for k_vw in VERBAL_WARNING_CONFIG_KEYS
+                )
+                new_cfg.update(vw_clean_lk)
+                if vw_changed_lk:
+                    _verbal_warn_seed_pending = True
                 _remember_pf_pos(flush_disk=False)
                 if config.get("preflight_x") is not None:
                     new_cfg["preflight_x"] = config["preflight_x"]
@@ -72033,6 +75560,7 @@ def show_preflight_window(
                     if (
                         var_reanchor.get()
                         and not _is_rezero_blocked_by_tilt_streak()
+                        and not _is_rezero_blocked_by_danger_zone()
                         and not _preexisting_state["reanchor_reviewed"]
                     ):
                         needs_prepos_prompt = True
@@ -72051,6 +75579,10 @@ def show_preflight_window(
                 _apply_preexisting_selection(set(), mark_reviewed=True)
 
             new_cfg["alarms_only_mode"] = bool(var_alarms_only.get())
+            if _is_danger_zone_tamper_locked() and not config.get(
+                "alarms_only_mode", False
+            ):
+                new_cfg["alarms_only_mode"] = False
             new_cfg["privacy_mode"] = bool(var_privacy_mode.get())
             new_cfg["enable_open_flatten"] = bool(var_open_flat.get())
             if is_tilt_streak_tamper_locked():
@@ -72195,6 +75727,8 @@ def show_preflight_window(
             )
             new_cfg["enable_upside_chime"] = bool(var_upside_chime.get())
             new_cfg["enable_lockout_sting"] = bool(var_lockout_sting.get())
+            new_cfg.update(_collect_ui_vw_dict())
+            _verbal_warn_seed_pending = True
             new_cfg["enable_pm_warn_1"] = bool(var_pm_w1_on.get())
             new_cfg["enable_pm_warn_2"] = bool(var_pm_w2_on.get())
             new_cfg["enable_pm_lock"] = bool(var_pm_lock_on.get())
@@ -72643,7 +76177,11 @@ def show_preflight_window(
                 ) and isinstance(active_adapter._filled_today_cache, dict):
                     active_adapter._filled_today_cache.clear()
 
-            if var_reanchor.get() and not _is_rezero_blocked_by_tilt_streak():
+            if (
+                var_reanchor.get()
+                and not _is_rezero_blocked_by_tilt_streak()
+                and not _is_rezero_blocked_by_danger_zone()
+            ):
                 _cold_session_reconstructed = False
                 _cold_recon_unlaunched = False
                 _cold_recon_ctx_cache = None
@@ -78410,6 +81948,17 @@ def show_preflight_window(
             )
             var_reanchor.set(False)
             return
+        if _is_rezero_blocked_by_danger_zone():
+            dz_rz_info = _get_pf_danger_zone_lock_info()
+            messagebox.showwarning(
+                "Locked During Active Danger Zone",
+                f"Re-Zero is locked while a Danger-Zone Exit Lock is active "
+                f"({dz_rz_info.get('badge') or dz_rz_info.get('code')}).\n\n"
+                "Let the cooling-off timer finish or recover back into the safe zone first.",
+                parent=pf,
+            )
+            var_reanchor.set(False)
+            return
         new_ra = not bool(var_reanchor.get())
         var_reanchor.set(new_ra)
         if (
@@ -83318,9 +86867,9 @@ def show_preflight_window(
         hover_border="#475569",
         fg="#94a3b8",
         canvas_bg="#131922",
-        width=108,
+        width=96,
         height=24,
-        pad_x=10,
+        pad_x=8,
         reserve_texts=(
             "Positions (0)",
             "Ignored (9) ▸",
@@ -83328,7 +86877,7 @@ def show_preflight_window(
         ),
         command=lambda: show_preexisting_positions_dialog(from_launch=False),
     )
-    btn_review_ignored.pack(side="left", padx=(0, 5))
+    btn_review_ignored.pack(side="left", padx=(0, 4))
     attach_tooltip(btn_review_ignored, prepos_tip)
     _refresh_ignored_positions_pill()
 
@@ -83344,13 +86893,13 @@ def show_preflight_window(
         hover_border="#38bdf8",
         fg="#7dd3fc",
         canvas_bg="#131922",
-        width=114,
+        width=102,
         height=24,
-        pad_x=10,
+        pad_x=8,
         reserve_texts=("🔒 Commit Today", "🔒 Committed ✓"),
         command=_on_click_commit_today_pill,
     )
-    btn_commit_today_pill.pack(side="left", padx=(0, 5))
+    btn_commit_today_pill.pack(side="left", padx=(0, 4))
     attach_tooltip(
         btn_commit_today_pill,
         "Commit Rulebook for Today (Freeze Rules Until Midnight ET):\n"
@@ -83878,6 +87427,16 @@ def show_preflight_window(
                     mode="locked_by_commit", net_now=net_now
                 )
                 return
+            if _is_danger_zone_tamper_locked():
+                dz_dt = _get_pf_danger_zone_lock_info()
+                messagebox.showwarning(
+                    "Unlock Blocked — Active Danger-Zone Exit Lock",
+                    f"'Done for Today' cannot be unlocked while a Danger-Zone Exit Lock is active "
+                    f"({dz_dt.get('badge') or dz_dt.get('code')}).\n\n"
+                    "Let the cooling-off hold or rolling streak timer finish first.",
+                    parent=pf,
+                )
+                return
             if not _prompt_done_for_today_dialog(
                 mode="unlock", net_now=net_now
             ):
@@ -83919,13 +87478,13 @@ def show_preflight_window(
         hover_border="#10b981",
         fg="#6ee7b7",
         canvas_bg="#131922",
-        width=112,
+        width=100,
         height=24,
-        pad_x=10,
+        pad_x=8,
         reserve_texts=("🔒 Done Today", "🔒 Done Today ✓", "🔓 Done Today ✓"),
         command=_on_click_done_today_pill,
     )
-    btn_done_today_pill.pack(side="left", padx=(0, 5))
+    btn_done_today_pill.pack(side="left", padx=(0, 4))
     attach_tooltip(
         btn_done_today_pill,
         "Voluntary 'Done for Today' Lock (Walk Away Green):\n"
@@ -83988,12 +87547,864 @@ def show_preflight_window(
         hover_border="#38bdf8",
         fg="#cbd5e1",
         canvas_bg="#131922",
-        width=150,
+        width=148,
         height=24,
-        pad_x=10,
+        pad_x=8,
         command=open_preferences_audio_dialog,
     )
     btn_prefs_card3.pack(side="right")
+
+    def open_verbal_warnings_dialog():
+        hide_all_tooltips()
+        _stop_control_pulse()
+        if pf_timer_state.get("closing") or not pf.winfo_exists():
+            return
+
+        dlg = tk.Toplevel(pf)
+        dlg.withdraw()
+        if os.path.exists(ICON_PATH):
+            try:
+                dlg.iconbitmap(ICON_PATH)
+            except Exception:
+                pass
+        apply_dark_title_bar(dlg)
+        dlg.title("PnL Enforcer — Pre-Lockout Verbal Warnings")
+        dlg.configure(bg="#0d1117", padx=20, pady=16)
+        dlg.resizable(False, False)
+        dlg.attributes("-topmost", True)
+        dlg.transient(pf)
+
+        cur_vw = _collect_ui_vw_dict()
+        d_vars = {
+            k_vw: tk.StringVar(value=_fmt_vw_var_val(k_vw, cur_vw[k_vw]))
+            for k_vw in VERBAL_WARNING_CONFIG_KEYS
+        }
+
+        def _on_cancel(_ev=None):
+            _restore_pf_modal_focus(dlg)
+
+        def _draft_summary_state():
+            st_d = _collect_ui_vw_summary_state()
+            st_d.update(
+                sanitize_verbal_warning_fields(
+                    {k_vw: v_vw.get() for k_vw, v_vw in d_vars.items()}
+                )
+            )
+            return st_d
+
+        # Header
+        hdr_row = tk.Frame(dlg, bg="#0d1117")
+        hdr_row.pack(fill="x", pady=(0, 8))
+        _make_emoji_header_label(
+            hdr_row,
+            text="🔊  PRE-LOCKOUT VERBAL WARNINGS",
+            font=("Arial", 11, "bold"),
+            fg="#7dd3fc",
+            bg="#0d1117",
+            anchor="w",
+        ).pack(side="left")
+        lbl_hdr_badge = tk.Label(
+            hdr_row,
+            text="ADVISORY CUES · ZERO ORDERS",
+            font=("Arial", 8, "bold"),
+            fg="#bae6fd",
+            bg="#162231",
+            padx=8,
+            pady=3,
+        )
+        lbl_hdr_badge.pack(side="right")
+
+        # Dynamic Top Audio Banner (visible whenever Silent Mode / Vol 0% or Voice OFF conflicts)
+        audio_banner_fr = tk.Frame(
+            dlg,
+            bg="#291d0e",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground="#b45309",
+            padx=12,
+            pady=8,
+        )
+        lbl_audio_banner = tk.Label(
+            audio_banner_fr,
+            text="",
+            font=("Arial", 9, "bold"),
+            fg="#fde68a",
+            bg="#291d0e",
+            anchor="w",
+            justify="left",
+        )
+        lbl_audio_banner.pack(side="left", fill="x", expand=True)
+
+        def _on_enable_voice_and_unmute():
+            _prefs_trace_state["suppress_user_toggle"] = True
+            try:
+                var_mute_all_audio.set(False)
+            finally:
+                _prefs_trace_state["suppress_user_toggle"] = False
+            if _clamp_alarm_volume_pct(var_alarm_volume.get()) <= 0:
+                var_alarm_volume.set(str(DEFAULT_ALARM_VOLUME_PCT))
+            var_voice_cues.set(True)
+            _refresh_prefs_card3_btn_style()
+            _refresh_verbal_warnings_pill()
+            _refresh_modal_dynamic_ui()
+
+        btn_fix_audio = make_stadium_button(
+            audio_banner_fr,
+            text="Enable Voice & Unmute",
+            font=("Arial", 8, "bold"),
+            fill_color="#78350f",
+            fill_top_color="#92400e",
+            border_color="#f59e0b",
+            hover_fill="#92400e",
+            hover_fill_top="#b45309",
+            hover_border="#fbbf24",
+            fg="#fef3c7",
+            canvas_bg="#291d0e",
+            width=150,
+            height=24,
+            pad_x=10,
+            auto_width=False,
+            command=_on_enable_voice_and_unmute,
+        )
+        btn_fix_audio.pack(side="right", padx=(10, 0))
+
+        body_holder = tk.Frame(dlg, bg="#0d1117")
+        body_holder.pack(fill="x")
+
+        mode_btn_groups = {}
+        unit_btn_groups = {}
+        row_preview_lbls = {}
+        row_entries = {}
+
+        def _make_section_card(parent_f, title_txt):
+            outer = tk.Frame(
+                parent_f,
+                bg="#131922",
+                bd=0,
+                highlightthickness=1,
+                highlightbackground="#243040",
+            )
+            outer.pack(fill="x", pady=(0, 10))
+            NeonBarCanvas(
+                outer, core_color="#38bdf8", card_bg="#131922", glow_on=True
+            ).pack(side="left", fill="y")
+            inner = tk.Frame(outer, bg="#131922", padx=14, pady=10)
+            inner.pack(side="left", fill="both", expand=True)
+            tk.Label(
+                inner,
+                text=title_txt,
+                font=("Arial", 9, "bold"),
+                fg="#7dd3fc",
+                bg="#131922",
+                anchor="w",
+            ).pack(fill="x", pady=(0, 6))
+            return inner
+
+        def _make_mode_selector(parent_row, row_key):
+            seg_fr = tk.Frame(
+                parent_row,
+                bg="#0f1722",
+                bd=0,
+                highlightthickness=1,
+                highlightbackground="#243040",
+                padx=2,
+                pady=2,
+            )
+            seg_fr.pack(side="right")
+            btns = {}
+            for m_val, m_lbl in (
+                ("off", "Off"),
+                ("ping", "Ping"),
+                ("voice", "Voice"),
+                ("both", "Both"),
+            ):
+                b = tk.Label(
+                    seg_fr,
+                    text=m_lbl,
+                    font=("Arial", 8, "bold"),
+                    padx=7,
+                    pady=2,
+                    cursor="hand2",
+                )
+                b.pack(side="left", padx=1)
+                b.bind(
+                    "<Button-1>",
+                    lambda _e, rk=row_key, mv=m_val: _select_row_mode(rk, mv),
+                )
+                btns[m_val] = b
+            mode_btn_groups[row_key] = btns
+            return seg_fr
+
+        def _select_row_mode(row_key, mode_val):
+            d_vars[f"vw_{row_key}_mode"].set(mode_val)
+            _refresh_modal_dynamic_ui()
+
+        def _make_unit_selector(parent_row, row_key, pct_lbl, dol_lbl):
+            u_fr = tk.Frame(
+                parent_row,
+                bg="#0f1722",
+                bd=0,
+                highlightthickness=1,
+                highlightbackground="#243040",
+                padx=2,
+                pady=2,
+            )
+            u_fr.pack(side="left", padx=(0, 8))
+            btns = {}
+            for u_val, u_lbl in (("pct", pct_lbl), ("dollar", dol_lbl)):
+                b = tk.Label(
+                    u_fr,
+                    text=u_lbl,
+                    font=("Arial", 8, "bold"),
+                    padx=7,
+                    pady=2,
+                    cursor="hand2",
+                )
+                b.pack(side="left", padx=1)
+                b.bind(
+                    "<Button-1>",
+                    lambda _e, rk=row_key, uv=u_val: _select_row_unit(rk, uv),
+                )
+                btns[u_val] = b
+            unit_btn_groups[row_key] = btns
+            return u_fr
+
+        def _select_row_unit(row_key, unit_val):
+            uk = f"vw_{row_key}_unit"
+            vk = f"vw_{row_key}_val"
+            old_u = _norm_vw_unit(d_vars[uk].get())
+            if old_u != unit_val:
+                d_vars[uk].set(unit_val)
+                # Sensible switch defaults when flipping between % and $
+                if unit_val == "pct":
+                    def_p = {"open": "75", "daily": "20", "weekly": "20"}[row_key]
+                    d_vars[vk].set(def_p)
+                else:
+                    def_d = {"open": "100", "daily": "200", "weekly": "400"}[row_key]
+                    d_vars[vk].set(def_d)
+            _refresh_modal_dynamic_ui()
+
+        def _preview_row_audio(row_key):
+            vw_p = get_verbal_warnings_effective_summary(_draft_summary_state())[
+                "vw"
+            ]
+            row_mode = vw_p[f"vw_{row_key}_mode"]
+            preview_mode = "both" if row_mode == "off" else row_mode
+            priv_p = bool(var_privacy_mode.get())
+            phrase_p = vw_p[f"vw_{row_key}_phrase"]
+            if row_key == "consec":
+                trig_k = "consec"
+                kw = {"rem": vw_p["vw_consec_rem"]}
+            elif row_key == "pacing":
+                if bool(var_mt_enable.get()):
+                    trig_k = "pacing_trades"
+                    kw = {"rem": vw_p["vw_pacing_rem"]}
+                else:
+                    trig_k = "pacing_window"
+                    kw = {"mins": max(1, vw_p["vw_pacing_win_mins"])}
+            elif row_key == "open":
+                trig_k = "open"
+                om = max(1.0, abs(_fp_safe_num(dollar_vars["open_max_loss"].get(), 500.0)))
+                dist_v = (
+                    round(om * (1.0 - vw_p["vw_open_val"] / 100.0), 2)
+                    if vw_p["vw_open_unit"] == "pct"
+                    else min(vw_p["vw_open_val"], round(0.85 * om, 2))
+                )
+                kw = {"dist": max(1.0, dist_v)}
+            elif row_key == "daily":
+                trig_k = "daily"
+                rth_p = is_rth()
+                base_d = abs(
+                    _fp_safe_num(
+                        dollar_vars["t1_max_loss" if rth_p else "pm_max_loss"].get(),
+                        2000.0 if rth_p else 1500.0,
+                    )
+                )
+                dist_v = (
+                    round(max(1.0, base_d) * (vw_p["vw_daily_val"] / 100.0), 2)
+                    if vw_p["vw_daily_unit"] == "pct"
+                    else min(vw_p["vw_daily_val"], round(0.75 * max(1.0, base_d), 2))
+                )
+                kw = {"dist": max(1.0, dist_v)}
+            else:
+                trig_k = "weekly"
+                wm = max(1.0, abs(_fp_safe_num(dollar_vars["weekly_max_loss"].get(), 3000.0)))
+                dist_v = (
+                    round(wm * (vw_p["vw_weekly_val"] / 100.0), 2)
+                    if vw_p["vw_weekly_unit"] == "pct"
+                    else min(vw_p["vw_weekly_val"], round(0.75 * wm, 2))
+                )
+                kw = {"dist": max(1.0, dist_v)}
+
+            preview_txt = format_verbal_warning_callout(
+                trig_k, phrase=phrase_p, privacy_mode=priv_p, **kw
+            )
+            preview_cfg = dict(config)
+            preview_cfg["alarm_volume_pct"] = max(
+                10, _clamp_alarm_volume_pct(var_alarm_volume.get())
+            )
+            preview_cfg["tts_voice"] = TTS_LABEL_TO_ID.get(
+                var_tts_voice.get(), "Zira"
+            )
+            preview_cfg["enable_voice_cues"] = True
+            preview_cfg["mute_all_audio"] = False
+            dispatch_verbal_warning_audio(
+                preview_mode,
+                preview_txt,
+                0,
+                cfg=preview_cfg,
+                force=True,
+                kind="preview",
+            )
+
+        def _make_entry(parent_f, var_obj, width_ch=7, justify="center"):
+            e = tk.Entry(
+                parent_f,
+                textvariable=var_obj,
+                width=width_ch,
+                font=("Arial", 9, "bold"),
+                bg="#0f1722",
+                fg="#f1f5f9",
+                insertbackground="#38bdf8",
+                disabledbackground="#11161e",
+                disabledforeground="#526070",
+                bd=0,
+                highlightthickness=1,
+                highlightbackground="#2e526e",
+                highlightcolor="#38bdf8",
+                justify=justify,
+            )
+            return e
+
+        def _build_vw_row(
+            parent_card,
+            row_key,
+            title_txt,
+            *,
+            kind="unit",
+            pct_lbl="% Left",
+            dol_lbl="$ Buffer Left",
+            sep_after=True,
+        ):
+            row_blk = tk.Frame(parent_card, bg="#131922")
+            row_blk.pack(fill="x", pady=(2, 2))
+            top_r = tk.Frame(row_blk, bg="#131922")
+            top_r.pack(fill="x")
+            tk.Label(
+                top_r,
+                text=title_txt,
+                font=("Arial", 9, "bold"),
+                fg="#e2e8f0",
+                bg="#131922",
+                anchor="w",
+            ).pack(side="left")
+            lbl_prev = tk.Label(
+                top_r,
+                text="",
+                font=("Arial", 8, "bold"),
+                fg="#94a3b8",
+                bg="#131922",
+                anchor="w",
+            )
+            lbl_prev.pack(side="left", padx=(8, 8))
+            row_preview_lbls[row_key] = lbl_prev
+            _make_mode_selector(top_r, row_key)
+
+            bot_r = tk.Frame(row_blk, bg="#131922")
+            bot_r.pack(fill="x", pady=(4, 2))
+            row_ent_list = []
+
+            if kind == "consec":
+                tk.Label(
+                    bot_r,
+                    text="Losses Left:",
+                    font=("Arial", 8, "bold"),
+                    fg="#94a3b8",
+                    bg="#131922",
+                ).pack(side="left", padx=(0, 4))
+                e_rem = _make_entry(bot_r, d_vars["vw_consec_rem"], width_ch=4)
+                e_rem.pack(side="left", padx=(0, 10))
+                row_ent_list.append(e_rem)
+            elif kind == "pacing":
+                tk.Label(
+                    bot_r,
+                    text="Trades Left:",
+                    font=("Arial", 8, "bold"),
+                    fg="#94a3b8",
+                    bg="#131922",
+                ).pack(side="left", padx=(0, 4))
+                e_pr = _make_entry(bot_r, d_vars["vw_pacing_rem"], width_ch=4)
+                e_pr.pack(side="left", padx=(0, 8))
+                tk.Label(
+                    bot_r,
+                    text="Win Mins:",
+                    font=("Arial", 8, "bold"),
+                    fg="#94a3b8",
+                    bg="#131922",
+                ).pack(side="left", padx=(0, 4))
+                e_wm = _make_entry(bot_r, d_vars["vw_pacing_win_mins"], width_ch=4)
+                e_wm.pack(side="left", padx=(0, 10))
+                row_ent_list.extend([e_pr, e_wm])
+            else:
+                _make_unit_selector(bot_r, row_key, pct_lbl, dol_lbl)
+                e_val = _make_entry(bot_r, d_vars[f"vw_{row_key}_val"], width_ch=7)
+                e_val.pack(side="left", padx=(0, 10))
+                row_ent_list.append(e_val)
+
+            tk.Label(
+                bot_r,
+                text="Phrase:",
+                font=("Arial", 8, "bold"),
+                fg="#94a3b8",
+                bg="#131922",
+            ).pack(side="left", padx=(0, 4))
+            e_phr = _make_entry(
+                bot_r,
+                d_vars[f"vw_{row_key}_phrase"],
+                width_ch=26,
+                justify="left",
+            )
+            e_phr.pack(side="left", fill="x", expand=True, padx=(0, 8))
+            row_ent_list.append(e_phr)
+            attach_tooltip(
+                e_phr,
+                "Optional custom spoken callout (<= 120 chars; leave blank for dynamic auto callout).\n"
+                "Tokens: {rem} (losses/trades left), {mins} (window mins left), {dist} (dollars left; auto-masked in Privacy Mode).",
+            )
+
+            btn_test = make_stadium_button(
+                bot_r,
+                text="🔊 Test",
+                font=("Arial", 8, "bold"),
+                fill_color="#141820",
+                fill_top_color="#1c212b",
+                border_color="#2e3746",
+                hover_fill="#152232",
+                hover_fill_top="#1c2d42",
+                hover_border="#38bdf8",
+                fg="#cbd5e1",
+                canvas_bg="#131922",
+                width=64,
+                height=22,
+                pad_x=8,
+                auto_width=False,
+                command=lambda rk=row_key: _preview_row_audio(rk),
+            )
+            btn_test.pack(side="right")
+            row_entries[row_key] = row_ent_list
+            if sep_after:
+                tk.Frame(parent_card, bg="#1e293b", height=1).pack(
+                    fill="x", pady=(6, 4)
+                )
+
+        # Section 1: Intraday Tilt Approaches (Card 1)
+        sec1 = _make_section_card(
+            body_holder, "▶  INTRADAY TILT APPROACHES (CARD 1)"
+        )
+        _build_vw_row(
+            sec1, "consec", "Consecutive Loss Cooldown", kind="consec", sep_after=True
+        )
+        _build_vw_row(
+            sec1, "pacing", "Session Pacing Cap", kind="pacing", sep_after=True
+        )
+        _build_vw_row(
+            sec1,
+            "open",
+            "Open PnL Auto-Flatten",
+            kind="unit",
+            pct_lbl="% of Stop Used",
+            dol_lbl="$ Buffer Left",
+            sep_after=False,
+        )
+
+        # Section 2: Daily / Ratchet / Weekly Approaches (Cards 2, 4 & 5)
+        sec2 = _make_section_card(
+            body_holder, "▶  DAILY / RATCHET / WEEKLY APPROACHES (CARDS 2, 4 & 5)"
+        )
+        _build_vw_row(
+            sec2,
+            "daily",
+            "Active Daily / Ratchet Stop",
+            kind="unit",
+            pct_lbl="% Leash Left",
+            dol_lbl="$ Buffer Left",
+            sep_after=True,
+        )
+        _build_vw_row(
+            sec2,
+            "weekly",
+            "Weekly Loss Limit",
+            kind="unit",
+            pct_lbl="% Cap Left",
+            dol_lbl="$ Buffer Left",
+            sep_after=False,
+        )
+
+        # Footer Row (danger-zone lock badge + Done/Cancel)
+        foot_row = tk.Frame(dlg, bg="#0d1117")
+        foot_row.pack(fill="x", pady=(4, 0))
+        dz_modal_active = bool(
+            _is_danger_zone_tamper_locked()
+            or (
+                not current_is_flat
+                and not is_demo_mode_active()
+                and str(var_broker.get() or "").upper() != "DEMO"
+            )
+        )
+        if dz_modal_active:
+            lbl_foot_note = tk.Label(
+                foot_row,
+                text="🔒 Active Hot Exit Lock stays engaged until timer clears or position closes",
+                font=("Arial", 8, "bold"),
+                fg="#fde68a",
+                bg="#291d0e",
+                highlightthickness=1,
+                highlightbackground="#b45309",
+                padx=8,
+                pady=4,
+            )
+        else:
+            lbl_foot_note = tk.Label(
+                foot_row,
+                text="Editable anytime · Leave Phrase blank for dynamic auto callout (Privacy-safe).",
+                font=("Arial", 8, "bold"),
+                fg="#64748b",
+                bg="#0d1117",
+                anchor="w",
+            )
+        lbl_foot_note.pack(side="left")
+
+        def _refresh_modal_dynamic_ui(*_):
+            try:
+                if not dlg.winfo_exists():
+                    return
+            except Exception:
+                return
+            st_d = _draft_summary_state()
+            sum_d = get_verbal_warnings_effective_summary(st_d)
+            vw_d = sum_d["vw"]
+            priv_d = bool(var_privacy_mode.get())
+
+            # Dynamic Top Audio Banner
+            if sum_d["audio_conflict"]:
+                if sum_d["audio_silent"]:
+                    b_msg = (
+                        f"⚠️ Audio is {sum_d['silence_tag']} — active verbal cues won't play until unmuted."
+                    )
+                else:
+                    b_msg = "⚠️ Voice Cues are OFF — Ping works, but Voice / Both rows need Voice enabled."
+                lbl_audio_banner.config(text=b_msg)
+                if not audio_banner_fr.winfo_manager():
+                    audio_banner_fr.pack(
+                        fill="x", pady=(0, 10), before=body_holder
+                    )
+            else:
+                if audio_banner_fr.winfo_manager():
+                    audio_banner_fr.pack_forget()
+
+            # Mode & Unit pills styling + live previews
+            for rk, btns in mode_btn_groups.items():
+                cur_m = vw_d[f"vw_{rk}_mode"]
+                for mv, b_w in btns.items():
+                    if mv == cur_m:
+                        if mv == "off":
+                            b_w.config(bg="#1e293b", fg="#cbd5e1")
+                        else:
+                            b_w.config(bg="#0c4a6e", fg="#e0f2fe")
+                    else:
+                        b_w.config(bg="#0f1722", fg="#64748b")
+            for rk, ubtns in unit_btn_groups.items():
+                cur_u = vw_d[f"vw_{rk}_unit"]
+                for uv, b_w in ubtns.items():
+                    if uv == cur_u:
+                        b_w.config(bg="#163052", fg="#7dd3fc")
+                    else:
+                        b_w.config(bg="#0f1722", fg="#64748b")
+
+            # Row 1: Consec preview
+            r_c = sum_d["rows"]["consec"]
+            req_l = _clamp_vw_int(var_tilt_count.get(), 2, 99, 3)
+            eff_cr = max(1, min(vw_d["vw_consec_rem"], req_l - 1))
+            if not r_c["parent_active"]:
+                row_preview_lbls["consec"].config(
+                    text="(Card 1 Tilt Cooldown is OFF)", fg="#64748b"
+                )
+            else:
+                row_preview_lbls["consec"].config(
+                    text=f"→ Warns at {req_l - eff_cr}/{req_l} losses",
+                    fg="#7dd3fc" if r_c["effective"] else "#94a3b8",
+                )
+
+            # Row 2: Pacing preview
+            r_p = sum_d["rows"]["pacing"]
+            mt_on_d = bool(var_mt_enable.get())
+            mt_cap_d = _clamp_max_trades_per_day(var_mt_max.get())
+            tw_on_d = bool(var_tw_enable.get())
+            if not r_p["parent_active"]:
+                row_preview_lbls["pacing"].config(
+                    text="(Card 1 Session Pacing is OFF)", fg="#64748b"
+                )
+            else:
+                pp_parts = []
+                if mt_on_d and mt_cap_d >= 2:
+                    eff_pr = max(1, min(vw_d["vw_pacing_rem"], mt_cap_d - 1))
+                    pp_parts.append(f"{mt_cap_d - eff_pr}/{mt_cap_d} trades")
+                if tw_on_d and vw_d["vw_pacing_win_mins"] > 0:
+                    pp_parts.append(f"{vw_d['vw_pacing_win_mins']}m before cutoff")
+                row_preview_lbls["pacing"].config(
+                    text=f"→ Warns at {' · '.join(pp_parts)}",
+                    fg="#7dd3fc" if r_p["effective"] else "#94a3b8",
+                )
+
+            # Row 3: Open PnL preview
+            r_o = sum_d["rows"]["open"]
+            om = max(1.0, abs(_fp_safe_num(dollar_vars["open_max_loss"].get(), 500.0)))
+            if vw_d["vw_open_unit"] == "pct":
+                obuf = max(1.0, round(om * (1.0 - vw_d["vw_open_val"] / 100.0), 2))
+            else:
+                obuf = max(1.0, min(vw_d["vw_open_val"], round(0.85 * om, 2)))
+            otrig = max(0.0, round(om - obuf, 2))
+            if not r_o["parent_active"]:
+                row_preview_lbls["open"].config(
+                    text="(Card 1 Open PnL Stop is OFF)", fg="#64748b"
+                )
+            elif priv_d:
+                row_preview_lbls["open"].config(
+                    text=f"→ Warns at {vw_d['vw_open_val']:g}% used (Privacy masked)"
+                    if vw_d["vw_open_unit"] == "pct"
+                    else "→ Warns near Open Stop (Privacy masked)",
+                    fg="#7dd3fc" if r_o["effective"] else "#94a3b8",
+                )
+            else:
+                row_preview_lbls["open"].config(
+                    text=f"→ Warns at -${otrig:,.0f} (${obuf:,.0f} left vs -${om:,.0f})",
+                    fg="#7dd3fc" if r_o["effective"] else "#94a3b8",
+                )
+
+            # Row 4: Daily / Ratchet Stop preview
+            r_d = sum_d["rows"]["daily"]
+            rth_d = is_rth()
+            base_d = max(
+                1.0,
+                abs(
+                    _fp_safe_num(
+                        dollar_vars["t1_max_loss" if rth_d else "pm_max_loss"].get(),
+                        2000.0 if rth_d else 1500.0,
+                    )
+                ),
+            )
+            if vw_d["vw_daily_unit"] == "pct":
+                dbuf = max(1.0, round(base_d * (vw_d["vw_daily_val"] / 100.0), 2))
+            else:
+                dbuf = max(1.0, min(vw_d["vw_daily_val"], round(0.75 * base_d, 2)))
+            if priv_d:
+                row_preview_lbls["daily"].config(
+                    text=f"→ Warns at {vw_d['vw_daily_val']:g}% leash left (Privacy masked)"
+                    if vw_d["vw_daily_unit"] == "pct"
+                    else "→ Warns near Daily Stop (Privacy masked)",
+                    fg="#7dd3fc" if r_d["effective"] else "#94a3b8",
+                )
+            else:
+                sess_lbl = "RTH" if rth_d else "Ext"
+                row_preview_lbls["daily"].config(
+                    text=f"→ Warns with ${dbuf:,.0f} left ({sess_lbl} base -${base_d:,.0f})",
+                    fg="#7dd3fc" if r_d["effective"] else "#94a3b8",
+                )
+
+            # Row 5: Weekly Loss Limit preview
+            r_w = sum_d["rows"]["weekly"]
+            wm = max(
+                1.0, abs(_fp_safe_num(dollar_vars["weekly_max_loss"].get(), 3000.0))
+            )
+            if vw_d["vw_weekly_unit"] == "pct":
+                wbuf = max(1.0, round(wm * (vw_d["vw_weekly_val"] / 100.0), 2))
+            else:
+                wbuf = max(1.0, min(vw_d["vw_weekly_val"], round(0.75 * wm, 2)))
+            if not r_w["parent_active"]:
+                row_preview_lbls["weekly"].config(
+                    text="(Card 2 Weekly Loss Limit is OFF)", fg="#64748b"
+                )
+            elif priv_d:
+                row_preview_lbls["weekly"].config(
+                    text=f"→ Warns at {vw_d['vw_weekly_val']:g}% cap left (Privacy masked)"
+                    if vw_d["vw_weekly_unit"] == "pct"
+                    else "→ Warns near Weekly Cap (Privacy masked)",
+                    fg="#7dd3fc" if r_w["effective"] else "#94a3b8",
+                )
+            else:
+                row_preview_lbls["weekly"].config(
+                    text=f"→ Warns with ${wbuf:,.0f} left (WTD cap -${wm:,.0f})",
+                    fg="#7dd3fc" if r_w["effective"] else "#94a3b8",
+                )
+
+        for _dk_v in d_vars.values():
+            _dk_v.trace_add("write", _refresh_modal_dynamic_ui)
+
+        def _on_apply(_ev=None):
+            san = sanitize_verbal_warning_fields(
+                {k_vw: v_vw.get() for k_vw, v_vw in d_vars.items()}
+            )
+            _set_ui_vw_vars_from_dict(san)
+            _refresh_verbal_warnings_pill()
+            _fp_hooks["schedule"]()
+            _schedule_undo_btn_refresh()
+            _restore_pf_modal_focus(dlg)
+
+        make_stadium_button(
+            foot_row,
+            text="Done ✓",
+            font=("Arial", 9, "bold"),
+            fill_color="#0d3b20",
+            fill_top_color="#14532d",
+            border_color="#10b981",
+            hover_fill="#114b29",
+            hover_fill_top="#196638",
+            hover_border="#34d399",
+            fg="#ffffff",
+            canvas_bg="#0d1117",
+            width=104,
+            height=30,
+            auto_width=False,
+            command=_on_apply,
+        ).pack(side="right", padx=(8, 0))
+        make_stadium_button(
+            foot_row,
+            text="Cancel",
+            font=("Arial", 9, "bold"),
+            fill_color="#141820",
+            fill_top_color="#1c212b",
+            border_color="#2e3746",
+            hover_fill="#1e293b",
+            hover_border="#475569",
+            fg="#94a3b8",
+            canvas_bg="#0d1117",
+            width=88,
+            height=30,
+            auto_width=False,
+            command=_on_cancel,
+        ).pack(side="right")
+
+        dlg.protocol("WM_DELETE_WINDOW", _on_cancel)
+        dlg.bind("<Escape>", _on_cancel)
+        dlg.bind("<Return>", _on_apply)
+        dlg.bind("<KP_Enter>", _on_apply)
+
+        dlg._vw_modal_refs = {
+            "d_vars": d_vars,
+            "audio_banner": audio_banner_fr,
+            "btn_fix_audio": btn_fix_audio,
+            "lbl_foot_note": lbl_foot_note,
+            "mode_btn_groups": mode_btn_groups,
+            "unit_btn_groups": unit_btn_groups,
+            "row_preview_lbls": row_preview_lbls,
+            "select_mode": _select_row_mode,
+            "select_unit": _select_row_unit,
+            "preview_row": _preview_row_audio,
+            "enable_voice_and_unmute": _on_enable_voice_and_unmute,
+            "apply": _on_apply,
+            "cancel": _on_cancel,
+        }
+        pf._last_vw_modal = dlg
+
+        _refresh_modal_dynamic_ui()
+        dlg.update_idletasks()
+        center_dialog_over_parent(dlg, parent=pf)
+        dlg.deiconify()
+        dlg.grab_set()
+        try:
+            dlg.focus_set()
+        except Exception:
+            pass
+        pf.wait_window(dlg)
+
+    btn_verbal_warnings = make_stadium_button(
+        r_c3_actions,
+        text="Verbal: OFF ▸",
+        font=("Arial", 8, "bold"),
+        fill_color="#141820",
+        fill_top_color="#1c212b",
+        border_color="#2e3746",
+        hover_fill="#181e28",
+        hover_fill_top="#232a36",
+        hover_border="#38bdf8",
+        fg="#94a3b8",
+        canvas_bg="#131922",
+        width=86,
+        height=24,
+        pad_x=8,
+        reserve_texts=("Verbal: OFF ▸", "Verbal (5) ▸", "Verbal (5) ! ▸"),
+        command=open_verbal_warnings_dialog,
+    )
+    btn_verbal_warnings.pack(side="right", padx=(0, 4))
+    attach_tooltip(
+        btn_verbal_warnings,
+        "Pre-Lockout Verbal Warnings (Advisory Cushions):\n"
+        "• Configure optional Ping / Voice / Both heads-up cues before hitting Tilt Cooldown,\n"
+        "  Session Pacing, Open PnL Stop, Daily / Ratchet Stop, or Weekly Loss Limit.\n"
+        "• Editable anytime (even while In Trade or Committed); zero orders sent.",
+    )
+
+    def _refresh_verbal_warnings_pill(*_):
+        if pf_timer_state.get("closing"):
+            return
+        try:
+            if (
+                btn_verbal_warnings is None
+                or not pf.winfo_exists()
+                or not btn_verbal_warnings.winfo_exists()
+            ):
+                return
+            vw_sum = get_verbal_warnings_effective_summary(
+                _collect_ui_vw_summary_state()
+            )
+            n_cfg = int(vw_sum["configured_count"])
+            n_eff = int(vw_sum["effective_count"])
+            if n_cfg <= 0:
+                btn_verbal_warnings.config(
+                    text="Verbal: OFF ▸",
+                    fill_color="#141820",
+                    fill_top_color="#1c212b",
+                    border_color="#2e3746",
+                    hover_fill="#181e28",
+                    hover_fill_top="#232a36",
+                    hover_border="#38bdf8",
+                    fg="#94a3b8",
+                )
+            elif n_eff <= 0:
+                btn_verbal_warnings.config(
+                    text="Verbal (0) ▸",
+                    fill_color="#12161e",
+                    fill_top_color="#181d26",
+                    border_color="#283242",
+                    hover_fill="#181e28",
+                    hover_fill_top="#232a36",
+                    hover_border="#475569",
+                    fg="#64748b",
+                )
+            elif vw_sum["audio_conflict"]:
+                btn_verbal_warnings.config(
+                    text=f"Verbal ({n_eff}) ! ▸",
+                    fill_color="#291d0e",
+                    fill_top_color="#382813",
+                    border_color="#b45309",
+                    hover_fill="#362612",
+                    hover_fill_top="#473218",
+                    hover_border="#f59e0b",
+                    fg="#fde68a",
+                )
+            else:
+                btn_verbal_warnings.config(
+                    text=f"Verbal ({n_eff}) ▸",
+                    fill_color="#0f2537",
+                    fill_top_color="#16354d",
+                    border_color="#38bdf8",
+                    hover_fill="#133047",
+                    hover_fill_top="#1c4361",
+                    hover_border="#7dd3fc",
+                    fg="#7dd3fc",
+                )
+        except Exception:
+            pass
 
     def _refresh_prefs_card3_btn_style(*_):
         if pf_timer_state.get("closing"):
@@ -84011,7 +88422,7 @@ def show_preflight_window(
                     hover_fill_top="#473218",
                     hover_border="#f59e0b",
                     fg="#fde68a",
-                    width=158,
+                    width=152,
                 )
             elif _clamp_alarm_volume_pct(var_alarm_volume.get()) <= 0:
                 btn_prefs_card3.config(
@@ -84023,7 +88434,7 @@ def show_preflight_window(
                     hover_fill_top="#473218",
                     hover_border="#f59e0b",
                     fg="#fde68a",
-                    width=158,
+                    width=152,
                 )
             else:
                 btn_prefs_card3.config(
@@ -84035,14 +88446,29 @@ def show_preflight_window(
                     hover_fill_top="#232a36",
                     hover_border="#38bdf8",
                     fg="#cbd5e1",
-                    width=150,
+                    width=148,
                 )
         except Exception:
             pass
+        _refresh_verbal_warnings_pill()
 
     var_mute_all_audio.trace_add("write", _refresh_prefs_card3_btn_style)
     var_alarm_volume.trace_add("write", _refresh_prefs_card3_btn_style)
+    var_voice_cues.trace_add("write", _refresh_verbal_warnings_pill)
+    for _vw_pill_tv in (
+        var_alarms_only,
+        var_tilt_cd,
+        var_mt_enable,
+        var_tw_enable,
+        var_open_flat,
+        var_weekly_enable,
+    ):
+        _vw_pill_tv.trace_add("write", _refresh_verbal_warnings_pill)
+    for _vw_v_tr in vw_vars.values():
+        _vw_v_tr.trace_add("write", _refresh_verbal_warnings_pill)
+        _vw_v_tr.trace_add("write", lambda *_: _fp_hooks["schedule"]())
     _refresh_prefs_card3_btn_style()
+    _refresh_verbal_warnings_pill()
     _refresh_done_today_pill()
     attach_tooltip(
         btn_prefs_card3,
@@ -85457,10 +89883,15 @@ def show_preflight_window(
             _wk_comm_ao and not bool(_lk_a_ao.get("alarms_only_allowed", True))
         )
         ao_on_btn = bool(var_alarms_only.get())
+        dz_blocks_ao = bool(
+            _is_danger_zone_tamper_locked()
+            and not config.get("alarms_only_mode", False)
+        )
         ao_locked_btn = (
             in_trade_locked
             or (tamper_locked and not ao_on_btn)
             or (_wk_blocks_ao and not ao_on_btn)
+            or (dz_blocks_ao and not ao_on_btn)
         )
         if ao_on_btn:
             btn_alarms_only.config(
@@ -85886,6 +90317,14 @@ def show_preflight_window(
                         )
                     if _is_rezero_blocked_by_tilt_streak() and var_reanchor.get():
                         var_reanchor.set(False)
+                if _is_rezero_blocked_by_danger_zone() and var_reanchor.get():
+                    var_reanchor.set(False)
+                if (
+                    _is_danger_zone_tamper_locked()
+                    and not config.get("alarms_only_mode", False)
+                    and var_alarms_only.get()
+                ):
+                    var_alarms_only.set(False)
                 _enforce_commit_week_ui_clamps()
             finally:
                 _tamper_sync_guard["busy"] = False
@@ -85894,6 +90333,7 @@ def show_preflight_window(
         _refresh_reanchor_pill()
         _refresh_done_today_pill()
         _refresh_ignored_positions_pill()
+        _refresh_verbal_warnings_pill()
         _render_card3_telemetry_live()
         rth_now = is_rth()
         _apply_rulebook_aura(
@@ -86593,12 +91033,14 @@ def show_preflight_window(
         "in_trade": is_in_trade_tamper_locked(),
         "only_in_trade": is_only_in_trade_locked(),
         "open_trade": _is_open_daytrade_now(),
+        "dz_locked": _is_danger_zone_tamper_locked(),
     }
 
     def _tick_preflight_streak():
         pf_timer_state["streak_after_id"] = None
         if pf_timer_state["closing"]:
             return
+        now_dz_locked = False
         try:
             if not pf.winfo_exists():
                 return
@@ -86607,11 +91049,13 @@ def show_preflight_window(
             now_in_trade = is_in_trade_tamper_locked()
             now_only_in_trade = is_only_in_trade_locked()
             now_open_trade = _is_open_daytrade_now()
+            now_dz_locked = _is_danger_zone_tamper_locked()
             if (
                 now_locked != _pf_streak_prev_locked["val"]
                 or now_in_trade != _pf_streak_prev_locked["in_trade"]
                 or now_only_in_trade != _pf_streak_prev_locked["only_in_trade"]
                 or now_open_trade != _pf_streak_prev_locked["open_trade"]
+                or now_dz_locked != _pf_streak_prev_locked["dz_locked"]
             ):
                 was_only_in_trade = _pf_streak_prev_locked["only_in_trade"]
                 was_open_trade = _pf_streak_prev_locked["open_trade"]
@@ -86619,6 +91063,7 @@ def show_preflight_window(
                 _pf_streak_prev_locked["in_trade"] = now_in_trade
                 _pf_streak_prev_locked["only_in_trade"] = now_only_in_trade
                 _pf_streak_prev_locked["open_trade"] = now_open_trade
+                _pf_streak_prev_locked["dz_locked"] = now_dz_locked
                 refresh_smart_dimming()
                 _refresh_ignored_positions_pill()
                 _render_card3_telemetry_live(force=True)
@@ -86650,7 +91095,11 @@ def show_preflight_window(
         if not pf_timer_state["closing"]:
             delay_ms = (
                 200
-                if (len(recent_loss_timestamps) > 0 or parent is not None)
+                if (
+                    len(recent_loss_timestamps) > 0
+                    or now_dz_locked
+                    or parent is not None
+                )
                 else 1000
             )
             try:
@@ -86709,8 +91158,10 @@ def show_preflight_window(
             "done_for_today": bool(done_for_today),
             "committed_today": bool(is_committed_for_today()),
             "alarms_only_mode": bool(var_alarms_only.get()),
+            "privacy_mode": bool(var_privacy_mode.get()),
             "mute_all_audio": bool(var_mute_all_audio.get()),
             "alarm_volume_pct": _clamp_alarm_volume_pct(var_alarm_volume.get()),
+            "enable_voice_cues": bool(var_voice_cues.get()),
             "is_rth_now": rth_live_fp,
             "et_mins": et_mins_fp,
             "market_closed_day": mkt_closed_fp,
@@ -86780,6 +91231,7 @@ def show_preflight_window(
             "t4_trigger": dollar_vars["t4_trigger"].get(),
             "t4_trail": dollar_vars["t4_trail"].get(),
         }
+        fp_dict.update(_collect_ui_vw_dict())
         return fp_dict
 
     def _redraw_flight_plan_canvas(avail_px=None):
@@ -87082,6 +91534,10 @@ def show_preflight_window(
         if is_in_trade_tamper_locked():
             return
         if is_tilt_streak_tamper_locked() and not config.get(
+            "alarms_only_mode", False
+        ):
+            return
+        if _is_danger_zone_tamper_locked() and not config.get(
             "alarms_only_mode", False
         ):
             return
@@ -89726,6 +94182,33 @@ def show_preflight_window(
                         target=_bg_startup_reconnect_worker, daemon=True
                     ).start()
 
+    pf._verbal_warnings_hooks = {
+        "open": open_verbal_warnings_dialog,
+        "btn": btn_verbal_warnings,
+        "btn_prefs": btn_prefs_card3,
+        "btn_positions": btn_review_ignored,
+        "btn_commit": btn_commit_today_pill,
+        "btn_done": btn_done_today_pill,
+        "r_c3_actions": r_c3_actions,
+        "vars": vw_vars,
+        "refresh": _refresh_verbal_warnings_pill,
+        "collect_vw": _collect_ui_vw_dict,
+        "save_and_launch": save_and_launch,
+        "save_as_user_defaults": save_as_user_defaults,
+        "restore_factory_defaults": restore_factory_defaults,
+        "undo_preflight_edits": undo_preflight_edits,
+        "on_toggle_alarms_only": _on_toggle_alarms_only,
+        "on_click_reanchor": _on_click_reanchor_pill,
+        "on_broker_change": on_broker_change,
+        "on_account_select": on_account_select,
+        "var_broker": var_broker,
+        "apply_named_rule_profile": apply_named_rule_profile,
+        "var_alarms_only": var_alarms_only,
+        "var_reanchor": var_reanchor,
+        "var_mute_all_audio": var_mute_all_audio,
+        "var_alarm_volume": var_alarm_volume,
+        "var_voice_cues": var_voice_cues,
+    }
     pf._cold_recon_hooks = {
         "apply": _apply_cold_recon_result,
         "eval_breach": _evaluate_cold_recon_breach_state,
@@ -91758,6 +96241,90 @@ def _seed_hud_columns_from_known_state():
         _redraw_hud_leash_canvas()
 
 
+def _format_hud_close_btn_tooltip():
+    """Returns dynamic tooltip text for the live HUD top-right close button,
+    explaining any active Cooldown, In-Position hard block, Tier 1 Hot Exit Lock,
+    or Tier 2 7s Safety Check and always pointing to the adjacent '—' Minimize button."""
+    hb_r = _get_close_hard_block_reason(from_hud=True)
+    if hb_r == "cooldown":
+        return (
+            "HUD Exit Locked — Penalty Box / Cooldown Lock Active:\n"
+            "• Exit unlocks automatically once your lockout timer completes.\n"
+            f"• {_DZ_MINIMIZE_TIP_LINE}"
+        )
+    if hb_r == "in_position":
+        return (
+            "HUD Exit Locked — Active Tracked Position Open:\n"
+            "• Close your open daytrade flat before exiting PnL Enforcer.\n"
+            f"• {_DZ_MINIMIZE_TIP_LINE}"
+        )
+    dz_info = get_danger_zone_exit_lock_info(config, from_hud=True)
+    if dz_info.get("locked") and dz_info.get("tooltip"):
+        return str(dz_info["tooltip"])
+    dz_t2 = evaluate_hud_danger_zone_quit_check(config)
+    if dz_t2.get("should_prompt"):
+        t2_line = (
+            str(dz_t2.get("dz_tooltip") or "").strip()
+            or "Active flat Danger-Zone safety check."
+        )
+        return (
+            f"Close PnL Enforcer — 7s Safety Check ({dz_t2.get('badge') or 'DANGER ZONE'}):\n"
+            f"• {t2_line}\n"
+            "• Clicking '✕' opens a 7-second confirmation check before closing.\n"
+            f"• {_DZ_MINIMIZE_TIP_LINE}"
+        )
+    clean_line = (
+        "• Closes the live HUD cleanly (you are flat and outside any Danger-Zone guard).\n"
+        if current_is_flat
+        else "• Closes the live HUD cleanly.\n"
+    )
+    return (
+        "Close PnL Enforcer:\n"
+        f"{clean_line}"
+        f"• {_DZ_MINIMIZE_TIP_LINE}"
+    )
+
+
+def _sync_hud_close_btn_state(close_btn=None):
+    """Synchronizes the HUD close button ('✕' vs '🔒' disabled) against
+    active Cooldown / In-Position hard blocks and Tier 1 Danger-Zone Exit Lock."""
+    btn = close_btn if close_btn is not None else hud_close_btn
+    if btn is None:
+        return
+    try:
+        if not btn.winfo_exists():
+            return
+    except Exception:
+        return
+    hb_lk = bool(_get_close_hard_block_reason(from_hud=True))
+    dz_lk = (
+        False
+        if hb_lk
+        else bool(get_danger_zone_exit_lock_info(config, from_hud=True).get("locked"))
+    )
+    if hb_lk or dz_lk:
+        _apply_stadium_btn_memo(
+            btn,
+            text="🔒",
+            fill_color="#1e2228",
+            fill_top_color="#262a30",
+            border_color="#4b5563",
+            fg="#9ca3af",
+            disabledforeground="#9ca3af",
+            state="disabled",
+        )
+    else:
+        _apply_stadium_btn_memo(
+            btn,
+            text="✕",
+            fill_color="#180f13",
+            fill_top_color="#24161c",
+            border_color="#5c2836",
+            fg="#fda4af",
+            state="normal",
+        )
+
+
 def update_gui(
     ui_labels,
     col_data,
@@ -91863,49 +96430,7 @@ def update_gui(
             pass
 
     _sync_hud_settings_btn_state(settings_btn, is_flat_now=is_flat)
-    if cooldown_active and not is_demo_mode_active():
-        _apply_stadium_btn_memo(
-            close_btn,
-            text="🔒",
-            fill_color="#1e2228",
-            fill_top_color="#262a30",
-            border_color="#4b5563",
-            fg="#9ca3af",
-            disabledforeground="#9ca3af",
-            state="disabled",
-        )
-    elif is_flat or is_demo_mode_active():
-        _apply_stadium_btn_memo(
-            close_btn,
-            text="✕",
-            fill_color="#180f13",
-            fill_top_color="#24161c",
-            border_color="#5c2836",
-            fg="#fda4af",
-            state="normal",
-        )
-    else:
-        if consecutive_api_failures >= 2 or api_disconnect_alerted:
-            _apply_stadium_btn_memo(
-                close_btn,
-                text="✕",
-                fill_color="#180f13",
-                fill_top_color="#24161c",
-                border_color="#5c2836",
-                fg="#fda4af",
-                state="normal",
-            )
-        else:
-            _apply_stadium_btn_memo(
-                close_btn,
-                text="🔒",
-                fill_color="#1e2228",
-                fill_top_color="#262a30",
-                border_color="#4b5563",
-                fg="#9ca3af",
-                disabledforeground="#9ca3af",
-                state="disabled",
-            )
+    _sync_hud_close_btn_state(close_btn)
 
     ov_now = _active_penalty_box_overlay
     ov_open = bool(ov_now is not None and not getattr(ov_now, "closed", True))
@@ -94174,12 +98699,60 @@ def start_gui():
             )
             return "break"
         if not force:
+            dz_pre = get_danger_zone_exit_lock_info(config, from_hud=True)
+            if dz_pre.get("locked"):
+                log_event(
+                    "GUARDRAIL",
+                    f"BLOCKED: Attempted to close HUD during active Danger-Zone Exit Lock "
+                    f"({dz_pre.get('code')}: {dz_pre.get('badge')})!",
+                )
+                return "break"
+        if not force:
             q_ev_hud = evaluate_lockout_quit_check(
                 config,
                 from_preflight=False,
                 hud_running=True,
                 force=False,
             )
+            q_dz_t2 = evaluate_hud_danger_zone_quit_check(config)
+            if q_dz_t2.get("should_prompt"):
+                if q_ev_hud.get("should_prompt"):
+                    base_r = list(q_ev_hud.get("reasons") or ())
+                    t2_r = list(q_dz_t2.get("reasons") or ())
+                    merged_r = tuple(dict.fromkeys(base_r + t2_r))
+                    has_cm_t = "commit_today" in merged_r
+                    has_cm_w = "commit_week" in merged_r
+                    q_merged = dict(q_ev_hud)
+                    q_merged["should_prompt"] = True
+                    q_merged["reasons"] = merged_r
+                    q_merged["allow_never_ask"] = False
+                    q_merged["countdown_sec"] = max(
+                        float(q_ev_hud.get("countdown_sec", 0.0) or 0.0),
+                        float(
+                            q_dz_t2.get(
+                                "countdown_sec", DANGER_ZONE_QUIT_COUNTDOWN_SEC
+                            )
+                            or DANGER_ZONE_QUIT_COUNTDOWN_SEC
+                        ),
+                    )
+                    if has_cm_t:
+                        q_merged["badge"] = "COMMITTED · STOP ACTIVE"
+                    elif has_cm_w:
+                        q_merged["badge"] = "WEEKLY LOCK · STOP ACTIVE"
+                    elif not any(
+                        r in merged_r
+                        for r in ("weekly_breach", "daily_breach", "done_red", "cooldown")
+                    ):
+                        q_merged["badge"] = str(
+                            q_dz_t2.get("badge") or q_ev_hud.get("badge") or ""
+                        )
+                    if q_dz_t2.get("dz_detail_text"):
+                        q_merged["dz_detail_text"] = str(
+                            q_dz_t2["dz_detail_text"]
+                        )
+                    q_ev_hud = q_merged
+                else:
+                    q_ev_hud = dict(q_dz_t2)
             if q_ev_hud["should_prompt"]:
                 q_act_hud = prompt_lockout_quit_check_dialog(
                     root,
@@ -94199,6 +98772,14 @@ def start_gui():
                     log_event(
                         "GUARDRAIL",
                         "BLOCKED: Attempted to close HUD while in a position!",
+                    )
+                    return "break"
+                dz_post = get_danger_zone_exit_lock_info(config, from_hud=True)
+                if dz_post.get("locked"):
+                    log_event(
+                        "GUARDRAIL",
+                        f"BLOCKED: Attempted to close HUD during active Danger-Zone Exit Lock "
+                        f"({dz_post.get('code')}: {dz_post.get('badge')})!",
                     )
                     return "break"
                 if q_act_hud == "never_ask":
@@ -94227,6 +98808,19 @@ def start_gui():
                     log_event(
                         "GUARDRAIL",
                         "User confirmed app exit during COMMITTED session (10s Commit Today / Commit Week check acknowledged).",
+                    )
+                elif any(
+                    r in (q_ev_hud.get("reasons") or ())
+                    for r in ("dz_daily", "dz_weekly", "dz_pacing", "dz_long_streak")
+                ):
+                    dz_rs_log = [
+                        r
+                        for r in (q_ev_hud.get("reasons") or ())
+                        if r in ("dz_daily", "dz_weekly", "dz_pacing", "dz_long_streak")
+                    ]
+                    log_event(
+                        "GUARDRAIL",
+                        f"User confirmed app exit during Tier 2 Danger-Zone check ({', '.join(dz_rs_log)}; 7s check acknowledged).",
                     )
                 else:
                     log_event(
@@ -94263,6 +98857,7 @@ def start_gui():
 
     root._close_app_fn = close_app
     root.protocol("WM_DELETE_WINDOW", close_app)
+    root.protocol("WM_SAVE_YOURSELF", _flush_session_and_ledger_on_exit)
     root.bind("<Alt-F4>", close_app)
 
     hud_demo_top_bar = tk.Frame(
@@ -94346,6 +98941,8 @@ def start_gui():
     )
     close_btn.pack(side="right", padx=(2, 2))
     hud_close_btn = close_btn
+    attach_hud_widget_tooltip(close_btn, root, _format_hud_close_btn_tooltip)
+    _sync_hud_close_btn_state(close_btn)
 
     minimize_btn = make_stadium_button(
         bottom_bar,
@@ -94565,6 +99162,7 @@ def start_gui():
             if adv_feed:
                 _feed_tick_state["last_mono"] = now_tick_m
             _apply_hud_status_pill_state(mute_btn, advance_streak=adv_feed)
+            _sync_hud_close_btn_state(close_btn)
             if adv_feed:
                 refresh_tip_fn = getattr(mute_btn, "_refresh_tooltip_feed_fn", None)
                 if callable(refresh_tip_fn):
@@ -94576,6 +99174,9 @@ def start_gui():
                 len(recent_loss_timestamps) > 0
                 or pending_halt_breach is not None
                 or active_non_breach_halted_syms
+                or float(_danger_zone_sticky_until_mono or 0.0) > time.monotonic()
+                or float(_danger_zone_sticky_until_epoch or 0.0) > time.time()
+                or bool(_dz_latched_episodes)
             )
             next_ms = 200 if fast_hud_tick else 1000
             root.after(next_ms, _tick_loss_streak_hud)
@@ -96101,6 +100702,17 @@ def _check_version_switch_guardrails(
             f"{action_label} is blocked while a Penalty Box / OS Lockout cooldown timer is active.",
         )
 
+    if (
+        not in_demo_now
+        and float(globals().get("_danger_zone_sticky_until_epoch", 0.0) or 0.0)
+        > now_ep
+    ):
+        return _deny(
+            "GUARDRAIL",
+            f"BLOCKED: Attempted {action_label.lower()} during an active Danger-Zone Exit Hold.",
+            f"{action_label} is locked while an active Danger-Zone Exit Hold is on the clock.",
+        )
+
     if mem_cfg.get("committed_session_date") == today_str or (
         callable(globals().get("is_real_broker_committed_for_today"))
         and globals()["is_real_broker_committed_for_today"]()
@@ -96187,6 +100799,21 @@ def _check_version_switch_guardrails(
                 "GUARDRAIL",
                 f"BLOCKED: Attempted {action_label.lower()} while Daily Stop Breach Lockout is active on {sess_k}.",
                 f"{action_label} is blocked while Daily Stop Breach Lockout is active today.",
+            )
+        try:
+            _sv_dz_ep = float(
+                sess_v.get("danger_zone_hold_until_epoch", 0.0) or 0.0
+            )
+        except Exception:
+            _sv_dz_ep = 0.0
+        if _sv_dz_ep > now_ep and (
+            not sess_v.get("session_date")
+            or sess_v.get("session_date") == today_str
+        ):
+            return _deny(
+                "GUARDRAIL",
+                f"BLOCKED: Attempted {action_label.lower()} during active Danger-Zone Exit Hold on {_format_acct_mask_for_log(sess_k)}.",
+                f"{action_label} is locked while an active Danger-Zone Exit Hold is on the clock.",
             )
         if tilt_en and (
             not sess_v.get("session_date")
