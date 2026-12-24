@@ -5,7 +5,7 @@ Not financial advice; no guarantee of loss prevention; not affiliated with Schwa
 See LICENSE.txt for full terms, limitation of liability, and indemnification.
 """
 
-APP_VERSION = "0.9.116"
+APP_VERSION = "0.9.117"
 
 import os
 import io
@@ -6356,6 +6356,15 @@ _restored_open_positions_at_save = {}
 _restored_has_open_pos_snapshot = True
 _reconciled_through_epoch = 0.0
 _reconciled_order_qty = {}
+last_settled_flat_epoch = 0.0
+baseline_anchor_epoch = 0.0
+_last_settled_flat_untracked_mv = None
+_clean_settled_flat_polls = 0
+_settled_flat_order_qty = {}
+_flat_transfer_hold = None
+_flat_transfer_hold_lock = threading.Lock()
+_flat_desync_t0_mono = 0.0
+_off_session_flat_transfer_defer = False
 _off_session_peak_reconstructed = False
 _reconstructed_window_peak_eq = None
 _off_session_reconciled = False
@@ -6642,6 +6651,20 @@ _postlaunch_trade_perm_warned_sessions = set()  # {(broker, acct_id)}
 _postlaunch_trade_perm_notice_win = None
 
 
+def _is_adapter_verify_active(ad, now_w=None):
+    """Clock-base-aware check for `_verify_active_until`: Webull stamps
+    `_verify_active_until` with wall-clock `time.time() + 4.0`, while Schwab
+    uses `time.monotonic() + 4.0`."""
+    ver_until = float(getattr(ad, "_verify_active_until", 0.0) or 0.0)
+    if ver_until <= 0.0:
+        return False
+    b_name = str(getattr(ad, "name", "") or "").upper()
+    if b_name == "WEBULL" and ver_until > 1e9:
+        eff_w = time.time() if now_w is None else float(now_w)
+        return 0.0 < (ver_until - eff_w) <= 30.0
+    return time.monotonic() < ver_until
+
+
 def _is_postlaunch_trade_perm_probe_blocked(ad):
     """Returns True when background post-launch Trade API permission probing
     must yield to Demo mode, deferred fast-auth, hard-expired tokens, active
@@ -6677,7 +6700,7 @@ def _is_postlaunch_trade_perm_probe_blocked(ad):
         or consecutive_api_failures > 0
         or api_disconnect_alerted
         or rl_active
-        or time.monotonic() < float(getattr(ad, "_verify_active_until", 0.0) or 0.0)
+        or _is_adapter_verify_active(ad, now_w=now_w)
     )
 
 
@@ -6941,6 +6964,278 @@ def maybe_run_postlaunch_trade_perm_probe_async(ad, expected_epoch=None, now_mon
 
     threading.Thread(target=_bg_trade_perm_probe, daemon=True).start()
     return True
+
+
+_deferred_fast_auth_lock = threading.Lock()
+_deferred_fast_auth_state = {}  # {(epoch, broker, acct_id): {...}}
+_DEFERRED_FAST_AUTH_RETRY_SEC = 15.0
+_DEFERRED_FAST_AUTH_WARN_SEC = 120.0
+
+
+def _is_deferred_fast_auth_recovery_blocked(ad):
+    """Returns True when passive post-launch `_fast_auth_deferred` recovery
+    must yield to Demo mode, already-verified auth, hard-expired tokens,
+    active flattens, cooldowns, halt watches, reconfig, API disconnects,
+    active rate limits, or post-flatten verify bursts."""
+    if ad is None or is_demo_mode_active(ad):
+        return True
+    b_name = str(getattr(ad, "name", "") or "").upper()
+    if b_name not in ("SCHWAB", "WEBULL"):
+        return True
+    if not getattr(ad, "_fast_auth_deferred", False):
+        return True
+    if not hasattr(ad, "verify_accounts_live"):
+        return True
+    now_w = time.time()
+    rl_active = any(
+        0.0 < (float(getattr(ad, attr, 0.0) or 0.0) - now_w) <= 30.0
+        for attr in (
+            "_rate_limit_until",
+            "_bal_rate_limit_until",
+            "_orders_rate_limit_until",
+        )
+    )
+    return bool(
+        getattr(ad, "_token_hard_expired", False)
+        or _manual_flatten_in_flight
+        or _flatten_in_flight_count > 0
+        or cooldown_active
+        or pending_halt_breach is not None
+        or broker_reconfig_in_progress
+        or consecutive_api_failures > 0
+        or api_disconnect_alerted
+        or rl_active
+        or _is_adapter_verify_active(ad, now_w=now_w)
+    )
+
+
+def maybe_complete_deferred_fast_auth_async(ad, expected_epoch=None, now_mono=None):
+    """Passively completes deferred fast-launch account verification on a daemon
+    thread after healthy HUD polling resumes (e.g., offline-DNS startup),
+    clearing `_fast_auth_deferred` and enqueuing `cached_accounts` + session
+    auth flush without switching accounts or triggering `reconnect_session()`.
+    Retries at most every 15s and emits a one-shot `[WARN]` if still deferred
+    after 120s of healthy polling."""
+    if _is_deferred_fast_auth_recovery_blocked(ad):
+        return False
+    eff_epoch = get_adapter_epoch() if expected_epoch is None else expected_epoch
+    if get_adapter_epoch() != eff_epoch or active_adapter is not ad:
+        return False
+    broker_name = str(getattr(ad, "name", "") or "").upper()
+    acct_id = str(getattr(ad, "account_id", "") or "").strip()
+    st_key = (eff_epoch, broker_name, acct_id)
+    now_m = time.monotonic() if now_mono is None else float(now_mono)
+    emit_120s_warn = False
+
+    with _deferred_fast_auth_lock:
+        st = _deferred_fast_auth_state.setdefault(
+            st_key,
+            {
+                "first_healthy_mono": now_m,
+                "last_attempt_mono": 0.0,
+                "inflight": False,
+                "warned_120s": False,
+            },
+        )
+        if (
+            not st["warned_120s"]
+            and (now_m - float(st["first_healthy_mono"] or now_m))
+            >= _DEFERRED_FAST_AUTH_WARN_SEC
+        ):
+            st["warned_120s"] = True
+            emit_120s_warn = True
+        if st["inflight"]:
+            should_launch = False
+        elif (
+            st["last_attempt_mono"] > 0.0
+            and (now_m - float(st["last_attempt_mono"]))
+            < _DEFERRED_FAST_AUTH_RETRY_SEC
+        ):
+            should_launch = False
+        else:
+            st["inflight"] = True
+            st["last_attempt_mono"] = now_m
+            should_launch = True
+
+    if emit_120s_warn:
+        log_event(
+            "WARN",
+            f"{broker_name} deferred account verification still pending after 120s "
+            f"of healthy polling — background cancel-memo warming and trade-permission "
+            f"probes will remain paused until account list sync succeeds.",
+        )
+
+    if not should_launch:
+        return False
+
+    def _bg_complete_fast_auth():
+        ok_verify = False
+        try:
+            if (
+                _is_deferred_fast_auth_recovery_blocked(ad)
+                or get_adapter_epoch() != eff_epoch
+                or active_adapter is not ad
+                or str(getattr(ad, "account_id", "") or "").strip() != acct_id
+            ):
+                return
+            try:
+                ok_verify = bool(ad.verify_accounts_live(passive=True))
+            except TypeError:
+                ok_verify = bool(ad.verify_accounts_live())
+        except Exception:
+            ok_verify = False
+        finally:
+            done_m = time.monotonic() if now_mono is None else float(now_mono)
+            with _deferred_fast_auth_lock:
+                cur_st = _deferred_fast_auth_state.get(st_key)
+                if isinstance(cur_st, dict):
+                    cur_st["inflight"] = False
+                    if not ok_verify:
+                        cur_st["last_attempt_mono"] = done_m
+                    else:
+                        _deferred_fast_auth_state.pop(st_key, None)
+
+        if (
+            ok_verify
+            and get_adapter_epoch() == eff_epoch
+            and active_adapter is ad
+        ):
+            _enqueue_postlaunch_preflight_auth(
+                ad, eff_epoch, True, str(getattr(ad, "account_id", "") or "")
+            )
+
+    threading.Thread(target=_bg_complete_fast_auth, daemon=True).start()
+    return True
+
+
+def _reset_flat_transfer_runtime_state(clear_watermarks=False):
+    """Clears transient Two-Tier flat cash-transfer verification hold state
+    (and optionally resets persisted settled-flat watermarks & order baselines)."""
+    global _flat_transfer_hold, _flat_desync_t0_mono, _off_session_flat_transfer_defer
+    global _clean_settled_flat_polls, _last_settled_flat_untracked_mv
+    global last_settled_flat_epoch, baseline_anchor_epoch, _settled_flat_order_qty
+    with _flat_transfer_hold_lock:
+        _flat_transfer_hold = None
+    _flat_desync_t0_mono = 0.0
+    _off_session_flat_transfer_defer = False
+    _clean_settled_flat_polls = 0
+    if clear_watermarks:
+        last_settled_flat_epoch = 0.0
+        baseline_anchor_epoch = 0.0
+        _last_settled_flat_untracked_mv = None
+        _settled_flat_order_qty.clear()
+
+
+def _sync_settled_flat_order_qty_from_reconciled(src_map=None):
+    """Mirrors reconciled per-order filled quantities into `_settled_flat_order_qty`
+    so recent already-settled trades never self-veto the Two-Tier Cash-Transfer
+    Verifier."""
+    global _settled_flat_order_qty
+    src = _reconciled_order_qty if src_map is None else src_map
+    if not isinstance(src, dict):
+        return
+    for rk, rv in src.items():
+        k_s = str(rk or "").strip()
+        if not k_s:
+            continue
+        try:
+            q_v = float(rv or 0.0)
+        except Exception:
+            continue
+        if q_v > float(_settled_flat_order_qty.get(k_s, 0.0) or 0.0):
+            _settled_flat_order_qty[k_s] = round(q_v, 6)
+    if len(_settled_flat_order_qty) > 1000:
+        keep_keys = list(_settled_flat_order_qty.keys())[-1000:]
+        _settled_flat_order_qty = {
+            k: _settled_flat_order_qty[k] for k in keep_keys
+        }
+
+
+def _has_active_pending_flat_transfer_hold(ad_ref=None, expected_epoch=None):
+    """Returns True when `_flat_transfer_hold` is currently `PENDING` for the
+    active adapter, account, and epoch."""
+    ad = active_adapter if ad_ref is None else ad_ref
+    if ad is None or is_demo_mode_active(ad):
+        return False
+    acct_id = str(getattr(ad, "account_id", "") or "").strip()
+    eff_ep = get_adapter_epoch() if expected_epoch is None else expected_epoch
+    with _flat_transfer_hold_lock:
+        h = _flat_transfer_hold
+        return bool(
+            isinstance(h, dict)
+            and h.get("verdict") == "PENDING"
+            and h.get("adapter") is ad
+            and h.get("acct_id") == acct_id
+            and h.get("epoch") == eff_ep
+        )
+
+
+def _extract_settled_order_qty_lookup(settled_order_qty, broker_name):
+    """Normalizes `settled_order_qty` (which may mix `SC_EX:...` per-execution
+    keys, `SC_ORD:...` / `SC_ML:...` / `WB_ORD:...` / `WB_LEG:...` keys, and
+    bare order IDs) into `(by_oid_qty, settled_oids)` for broker-order and
+    `/transactions` veto checks."""
+    b_up = str(broker_name or "").upper()
+    if not isinstance(settled_order_qty, dict) or not settled_order_qty:
+        return {}, set()
+    if b_up == "SCHWAB":
+        ord_max = {}
+        ex_by_oid_leg = {}
+        for raw_k, raw_v in settled_order_qty.items():
+            k_s = str(raw_k or "").strip()
+            if not k_s:
+                continue
+            try:
+                q_v = float(raw_v or 0.0)
+            except Exception:
+                continue
+            if q_v <= 0.0:
+                continue
+            if k_s.startswith("SC_EX:"):
+                parts = k_s.split(":")
+                oid = _norm_schwab_oid(parts[1]) if len(parts) >= 2 else ""
+                lid = str(parts[2]).strip() if len(parts) >= 3 and str(parts[2]).strip() else "1"
+                if oid:
+                    leg_map = ex_by_oid_leg.setdefault(oid, {})
+                    leg_map[lid] = round(leg_map.get(lid, 0.0) + q_v, 6)
+            elif k_s.startswith(("SC_ORD:", "SC_ML:", "SC_OID:")):
+                oid = _norm_schwab_oid(k_s.split(":", 1)[1])
+                if oid:
+                    ord_max[oid] = max(ord_max.get(oid, 0.0), q_v)
+            else:
+                oid = _norm_schwab_oid(k_s)
+                if oid:
+                    ord_max[oid] = max(ord_max.get(oid, 0.0), q_v)
+        ex_sum = {
+            oid: min(leg_map.values())
+            for oid, leg_map in ex_by_oid_leg.items()
+            if leg_map
+        }
+        by_oid = {}
+        for oid in set(ord_max.keys()) | set(ex_sum.keys()):
+            by_oid[oid] = max(ord_max.get(oid, 0.0), ex_sum.get(oid, 0.0))
+        return by_oid, {oid for oid, q in by_oid.items() if q > 1e-6}
+    by_oid = {}
+    for raw_k, raw_v in settled_order_qty.items():
+        k_s = str(raw_k or "").strip()
+        if not k_s:
+            continue
+        try:
+            q_v = float(raw_v or 0.0)
+        except Exception:
+            continue
+        if q_v <= 0.0:
+            continue
+        if k_s.startswith(("WB_ORD:", "WB_ML:", "WB_OID:")):
+            oid = k_s.split(":", 1)[1].strip()
+        elif k_s.startswith(("WB_LEG:", "WB_ML_LEG:")):
+            parts = k_s.split(":")
+            oid = parts[1].strip() if len(parts) >= 2 else ""
+        else:
+            oid = k_s
+        if oid:
+            by_oid[oid] = max(by_oid.get(oid, 0.0), q_v)
+    return by_oid, {oid for oid, q in by_oid.items() if q > 1e-6}
 _config_load_corrupt = False
 _config_loaded_once = False
 active_session_date = None
@@ -7411,6 +7706,9 @@ def _bump_adapter_epoch():
         _pending_postlaunch_auth = None
     with _postlaunch_trade_perm_lock:
         _postlaunch_trade_perm_state.clear()
+    with _deferred_fast_auth_lock:
+        _deferred_fast_auth_state.clear()
+    _reset_flat_transfer_runtime_state(clear_watermarks=False)
     pending_baseline_revert = None
     pending_baseline_revert_done_today = False
     _manual_reanchor_pending = False
@@ -16313,6 +16611,8 @@ def restore_account_session(
     global _restored_session_saved_epoch, _restored_session_was_flat
     global _restored_open_positions_at_save, _restored_has_open_pos_snapshot
     global _reconciled_through_epoch, _reconciled_order_qty
+    global last_settled_flat_epoch, baseline_anchor_epoch, _last_settled_flat_untracked_mv
+    global _clean_settled_flat_polls, _settled_flat_order_qty
     global _off_session_peak_reconstructed, _reconstructed_window_peak_eq
     global _off_session_reconciled, _off_session_pending_boundary, _cold_launch_ignored_qty_mutated
     global _cold_session_reconstructed, _cold_recon_unlaunched, _cold_recon_ctx_cache
@@ -16362,6 +16662,7 @@ def restore_account_session(
     _restored_has_open_pos_snapshot = True
     _reconciled_through_epoch = 0.0
     _reconciled_order_qty.clear()
+    _reset_flat_transfer_runtime_state(clear_watermarks=True)
     _off_session_peak_reconstructed = False
     _reconstructed_window_peak_eq = None
     _off_session_reconciled = False
@@ -16487,6 +16788,38 @@ def restore_account_session(
                         _reconciled_order_qty[str(rk)] = float(rv)
                     except Exception:
                         pass
+            _sync_settled_flat_order_qty_from_reconciled(_reconciled_order_qty)
+            et_midnight_ep_r = _get_et_midnight_epoch(today_str)
+            try:
+                baseline_anchor_epoch = float(
+                    s_data.get("baseline_anchor_epoch") or 0.0
+                )
+            except Exception:
+                baseline_anchor_epoch = 0.0
+            try:
+                saved_sf_ep = float(
+                    s_data.get("last_settled_flat_epoch") or 0.0
+                )
+            except Exception:
+                saved_sf_ep = 0.0
+            if _restored_session_was_flat:
+                last_settled_flat_epoch = max(
+                    saved_sf_ep,
+                    float(s_data.get("snapshot_epoch") or 0.0),
+                    float(s_data.get("last_saved_epoch") or 0.0),
+                    float(et_midnight_ep_r),
+                )
+            else:
+                last_settled_flat_epoch = max(
+                    saved_sf_ep,
+                    float(et_midnight_ep_r),
+                )
+            raw_sf_mv = s_data.get("last_settled_flat_untracked_mv")
+            if raw_sf_mv is not None:
+                try:
+                    _last_settled_flat_untracked_mv = round(float(raw_sf_mv), 2)
+                except Exception:
+                    _last_settled_flat_untracked_mv = None
             anchor_cash_flow = float(
                 s_data.get("anchor_cash_flow", 0.0) or 0.0
             )
@@ -17713,6 +18046,17 @@ def save_session_state(
             "pnl_curve": _export_pnl_curve_for_session(s_key, today_str),
             "reconciled_through_epoch": eff_rec_ep,
             "reconciled_order_qty": roq_clean,
+            "last_settled_flat_epoch": round(
+                float(last_settled_flat_epoch or 0.0), 2
+            ),
+            "baseline_anchor_epoch": round(
+                float(baseline_anchor_epoch or 0.0), 2
+            ),
+            "last_settled_flat_untracked_mv": (
+                round(float(_last_settled_flat_untracked_mv), 2)
+                if _last_settled_flat_untracked_mv is not None
+                else None
+            ),
             "pending_reconstructed_window_peak": _serialize_stashed_reconstructed_window_peak(
                 s_key, today_str
             ),
@@ -17739,6 +18083,7 @@ def save_session_state(
             "last_saved_epoch",
             "snapshot_epoch",
             "reconciled_through_epoch",
+            "last_settled_flat_epoch",
         }
         old_entry = config["account_sessions"].get(s_key)
         if (
@@ -17837,6 +18182,39 @@ def _merge_cf_unwrap_maps(existing_map, incoming_map):
     return merged
 
 
+def _norm_cf_tx_ids(raw_ids, max_len=64):
+    """Normalizes persisted/in-memory consumed transfer transaction IDs into a
+    deduplicated list of strings capped to the most recent `max_len` entries."""
+    out = []
+    seen = set()
+    if isinstance(raw_ids, (list, tuple, set)):
+        for item in raw_ids:
+            s = str(item or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                out.append(s)
+    if len(out) > max_len:
+        out = out[-max_len:]
+    return out
+
+
+def _norm_cf_t2_amounts(raw_amts, max_len=32):
+    """Normalizes persisted/in-memory Tier-2 unmatched transfer deltas into a
+    list of finite cent-rounded floats capped to the most recent `max_len`."""
+    out = []
+    if isinstance(raw_amts, (list, tuple)):
+        for item in raw_amts:
+            try:
+                v = round(float(item), 2)
+                if math.isfinite(v) and abs(v) >= 0.01:
+                    out.append(v)
+            except Exception:
+                continue
+    if len(out) > max_len:
+        out = out[-max_len:]
+    return out
+
+
 def _load_persisted_cf_unwrap_entry(broker_name, acct_id, today_str):
     """Hydrates today's per-account cash-flow counter unwrapper state from
     `config['cf_unwrap'][s_key]`, with upgrade-migration seeding from
@@ -17849,12 +18227,14 @@ def _load_persisted_cf_unwrap_entry(broker_name, acct_id, today_str):
     if not s_key:
         return None
     cf_map = config.get("cf_unwrap")
+    has_valid_today_cf_entry = False
     if isinstance(cf_map, dict):
         saved = cf_map.get(s_key)
         if (
             isinstance(saved, dict)
             and str(saved.get("date") or "")[:10] == str(today_str)[:10]
         ):
+            has_valid_today_cf_entry = True
             try:
                 saved_eq = (
                     float(saved["eq_prev"])
@@ -17869,6 +18249,15 @@ def _load_persisted_cf_unwrap_entry(broker_name, acct_id, today_str):
                     "persisted_eq_prev": saved_eq,
                     "ts": float(saved.get("ts", 0.0) or 0.0),
                     "shift": round(float(saved.get("shift", 0.0) or 0.0), 2),
+                    "ext_unmatched": round(
+                        float(saved.get("ext_unmatched", 0.0) or 0.0), 2
+                    ),
+                    "consumed_tx_ids": _norm_cf_tx_ids(
+                        saved.get("consumed_tx_ids"), max_len=64
+                    ),
+                    "tier2_unmatched_tx_amounts": _norm_cf_t2_amounts(
+                        saved.get("tier2_unmatched_tx_amounts"), max_len=32
+                    ),
                     "last_raw_cf": round(float(saved.get("raw_prev", 0.0) or 0.0), 2),
                     "last_raw_eq": saved_eq,
                     "missing_polls": 0,
@@ -17880,6 +18269,8 @@ def _load_persisted_cf_unwrap_entry(broker_name, acct_id, today_str):
                 }
             except Exception:
                 pass
+    if has_valid_today_cf_entry:
+        return None
     # Upgrade migration: existing today session with non-zero anchor_cash_flow
     sess_map = config.get("account_sessions")
     if isinstance(sess_map, dict):
@@ -17908,6 +18299,9 @@ def _load_persisted_cf_unwrap_entry(broker_name, acct_id, today_str):
                         "persisted_eq_prev": s_eq if s_eq > 0.0 else None,
                         "ts": s_ts,
                         "shift": 0.0,
+                        "ext_unmatched": 0.0,
+                        "consumed_tx_ids": [],
+                        "tier2_unmatched_tx_amounts": [],
                         "last_raw_cf": saved_acf,
                         "last_raw_eq": s_eq if s_eq > 0.0 else None,
                         "missing_polls": 0,
@@ -17993,6 +18387,9 @@ def _unwrap_broker_cash_flow(
                     "persisted_eq_prev": None,
                     "ts": eff_ts,
                     "shift": 0.0,
+                    "ext_unmatched": 0.0,
+                    "consumed_tx_ids": [],
+                    "tier2_unmatched_tx_amounts": [],
                     "last_raw_cf": init_raw,
                     "last_raw_eq": eq_val,
                     "missing_polls": 0,
@@ -18007,6 +18404,16 @@ def _unwrap_broker_cash_flow(
 
         if st.get("date") != today_et:
             st["date"] = today_et
+            st["shift"] = 0.0
+            st["ext_unmatched"] = 0.0
+            st["consumed_tx_ids"] = []
+            st["tier2_unmatched_tx_amounts"] = []
+            st["pending_shift_delta"] = 0.0
+            st["pending_ext_delta"] = 0.0
+            st["pending_polls"] = 0
+            st["pending_since"] = 0.0
+            st["pending_pre_raw"] = 0.0
+            st["dirty"] = True
 
         # Malformed zero/None equity payload: never classify or mutate shift/raw_prev
         # on garbage data (prevents false overnight shift on broken API payloads).
@@ -18039,7 +18446,13 @@ def _unwrap_broker_cash_flow(
             pre_raw = round(float(st.get("pending_pre_raw", 0.0) or 0.0), 2)
             if abs(raw_cur - pre_raw) < 0.01:
                 st["shift"] = round(float(st["shift"]) - pend_d, 2)
+                pend_ext = round(float(st.get("pending_ext_delta", 0.0) or 0.0), 2)
+                if abs(pend_ext) >= 0.01:
+                    st["ext_unmatched"] = round(
+                        float(st.get("ext_unmatched", 0.0) or 0.0) + pend_ext, 2
+                    )
                 st["pending_shift_delta"] = 0.0
+                st["pending_ext_delta"] = 0.0
                 st["pending_polls"] = 0
                 st["pending_since"] = 0.0
                 st["pending_pre_raw"] = 0.0
@@ -18057,6 +18470,7 @@ def _unwrap_broker_cash_flow(
                     >= _CF_UNWRAP_DEBOUNCE_SEC
                 ):
                     st["pending_shift_delta"] = 0.0
+                    st["pending_ext_delta"] = 0.0
                     st["pending_polls"] = 0
                     st["pending_since"] = 0.0
                     st["pending_pre_raw"] = 0.0
@@ -18068,6 +18482,7 @@ def _unwrap_broker_cash_flow(
                 return round(raw_cur - float(st["shift"]), 2)
             # Counter transitioned again while pending: lock in prior step first
             st["pending_shift_delta"] = 0.0
+            st["pending_ext_delta"] = 0.0
             st["pending_polls"] = 0
             st["pending_since"] = 0.0
             st["pending_pre_raw"] = 0.0
@@ -18076,6 +18491,7 @@ def _unwrap_broker_cash_flow(
         raw_prev = round(float(st.get("raw_prev", 0.0) or 0.0), 2)
         eq_prev = st.get("eq_prev")
         prev_ts = float(st.get("ts", 0.0) or 0.0)
+        ext_unmatched = round(float(st.get("ext_unmatched", 0.0) or 0.0), 2)
 
         if abs(raw_cur - raw_prev) < 0.01:
             st["eq_prev"] = eq_val
@@ -18085,7 +18501,11 @@ def _unwrap_broker_cash_flow(
             # Keep disk eq_prev fresh when equity moves meaningfully while a
             # non-zero cash-flow counter/shift is active, preventing stale-eq
             # misclassification after a mid-day restart across overnight rollover.
-            active_cf_mag = max(abs(raw_cur), abs(float(st.get("shift", 0.0) or 0.0)))
+            active_cf_mag = max(
+                abs(raw_cur),
+                abs(float(st.get("shift", 0.0) or 0.0)),
+                abs(ext_unmatched),
+            )
             if active_cf_mag >= 0.01:
                 pers_eq = st.get("persisted_eq_prev")
                 drift_thresh = max(10.0, 0.05 * active_cf_mag)
@@ -18100,6 +18520,11 @@ def _unwrap_broker_cash_flow(
                 abs(raw_cur) < (abs(raw_prev) - 0.005)
                 or (raw_cur * raw_prev) < 0.0
             )
+        )
+        matched_ext_catchup = (
+            (not moved_toward_zero_or_flip)
+            and abs(ext_unmatched) >= 0.01
+            and (d_cf * ext_unmatched) > 0.0
         )
 
         if moved_toward_zero_or_flip:
@@ -18168,17 +18593,32 @@ def _unwrap_broker_cash_flow(
             shift_step = round(d_cf - r_chosen, 2)
             if abs(shift_step) >= 0.01:
                 st["shift"] = round(float(st["shift"]) + shift_step, 2)
+                ext_overlap = 0.0
+                if (
+                    abs(raw_cur) >= 0.01
+                    and abs(ext_unmatched) >= 0.01
+                    and (shift_step * ext_unmatched) > 0.0
+                ):
+                    ext_overlap = round(
+                        max(ext_unmatched, shift_step)
+                        if ext_unmatched < 0.0
+                        else min(ext_unmatched, shift_step),
+                        2,
+                    )
+                    st["ext_unmatched"] = round(ext_unmatched - ext_overlap, 2)
                 is_restart_gap = bool(
                     prev_ts > 0.0 and (eff_ts - prev_ts) >= _CF_UNWRAP_DEBOUNCE_SEC
                 )
                 if is_restart_gap:
                     st["pending_shift_delta"] = 0.0
+                    st["pending_ext_delta"] = 0.0
                     st["pending_polls"] = 0
                     st["pending_since"] = 0.0
                     st["pending_pre_raw"] = 0.0
                     st["dirty"] = True
                 else:
                     st["pending_shift_delta"] = shift_step
+                    st["pending_ext_delta"] = ext_overlap
                     st["pending_polls"] = 1
                     st["pending_since"] = eff_mono
                     st["pending_pre_raw"] = raw_prev
@@ -18191,6 +18631,45 @@ def _unwrap_broker_cash_flow(
                 )
             else:
                 st["dirty"] = True
+        elif matched_ext_catchup:
+            d_eq = (
+                round(float(eq_val) - float(eq_prev), 2)
+                if (eq_prev is not None and float(eq_prev) > 0.0)
+                else None
+            )
+            margin = max(2.0, 0.25 * abs(d_cf))
+            winner = None
+            is_ambiguous = True
+            if d_eq is not None:
+                scored = sorted(
+                    (
+                        (abs(d_eq - r_v), kind, r_v)
+                        for kind, r_v in (("real", d_cf), ("book", 0.0))
+                    ),
+                    key=lambda item: item[0],
+                )
+                if len(scored) >= 2 and (scored[1][0] - scored[0][0]) >= margin:
+                    winner = scored[0][1]
+                    is_ambiguous = False
+            if winner == "book" or is_ambiguous:
+                absorbed = round(
+                    max(ext_unmatched, d_cf)
+                    if ext_unmatched < 0.0
+                    else min(ext_unmatched, d_cf),
+                    2,
+                )
+                if abs(absorbed) >= 0.01:
+                    st["shift"] = round(float(st["shift"]) + absorbed, 2)
+                    st["ext_unmatched"] = round(ext_unmatched - absorbed, 2)
+                    eq_d_s = format_dollar(d_eq) if d_eq is not None else "N/A"
+                    log_payload = (
+                        "SESSION",
+                        f"Absorbed delayed broker cash-flow counter catch-up "
+                        f"({format_dollar(raw_prev)} -> {format_dollar(raw_cur)}, "
+                        f"absorbed {format_dollar(absorbed)}, equity delta {eq_d_s}) — "
+                        f"preserved effective cash-flow baseline.",
+                    )
+            st["dirty"] = True
         else:
             st["dirty"] = True
 
@@ -18212,11 +18691,16 @@ def _unwrap_broker_cash_flow(
     return eff_cf
 
 
-def _reset_adapter_cf_unwrap(adapter, acct_id=None):
-    """Zeroes `shift` and re-seeds `raw_prev` / `eq_prev` on `adapter` (for
-    manual Force Re-Anchor Baseline, midnight session roll, or fresh daily
-    anchor). Returns the prior `shift` value so baseline-archive callers can
-    rebase `orig_anchor_cash_flow` cleanly."""
+def _reset_adapter_cf_unwrap(adapter, acct_id=None, preserve_ext_unmatched=True):
+    """Re-seeds `raw_prev` / `eq_prev` and releases overnight rollover `shift`
+    on `adapter` (for manual Force Re-Anchor Baseline, midnight session roll,
+    or fresh daily anchor). When `preserve_ext_unmatched=True` (default for
+    intraday Re-Zero / Pre-Flight re-anchors), retains `ext_unmatched`,
+    `consumed_tx_ids`, and `tier2_unmatched_tx_amounts` with
+    `new_shift = -ext_unmatched` so `eff_cf` stays monotonic across `Re-Zero`,
+    delayed counter catch-ups, and `Revert to Original Daily Baseline`. Returns
+    the released rollover shift (`old_shift - new_shift`) so baseline-archive
+    callers can rebase `orig_anchor_cash_flow` cleanly."""
     if adapter is None:
         return 0.0
     b_name = str(getattr(adapter, "name", "") or "").upper()
@@ -18243,11 +18727,26 @@ def _reset_adapter_cf_unwrap(adapter, acct_id=None):
             eq_m = getattr(adapter, "_last_unrounded_true_live_eq", {})
             if isinstance(eq_m, dict) and eq_m.get(target_acct) is not None:
                 raw_eq_seed = float(eq_m[target_acct])
+        if preserve_ext_unmatched:
+            keep_ext = round(float(st.get("ext_unmatched", 0.0) or 0.0), 2)
+            new_shift = round(-keep_ext, 2)
+            st["ext_unmatched"] = keep_ext
+            st["consumed_tx_ids"] = _norm_cf_tx_ids(
+                st.get("consumed_tx_ids"), max_len=64
+            )
+            st["tier2_unmatched_tx_amounts"] = _norm_cf_t2_amounts(
+                st.get("tier2_unmatched_tx_amounts"), max_len=32
+            )
+        else:
+            new_shift = 0.0
+            st["ext_unmatched"] = 0.0
+            st["consumed_tx_ids"] = []
+            st["tier2_unmatched_tx_amounts"] = []
         st["date"] = get_today_str()
         st["raw_prev"] = raw_cf_seed
         st["eq_prev"] = raw_eq_seed
         st["ts"] = time.time()
-        st["shift"] = 0.0
+        st["shift"] = new_shift
         st["missing_polls"] = 0
         st["pending_shift_delta"] = 0.0
         st["pending_polls"] = 0
@@ -18256,8 +18755,8 @@ def _reset_adapter_cf_unwrap(adapter, acct_id=None):
         st["dirty"] = True
         icf_map = getattr(adapter, "_last_intraday_cash_flow", None)
         if isinstance(icf_map, dict):
-            icf_map[target_acct] = raw_cf_seed
-        return old_shift
+            icf_map[target_acct] = round(raw_cf_seed - new_shift, 2)
+        return round(old_shift - new_shift, 2)
 
     if lock_obj is not None:
         with lock_obj:
@@ -18292,9 +18791,19 @@ def flush_adapter_cf_unwrap_to_config(
             if abs(float(st.get("pending_shift_delta", 0.0) or 0.0)) >= 0.01:
                 continue
             is_dirty = bool(st.get("dirty"))
+            raw_prev_v = round(float(st.get("raw_prev", 0.0) or 0.0), 2)
+            shift_v = round(float(st.get("shift", 0.0) or 0.0), 2)
+            ext_unm_v = round(float(st.get("ext_unmatched", 0.0) or 0.0), 2)
+            consumed_v = _norm_cf_tx_ids(st.get("consumed_tx_ids"), max_len=64)
+            t2_amts_v = _norm_cf_t2_amounts(
+                st.get("tier2_unmatched_tx_amounts"), max_len=32
+            )
             has_active_cf = bool(
-                abs(float(st.get("raw_prev", 0.0) or 0.0)) >= 0.01
-                or abs(float(st.get("shift", 0.0) or 0.0)) >= 0.01
+                abs(raw_prev_v) >= 0.01
+                or abs(shift_v) >= 0.01
+                or abs(ext_unm_v) >= 0.01
+                or bool(consumed_v)
+                or bool(t2_amts_v)
             )
             if not is_dirty and not (include_clean_refresh and has_active_cf):
                 continue
@@ -18307,7 +18816,7 @@ def flush_adapter_cf_unwrap_to_config(
                     s_key,
                     {
                         "date": str(st.get("date") or get_today_str())[:10],
-                        "raw_prev": round(float(st.get("raw_prev", 0.0) or 0.0), 2),
+                        "raw_prev": raw_prev_v,
                         "eq_prev": (
                             round(float(st["eq_prev"]), 2)
                             if st.get("eq_prev") is not None
@@ -18315,7 +18824,10 @@ def flush_adapter_cf_unwrap_to_config(
                             else None
                         ),
                         "ts": round(float(st.get("ts", 0.0) or 0.0), 2),
-                        "shift": round(float(st.get("shift", 0.0) or 0.0), 2),
+                        "shift": shift_v,
+                        "ext_unmatched": ext_unm_v,
+                        "consumed_tx_ids": list(consumed_v),
+                        "tier2_unmatched_tx_amounts": list(t2_amts_v),
                     },
                 )
             )
@@ -18347,6 +18859,14 @@ def flush_adapter_cf_unwrap_to_config(
                 if (
                     round(float(st.get("raw_prev", 0.0) or 0.0), 2) == entry["raw_prev"]
                     and round(float(st.get("shift", 0.0) or 0.0), 2) == entry["shift"]
+                    and round(float(st.get("ext_unmatched", 0.0) or 0.0), 2)
+                    == entry["ext_unmatched"]
+                    and _norm_cf_tx_ids(st.get("consumed_tx_ids"), max_len=64)
+                    == entry["consumed_tx_ids"]
+                    and _norm_cf_t2_amounts(
+                        st.get("tier2_unmatched_tx_amounts"), max_len=32
+                    )
+                    == entry["tier2_unmatched_tx_amounts"]
                     and abs(float(st.get("pending_shift_delta", 0.0) or 0.0)) < 0.01
                 ):
                     st["persisted_eq_prev"] = entry["eq_prev"]
@@ -18358,6 +18878,208 @@ def flush_adapter_cf_unwrap_to_config(
     else:
         _clear_dirty()
     return wrote_any
+
+
+def apply_cf_unwrap_tx_debt_reconciliation(
+    adapter, acct_id, debt_consumed_ids, remaining_t2_amounts=None
+):
+    """Records late-posting `/transactions` rows that paired off prior Tier-2
+    unmatched transfer deltas into `_cf_unwrap_state[acct_id]` under
+    `adapter._cache_lock` (zero logging, zero disk I/O)."""
+    if adapter is None or not acct_id:
+        return False
+    b_name = str(getattr(adapter, "name", "") or "").upper()
+    if b_name == "DEMO":
+        return False
+    ids_add = _norm_cf_tx_ids(debt_consumed_ids, max_len=64)
+    if not ids_add and remaining_t2_amounts is None:
+        return False
+    state_map = getattr(adapter, "_cf_unwrap_state", None)
+    if not isinstance(state_map, dict):
+        return False
+    lock_obj = getattr(adapter, "_cache_lock", None)
+
+    def _do_apply():
+        st = state_map.get(acct_id)
+        if not isinstance(st, dict):
+            return False
+        changed = False
+        if ids_add:
+            merged_ids = _norm_cf_tx_ids(
+                list(st.get("consumed_tx_ids") or ()) + ids_add, max_len=64
+            )
+            if merged_ids != list(st.get("consumed_tx_ids") or ()):
+                st["consumed_tx_ids"] = merged_ids
+                changed = True
+        if remaining_t2_amounts is not None:
+            norm_rem = _norm_cf_t2_amounts(remaining_t2_amounts, max_len=32)
+            if norm_rem != list(st.get("tier2_unmatched_tx_amounts") or ()):
+                st["tier2_unmatched_tx_amounts"] = norm_rem
+                changed = True
+        if changed:
+            st["ts"] = max(
+                round(time.time(), 2),
+                round(float(st.get("ts", 0.0) or 0.0) + 0.01, 2),
+            )
+            st["dirty"] = True
+        return changed
+
+    if lock_obj is not None:
+        with lock_obj:
+            return _do_apply()
+    return _do_apply()
+
+
+def record_verified_external_cash_transfer(
+    adapter,
+    acct_id,
+    verified_delta,
+    expected_flat_eq,
+    consumed_ids=(),
+    is_tier2=False,
+    remaining_t2_amounts=None,
+    expected_cash_iso_flat_eq=None,
+):
+    """Atomically absorbs a verified external intraday cash deposit/withdrawal
+    into `adapter._cf_unwrap_state[acct_id]` under `adapter._cache_lock` (zero
+    logging, zero disk I/O, zero nested lock calls), enforcing a `$0.05`
+    cash-isolated post-condition before committing. Returns `(True, proj_eq)`
+    on success or `(False, None)` on rollback."""
+    if adapter is None or not acct_id:
+        return (False, None)
+    b_name = str(getattr(adapter, "name", "") or "").upper()
+    if b_name == "DEMO":
+        return (False, None)
+    try:
+        v_delta = round(float(verified_delta), 2)
+        exp_flat = round(float(expected_flat_eq), 2)
+    except Exception:
+        return (False, None)
+    if not math.isfinite(v_delta) or abs(v_delta) < 0.01 or not math.isfinite(exp_flat):
+        return (False, None)
+
+    today_et = active_session_date or get_today_str()
+    acf_now = float(anchor_cash_flow or 0.0)
+    ids_add = _norm_cf_tx_ids(consumed_ids, max_len=64)
+    state_map = getattr(adapter, "_cf_unwrap_state", None)
+    if not isinstance(state_map, dict):
+        state_map = {}
+        try:
+            adapter._cf_unwrap_state = state_map
+        except Exception:
+            return (False, None)
+    lock_obj = getattr(adapter, "_cache_lock", None)
+
+    def _do_commit():
+        eq_map = getattr(adapter, "_last_unrounded_true_live_eq", None)
+        raw_eq_true = eq_map.get(acct_id) if isinstance(eq_map, dict) else None
+        if raw_eq_true is None or float(raw_eq_true) <= 0.0:
+            return (False, None, None)
+        raw_eq_f = float(raw_eq_true)
+        mv_map = getattr(adapter, "_last_untracked_mkt_val", None)
+        untracked_mv_now = (
+            float(mv_map.get(acct_id, 0.0) or 0.0)
+            if isinstance(mv_map, dict)
+            else 0.0
+        )
+        st = state_map.get(acct_id)
+        if not isinstance(st, dict):
+            icf_m = getattr(adapter, "_last_intraday_cash_flow", None)
+            seed_cf = (
+                round(float(icf_m.get(acct_id, 0.0) or 0.0), 2)
+                if isinstance(icf_m, dict)
+                else 0.0
+            )
+            st = {
+                "date": str(today_et)[:10],
+                "raw_prev": seed_cf,
+                "eq_prev": raw_eq_f,
+                "persisted_eq_prev": None,
+                "ts": time.time(),
+                "shift": 0.0,
+                "ext_unmatched": 0.0,
+                "consumed_tx_ids": [],
+                "tier2_unmatched_tx_amounts": [],
+                "last_raw_cf": seed_cf,
+                "last_raw_eq": raw_eq_f,
+                "missing_polls": 0,
+                "pending_shift_delta": 0.0,
+                "pending_polls": 0,
+                "pending_since": 0.0,
+                "pending_pre_raw": 0.0,
+                "dirty": False,
+            }
+            state_map[acct_id] = st
+        elif str(st.get("date") or "")[:10] != str(today_et)[:10]:
+            return (False, None, None)
+
+        old_shift = round(float(st.get("shift", 0.0) or 0.0), 2)
+        last_raw_cf = round(
+            float(st.get("last_raw_cf", st.get("raw_prev", 0.0)) or 0.0), 2
+        )
+        new_shift = round(old_shift - v_delta, 2)
+        new_eff_cf = round(last_raw_cf - new_shift, 2)
+        exp_cash_iso = (
+            round(float(expected_cash_iso_flat_eq), 2)
+            if expected_cash_iso_flat_eq is not None
+            else round(exp_flat - untracked_mv_now, 2)
+        )
+        proj_cash_iso_eq = round(
+            (raw_eq_f - untracked_mv_now) - (new_eff_cf - acf_now), 2
+        )
+        if abs(proj_cash_iso_eq - exp_cash_iso) > 0.05:
+            return (False, None, None)
+
+        proj_eq = round(raw_eq_f - (new_eff_cf - acf_now), 2)
+        st["shift"] = new_shift
+        st["ext_unmatched"] = round(
+            float(st.get("ext_unmatched", 0.0) or 0.0) + v_delta, 2
+        )
+        st["eq_prev"] = raw_eq_f
+        st["last_raw_eq"] = raw_eq_f
+        st["ts"] = max(
+            round(time.time(), 2),
+            round(float(st.get("ts", 0.0) or 0.0) + 0.01, 2),
+        )
+        st["pending_shift_delta"] = 0.0
+        st["pending_ext_delta"] = 0.0
+        st["pending_polls"] = 0
+        st["pending_since"] = 0.0
+        st["pending_pre_raw"] = 0.0
+        st["dirty"] = True
+        if ids_add:
+            st["consumed_tx_ids"] = _norm_cf_tx_ids(
+                list(st.get("consumed_tx_ids") or ()) + ids_add, max_len=64
+            )
+        if remaining_t2_amounts is not None:
+            st["tier2_unmatched_tx_amounts"] = _norm_cf_t2_amounts(
+                remaining_t2_amounts, max_len=32
+            )
+        if is_tier2 and not ids_add:
+            st["tier2_unmatched_tx_amounts"] = _norm_cf_t2_amounts(
+                list(st.get("tier2_unmatched_tx_amounts") or ()) + [v_delta],
+                max_len=32,
+            )
+        icf_map = getattr(adapter, "_last_intraday_cash_flow", None)
+        if isinstance(icf_map, dict):
+            icf_map[acct_id] = new_eff_cf
+        return (True, proj_eq, new_eff_cf)
+
+    if lock_obj is not None:
+        with lock_obj:
+            ok_c, proj_eq, new_eff_cf = _do_commit()
+    else:
+        ok_c, proj_eq, new_eff_cf = _do_commit()
+
+    if not ok_c:
+        return (False, None)
+    if hasattr(adapter, "invalidate_cached_snapshots"):
+        try:
+            adapter.invalidate_cached_snapshots()
+        except Exception:
+            pass
+    get_unanchored_cash_flow(new_eff_cf, log=True)
+    return (True, proj_eq)
 
 
 def get_unanchored_cash_flow(intraday_cf, log=True):
@@ -19062,6 +19784,59 @@ def should_revert_pf_status_notice(
         if valid_ts and (float(now_mono) - float(n_ts)) >= float(ok_ttl_sec):
             return (True, True)
     return (False, False)
+
+
+def resolve_preflight_idle_status(
+    *,
+    only_in_trade,
+    open_daytrade_now,
+    comm_today,
+    done_today,
+    comm_week,
+    greeting_str,
+    has_user_defaults,
+):
+    """Pure helper returning `(status_txt, status_fg)` for the Pre-Flight
+    bottom-left idle status banner without ever mislabeling `Commit Today`
+    or `Done for Today` flat sessions as `In Trade`."""
+    if open_daytrade_now:
+        if comm_today:
+            return (
+                "🔒 In Trade (Commit Today): Risk & Rulebook cards (1, 2, 4, 5) remain locked. HUD Columns, Logs & Audio remain editable.",
+                "#fbbf24",
+            )
+        return (
+            "🔒 In Trade: Risk & Rulebook cards (1, 2, 4, 5) are locked. HUD Columns, Logs & Audio remain editable.",
+            "#fbbf24",
+        )
+    if only_in_trade and not comm_today:
+        return (
+            "🔒 Verifying live positions — Risk & Rulebook cards locked until flat check completes.",
+            "#fbbf24",
+        )
+    if done_today and comm_today:
+        return (
+            "🔒 Done Today & Rulebook Committed — locked until Midnight ET (HUD Columns, Logs & Audio editable).",
+            "#34d399",
+        )
+    if done_today:
+        return (
+            "🔒 Session locked in for today — protected until Midnight ET.",
+            "#34d399",
+        )
+    if comm_today:
+        return (
+            "🔒 Rulebook committed until Midnight ET — Cards 1, 2, 4 & 5 locked (HUD, Logs & Audio editable).",
+            "#7dd3fc",
+        )
+    if comm_week:
+        return (
+            "🔒 Weekly Loss Limit locked until Monday 12:00 AM ET — trade your plan.",
+            "#7dd3fc",
+        )
+    if has_user_defaults:
+        return (f"{greeting_str} · Custom defaults loaded ✓", "#8b9bb0")
+    return (f"{greeting_str} — dial in your stops & launch when ready", "#8b9bb0")
 
 
 def _resolve_preflight_in_trade_transition(
@@ -21126,6 +21901,8 @@ class SchwabAdapter:
         self._last_raw_pos_details = {}
         self._last_raw_adj_eq = {}
         self._last_unrounded_true_live_eq = {}
+        self._last_untracked_mkt_val = {}
+        self._last_raw_non_mm_flat = {}
         self._last_flat_rounding_tol = {}
         self._last_bucket_residual = {}
         self._last_bucket_residual_log_ts = 0.0
@@ -21277,6 +22054,10 @@ class SchwabAdapter:
             self._last_initial_liq_val = {}
         if not isinstance(getattr(self, "_last_raw_total_intraday_cf", None), dict):
             self._last_raw_total_intraday_cf = {}
+        if not isinstance(getattr(self, "_last_untracked_mkt_val", None), dict):
+            self._last_untracked_mkt_val = {}
+        if not isinstance(getattr(self, "_last_raw_non_mm_flat", None), dict):
+            self._last_raw_non_mm_flat = {}
         if not isinstance(getattr(self, "_last_orders_window_meta", None), dict):
             self._last_orders_window_meta = {}
         if not hasattr(self, "_api_call_rate_lock") or self._api_call_rate_lock is None:
@@ -21433,8 +22214,10 @@ class SchwabAdapter:
     def get_last_intraday_cash_flow(self):
         return float(self._last_intraday_cash_flow.get(self.account_id, 0.0))
 
-    def reset_cash_flow_unwrap(self, account_id=None):
-        return _reset_adapter_cf_unwrap(self, acct_id=account_id)
+    def reset_cash_flow_unwrap(self, account_id=None, preserve_ext_unmatched=True):
+        return _reset_adapter_cf_unwrap(
+            self, acct_id=account_id, preserve_ext_unmatched=preserve_ext_unmatched
+        )
 
     def has_dirty_cf_unwrap(self):
         with self._cache_lock:
@@ -21569,8 +22352,10 @@ class SchwabAdapter:
             )
             return state, detail
 
-    def verify_accounts_live(self):
-        """Verifies live Schwab API connectivity and refreshes self.accounts."""
+    def verify_accounts_live(self, passive=False):
+        """Verifies live Schwab API connectivity and refreshes self.accounts.
+        When `passive=True`, never calls `reconnect_session()`, never writes
+        `self.last_error`, and never marks hard auth errors."""
         try:
             if self.client is None:
                 return False
@@ -21579,7 +22364,8 @@ class SchwabAdapter:
                 resp = self.client.get_account_numbers()
             except Exception as inner_e:
                 if (
-                    "token_invalid" in str(inner_e).lower()
+                    not passive
+                    and "token_invalid" in str(inner_e).lower()
                     and self.reconnect_session()
                 ):
                     self._note_schwab_api_call()
@@ -21587,10 +22373,17 @@ class SchwabAdapter:
                 else:
                     raise
             if resp.status_code == 200:
-                self._parse_accounts(resp.json())
+                if not self._parse_accounts(resp.json()):
+                    if not passive:
+                        self.last_error = "HTTP 200: empty account list"
+                    return False
                 self._fast_auth_deferred = False
                 self._clear_hard_auth_error()
                 return True
+            if passive:
+                if _is_http_429(code_v=resp.status_code):
+                    self._record_schwab_429_backoff(consume_log_slot=False)
+                return False
             resp_txt = str(getattr(resp, "text", "") or "")[:160]
             self.last_error = (
                 f"HTTP {resp.status_code}: {resp_txt}"
@@ -21600,6 +22393,10 @@ class SchwabAdapter:
             if resp.status_code in (400, 401, 403):
                 self._mark_hard_auth_error_if_needed(self.last_error)
         except Exception as e:
+            if passive:
+                if _is_http_429(exc_v=e):
+                    self._record_schwab_429_backoff(consume_log_slot=False)
+                return False
             self.last_error = str(e)
             self._mark_hard_auth_error_if_needed(e)
         return False
@@ -21882,17 +22679,25 @@ class SchwabAdapter:
         return False
 
     def _parse_accounts(self, acct_list):
-        self.accounts = []
-        for item in acct_list:
-            acc_num = str(item.get("accountNumber", ""))
-            h_val = str(item.get("hashValue", ""))
-            masked = f"...{acc_num[-4:]}" if len(acc_num) >= 4 else acc_num
-            self.accounts.append({
-                "id": h_val,
-                "label": f"Schwab Account {masked}"
-            })
+        parsed = []
+        if isinstance(acct_list, list):
+            for item in acct_list:
+                if not isinstance(item, dict):
+                    continue
+                acc_num = str(item.get("accountNumber", ""))
+                h_val = str(item.get("hashValue", ""))
+                if not h_val:
+                    continue
+                masked = f"...{acc_num[-4:]}" if len(acc_num) >= 4 else acc_num
+                parsed.append({
+                    "id": h_val,
+                    "label": f"Schwab Account {masked}"
+                })
+        if parsed or not self.accounts:
+            self.accounts = parsed
         if self.accounts and not self.account_id:
             self.account_id = self.accounts[0]["id"]
+        return len(parsed) > 0
 
     @staticmethod
     def _extract_schwab_order_id(resp):
@@ -24658,6 +25463,383 @@ class SchwabAdapter:
         }
 
     @staticmethod
+    def _parse_schwab_tx_date_and_epoch(tx):
+        """Date-safe Schwab `/transactions` timestamp parser.
+        Returns `(et_date_str, tx_epoch_or_None, has_intraday_time)`.
+        Date-only strings (`YYYY-MM-DD`) and midnight placeholders
+        (`YYYY-MM-DDT00:00:00[+0000|Z]`) keep their literal calendar date with
+        `has_intraday_time=False` so `00:00 UTC` is never converted into
+        `19:00 ET` the prior evening."""
+        if not isinstance(tx, dict):
+            return ("", None, False)
+        raw_t = (
+            tx.get("time")
+            or tx.get("transactionDate")
+            or tx.get("tradeDate")
+        )
+        s = str(raw_t or "").strip()
+        if not s:
+            return ("", None, False)
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s) or re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}T00:00:00(?:\.0+)?(?:Z|[+-]00:?00)?",
+            s,
+            flags=re.IGNORECASE,
+        ):
+            return (s[:10], None, False)
+        try:
+            s_norm = s
+            if s_norm.endswith(("Z", "z")):
+                s_norm = s_norm[:-1] + "+00:00"
+            elif re.search(r"[+-]\d{4}$", s_norm):
+                s_norm = s_norm[:-2] + ":" + s_norm[-2:]
+            s_norm = re.sub(r"(\.\d{6})\d+", r"\1", s_norm)
+            dt = datetime.fromisoformat(s_norm)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            ep = float(dt.timestamp())
+            et_date = _utc_to_eastern_naive(dt).strftime("%Y-%m-%d")
+            return (et_date, ep, True)
+        except Exception:
+            m_d = re.match(r"^(\d{4}-\d{2}-\d{2})", s)
+            return (m_d.group(1) if m_d else "", None, False)
+
+    def probe_flat_cash_transfer_evidence(
+        self,
+        acct_id,
+        today_str,
+        veto_since_epoch,
+        anchor_epoch,
+        expected_delta,
+        settled_order_qty,
+        consumed_tx_ids,
+        tier2_unmatched_amounts,
+    ):
+        """On-demand force-fresh Schwab probe verifying whether a sustained
+        flat balance delta is an external cash deposit/withdrawal rather than
+        untracked order/trade/corporate-action activity."""
+        cl = getattr(self, "client", None)
+        if (
+            cl is None
+            or not acct_id
+            or not callable(getattr(cl, "get_orders_for_account", None))
+            or not callable(getattr(cl, "get_transactions", None))
+        ):
+            return {"status": "API_UNAVAILABLE"}
+        today_s = str(today_str or get_today_str())[:10]
+        now_utc = datetime.now(timezone.utc)
+        veto_ep = float(veto_since_epoch or 0.0)
+        anc_ep = float(anchor_epoch or 0.0)
+        exp_delta = round(float(expected_delta or 0.0), 2)
+        settled_by_oid, settled_oids = _extract_settled_order_qty_lookup(
+            settled_order_qty, "SCHWAB"
+        )
+
+        # Step 1: Force-fresh 36h order query (fail closed on error/429/3000-row cap)
+        try:
+            self._note_schwab_api_call()
+            try:
+                resp_o = cl.get_orders_for_account(
+                    acct_id,
+                    from_entered_datetime=now_utc - timedelta(hours=36),
+                    to_entered_datetime=now_utc + timedelta(hours=1),
+                    max_results=SCHWAB_ORDERS_DEFAULT_MAX_RESULTS,
+                )
+            except TypeError:
+                resp_o = cl.get_orders_for_account(
+                    acct_id,
+                    from_entered_datetime=now_utc - timedelta(hours=36),
+                    to_entered_datetime=now_utc + timedelta(hours=1),
+                )
+        except Exception as exc_o:
+            if _is_http_429(exc_v=exc_o):
+                self._record_schwab_429_backoff(consume_log_slot=False)
+            return {"status": "API_UNAVAILABLE"}
+        sc_o = getattr(resp_o, "status_code", None) if resp_o is not None else None
+        if _is_http_429(code_v=sc_o):
+            self._record_schwab_429_backoff(consume_log_slot=False)
+            return {"status": "API_UNAVAILABLE"}
+        if resp_o is None or sc_o != 200:
+            return {"status": "API_UNAVAILABLE"}
+        try:
+            raw_ords = resp_o.json()
+        except Exception:
+            return {"status": "API_UNAVAILABLE"}
+        if not isinstance(raw_ords, list) or len(raw_ords) >= SCHWAB_ORDERS_DEFAULT_MAX_RESULTS:
+            return {"status": "API_UNAVAILABLE"}
+
+        _SC_TERMINAL_STATUSES = frozenset(
+            {"FILLED", "CANCELED", "CANCELLED", "EXPIRED", "REJECTED", "REPLACED"}
+        )
+        flat_ords = self._flatten_schwab_orders(raw_ords)
+        for ord_d in flat_ords:
+            if not isinstance(ord_d, dict):
+                continue
+            st_u = str(ord_d.get("status") or "").strip().upper()
+            if st_u and st_u not in _SC_TERMINAL_STATUSES:
+                return {"status": "VETO_ORDER_ACTIVITY"}
+            try:
+                fq = float(ord_d.get("filledQuantity") or 0.0)
+            except Exception:
+                fq = 0.0
+            latest_ep = 0.0
+            exec_fq_sum = 0.0
+            for act in ord_d.get("orderActivityCollection") or ():
+                if not isinstance(act, dict):
+                    continue
+                act_t = str(act.get("activityType") or "").strip().upper()
+                if act_t and act_t != "EXECUTION":
+                    continue
+                exec_t = str(act.get("executionType") or "").strip().upper()
+                for ex_leg in act.get("executionLegs") or ():
+                    if not isinstance(ex_leg, dict):
+                        continue
+                    ex_ep = self._order_ts_to_epoch(ex_leg.get("time"))
+                    if ex_ep > latest_ep:
+                        latest_ep = ex_ep
+                    if exec_t != "CANCELED":
+                        try:
+                            ex_q = float(ex_leg.get("quantity") or 0.0)
+                            if ex_q > 0.0:
+                                exec_fq_sum += ex_q
+                        except Exception:
+                            pass
+            if fq <= 0.0 and exec_fq_sum > 0.0:
+                fq = exec_fq_sum
+            if fq <= 0.0 and st_u == "FILLED":
+                try:
+                    fq = float(ord_d.get("quantity") or 0.0)
+                except Exception:
+                    fq = 0.0
+                if fq <= 0.0:
+                    fq = 1.0
+            if fq <= 0.0:
+                continue
+            for ts_k in ("closeTime", "enteredTime"):
+                c_ep = self._order_ts_to_epoch(ord_d.get(ts_k))
+                if c_ep > latest_ep:
+                    latest_ep = c_ep
+            if latest_ep > 0.0:
+                ord_date = _utc_to_eastern_naive(
+                    datetime.fromtimestamp(latest_ep, tz=timezone.utc)
+                ).strftime("%Y-%m-%d")
+            else:
+                ord_date = self._order_ts_to_eastern_date(
+                    ord_d.get("closeTime") or ord_d.get("enteredTime")
+                )
+            norm_oid = _norm_schwab_oid(ord_d.get("orderId"))
+            settled_q = float(settled_by_oid.get(norm_oid, 0.0)) if norm_oid else 0.0
+            if fq > (settled_q + 1e-6):
+                if latest_ep <= 0.0:
+                    if ord_date == today_s:
+                        return {"status": "VETO_ORDER_ACTIVITY"}
+                elif latest_ep >= veto_ep:
+                    return {"status": "VETO_ORDER_ACTIVITY"}
+
+        # Step 2: Query today's /transactions (unfiltered so TRADE/R&D/MARGIN_CALL & transfers are all seen)
+        et_mid_ep = _get_et_midnight_epoch(today_s)
+        et_mid_utc = datetime.fromtimestamp(et_mid_ep, tz=timezone.utc)
+        try:
+            self._note_schwab_api_call()
+            resp_tx = cl.get_transactions(
+                acct_id,
+                start_date=et_mid_utc - timedelta(hours=12),
+                end_date=now_utc + timedelta(minutes=5),
+            )
+        except Exception as exc_t:
+            if _is_http_429(exc_v=exc_t):
+                self._record_schwab_429_backoff(consume_log_slot=False)
+            return {"status": "API_UNAVAILABLE"}
+        sc_t = getattr(resp_tx, "status_code", None) if resp_tx is not None else None
+        if _is_http_429(code_v=sc_t):
+            self._record_schwab_429_backoff(consume_log_slot=False)
+            return {"status": "API_UNAVAILABLE"}
+        if resp_tx is None or sc_t != 200:
+            return {"status": "API_UNAVAILABLE"}
+        try:
+            tx_rows = resp_tx.json()
+        except Exception:
+            return {"status": "API_UNAVAILABLE"}
+        if not isinstance(tx_rows, list):
+            return {"status": "API_UNAVAILABLE"}
+
+        consumed_set = {
+            str(x).strip() for x in (consumed_tx_ids or ()) if str(x or "").strip()
+        }
+        _TRANSFER_TX_TYPES = frozenset(
+            {
+                "ACH_RECEIPT",
+                "ACH_DISBURSEMENT",
+                "CASH_RECEIPT",
+                "CASH_DISBURSEMENT",
+                "ELECTRONIC_FUND",
+                "WIRE_OUT",
+                "WIRE_IN",
+                "JOURNAL",
+            }
+        )
+        transfer_cands = []
+        seen_cand_ids = set()
+        for tx in tx_rows:
+            if not isinstance(tx, dict):
+                continue
+            et_date, tx_epoch, has_intraday_time = (
+                self._parse_schwab_tx_date_and_epoch(tx)
+            )
+            if et_date != today_s:
+                continue
+            tx_type = str(tx.get("type") or "").strip().upper()
+            if tx_type == "TRADE":
+                norm_oid = _norm_schwab_oid(tx.get("orderId"))
+                if not norm_oid:
+                    return {"status": "VETO_TX_ACTIVITY"}
+                if norm_oid not in settled_oids and (
+                    (not has_intraday_time)
+                    or (tx_epoch is not None and float(tx_epoch) >= veto_ep)
+                ):
+                    return {"status": "VETO_TX_ACTIVITY"}
+                continue
+            if tx_type in ("RECEIVE_AND_DELIVER", "MARGIN_CALL"):
+                if (not has_intraday_time) or (
+                    tx_epoch is not None and float(tx_epoch) >= veto_ep
+                ):
+                    return {"status": "VETO_TX_ACTIVITY"}
+                continue
+            if tx_type not in _TRANSFER_TX_TYPES:
+                continue
+            tx_id = str(
+                tx.get("activityId") or tx.get("transactionId") or ""
+            ).strip()
+            if not tx_id or tx_id in consumed_set or tx_id in seen_cand_ids:
+                continue
+            if (
+                has_intraday_time
+                and tx_epoch is not None
+                and anc_ep > 0.0
+                and float(tx_epoch) < (anc_ep - 60.0)
+            ):
+                continue
+            items = tx.get("transferItems")
+            has_security_leg = False
+            curr_item_sum = 0.0
+            has_curr_item = False
+            if isinstance(items, list):
+                for it in items:
+                    if not isinstance(it, dict):
+                        continue
+                    inst = (
+                        it.get("instrument")
+                        if isinstance(it.get("instrument"), dict)
+                        else {}
+                    )
+                    at_u = str(inst.get("assetType") or "").strip().upper()
+                    if at_u and at_u not in ("CURRENCY", "CASH_EQUIVALENT"):
+                        has_security_leg = True
+                        break
+                    if at_u in ("CURRENCY", "CASH_EQUIVALENT") or not at_u:
+                        raw_iv = (
+                            it.get("amount")
+                            if it.get("amount") is not None
+                            else it.get("cost")
+                        )
+                        if raw_iv is not None:
+                            try:
+                                iv_f = float(raw_iv)
+                                if math.isfinite(iv_f):
+                                    curr_item_sum += iv_f
+                                    has_curr_item = True
+                            except Exception:
+                                pass
+            if has_security_leg:
+                continue
+            tx_amt = None
+            raw_net = tx.get("netAmount")
+            if raw_net is not None and raw_net != "":
+                try:
+                    na_f = float(raw_net)
+                    if math.isfinite(na_f):
+                        tx_amt = na_f
+                except Exception:
+                    tx_amt = None
+            if (tx_amt is None or abs(tx_amt) < 0.01) and has_curr_item:
+                tx_amt = curr_item_sum
+            if tx_amt is None or not math.isfinite(tx_amt) or abs(tx_amt) < 0.01:
+                continue
+            seen_cand_ids.add(tx_id)
+            transfer_cands.append((tx_id, round(float(tx_amt), 2)))
+
+        # Step 3: Pair off prior Tier-2 debt first so late-posting rows cannot
+        # falsely Tier-1-match a subsequent same-amount drop later today.
+        rem_debt = _norm_cf_t2_amounts(tier2_unmatched_amounts, max_len=32)
+        debt_consumed_ids = []
+        unpaired_cands = []
+        paired_cnt = 0
+        for cand_id, cand_amt in transfer_cands:
+            matched_d_idx = None
+            for d_i, owed_amt in enumerate(rem_debt):
+                if abs(cand_amt - owed_amt) <= 0.01:
+                    matched_d_idx = d_i
+                    break
+            if matched_d_idx is not None:
+                rem_debt.pop(matched_d_idx)
+                debt_consumed_ids.append(cand_id)
+                paired_cnt += 1
+            else:
+                unpaired_cands.append((cand_id, cand_amt))
+
+        # Also absorb split multi-row (2..4) prior Tier-2 debts before Tier-1 matching
+        if rem_debt and len(unpaired_cands) >= 2:
+            new_rem_debt = []
+            pool_c = list(unpaired_cands)
+            for owed_amt in rem_debt:
+                found_split = None
+                search_p = pool_c[-24:]
+                base_off = len(pool_c) - len(search_p)
+                for r_sz in range(2, min(4, len(search_p)) + 1):
+                    for idxs in itertools.combinations(range(len(search_p)), r_sz):
+                        s_v = round(sum(search_p[i][1] for i in idxs), 2)
+                        if abs(s_v - owed_amt) <= 0.01:
+                            found_split = [base_off + i for i in idxs]
+                            break
+                    if found_split is not None:
+                        break
+                if found_split is not None:
+                    for rm_i in reversed(found_split):
+                        debt_consumed_ids.append(pool_c.pop(rm_i)[0])
+                    paired_cnt += 1
+                else:
+                    new_rem_debt.append(owed_amt)
+            rem_debt = new_rem_debt
+            unpaired_cands = pool_c
+
+        # Step 4: Tier-1 match check on remaining unpaired candidates (1..4 rows)
+        matched_ids = None
+        if unpaired_cands:
+            search_pool = unpaired_cands[-24:]
+            for r_sz in range(1, min(4, len(search_pool)) + 1):
+                for comb in itertools.combinations(search_pool, r_sz):
+                    if abs(round(sum(c[1] for c in comb), 2) - exp_delta) <= 0.01:
+                        matched_ids = [c[0] for c in comb]
+                        break
+                if matched_ids is not None:
+                    break
+
+        if matched_ids:
+            return {
+                "status": "TIER1_MATCH",
+                "tx_ids": debt_consumed_ids + matched_ids,
+                "debt_consumed_ids": debt_consumed_ids,
+                "matched_tx_ids": matched_ids,
+                "remaining_t2_amounts": rem_debt,
+                "cleared_debt_count": paired_cnt,
+            }
+        return {
+            "status": "CLEAN_NO_TX_YET",
+            "debt_consumed_ids": debt_consumed_ids,
+            "remaining_t2_amounts": rem_debt,
+            "cleared_debt_count": paired_cnt,
+        }
+
+    @staticmethod
     def _extract_schwab_pos_unit_price(pos, qty, is_opt=False):
         try:
             q_abs = abs(float(qty or 0.0))
@@ -25829,30 +27011,46 @@ class SchwabAdapter:
                 open_eq_cache = []
                 open_opt_cache = []
                 has_options = False
+                dust_mv = 0.0
+                raw_non_mm_untracked_cnt = 0
                 for pos in positions:
                     inst_p = pos.get("instrument", {}) or {}
                     a_type = str(inst_p.get("assetType") or "").strip().upper()
                     inst_sub_p = str(inst_p.get("type") or "").strip().upper()
+                    net_q_f = (
+                        float(pos.get("longQuantity") or 0.0)
+                        - float(pos.get("shortQuantity") or 0.0)
+                    )
+                    if abs(net_q_f) <= 1e-9:
+                        continue
+                    net_q = int(net_q_f) if net_q_f.is_integer() else net_q_f
+                    if (
+                        a_type == "CASH_EQUIVALENT"
+                        or inst_sub_p in ("MONEY_MARKET", "CASH_EQUIVALENT")
+                    ):
+                        continue
                     if (
                         a_type in ("EQUITY", "COLLECTIVE_INVESTMENT", "ETF", "OPTION")
                         and inst_sub_p not in ("MUTUAL_FUND", "MONEY_MARKET")
                     ):
-                        net_q = (
-                            pos.get("longQuantity", 0)
-                            - pos.get("shortQuantity", 0)
-                        )
-                        if net_q != 0:
-                            sym_p = pos.get("instrument", {}).get("symbol", "")
-                            if a_type != "OPTION" and is_uncloseable_fractional_qty(
-                                start_acct_id, sym_p, net_q
-                            ):
-                                continue
-                            if a_type == "OPTION":
-                                has_options = True
-                                open_opt_cache.append((sym_p, net_q))
-                            else:
-                                open_eq_cache.append((sym_p, net_q))
-                            open_assets.append((pos, net_q, a_type))
+                        sym_p = pos.get("instrument", {}).get("symbol", "")
+                        if a_type != "OPTION" and is_uncloseable_fractional_qty(
+                            start_acct_id, sym_p, net_q
+                        ):
+                            mv_f = _parse_explicit_finite_float(
+                                pos.get("marketValue")
+                            )
+                            if mv_f is not None and abs(mv_f) > 0.0:
+                                dust_mv += math.copysign(abs(mv_f), float(net_q))
+                            continue
+                        if a_type == "OPTION":
+                            has_options = True
+                            open_opt_cache.append((sym_p, net_q))
+                        else:
+                            open_eq_cache.append((sym_p, net_q))
+                        open_assets.append((pos, net_q, a_type))
+                    else:
+                        raw_non_mm_untracked_cnt += 1
 
                 open_opt_cache.sort(
                     key=lambda item: (0 if item[1] < 0 else 1, str(item[0]))
@@ -25873,6 +27071,10 @@ class SchwabAdapter:
                         return None, True, 0.0, {}, False
                     self._last_raw_pos_details[start_acct_id] = {}
                     self._last_unrounded_true_live_eq[start_acct_id] = raw_eq_true
+                    self._last_untracked_mkt_val[start_acct_id] = round(dust_mv, 2)
+                    self._last_raw_non_mm_flat[start_acct_id] = bool(
+                        raw_non_mm_untracked_cnt == 0
+                    )
                     self._last_flat_rounding_tol[start_acct_id] = 0.0
                     self._last_bucket_residual.pop(start_acct_id, None)
                     self._last_raw_adj_eq[start_acct_id] = _round_cents(raw_eq)
@@ -26277,6 +27479,8 @@ class SchwabAdapter:
                     json.dumps(pos_details)
                 )
                 self._last_unrounded_true_live_eq[start_acct_id] = true_live_eq
+                self._last_untracked_mkt_val[start_acct_id] = round(dust_mv, 2)
+                self._last_raw_non_mm_flat[start_acct_id] = False
                 self._last_flat_rounding_tol[start_acct_id] = flat_tol
                 self._last_raw_adj_eq[start_acct_id] = _round_cents(
                     unrounded_adj_eq
@@ -27335,6 +28539,8 @@ class WebullAdapter:
         self._last_raw_pos_details = {}
         self._last_raw_adj_eq = {}
         self._last_unrounded_true_live_eq = {}
+        self._last_untracked_mkt_val = {}
+        self._last_raw_non_mm_flat = {}
         self._last_flat_rounding_tol = {}
         self._last_bucket_residual = {}
         self._last_bucket_residual_log_ts = 0.0
@@ -28318,8 +29524,10 @@ class WebullAdapter:
     def get_last_intraday_cash_flow(self):
         return float(self._last_intraday_cash_flow.get(self.account_id, 0.0))
 
-    def reset_cash_flow_unwrap(self, account_id=None):
-        return _reset_adapter_cf_unwrap(self, acct_id=account_id)
+    def reset_cash_flow_unwrap(self, account_id=None, preserve_ext_unmatched=True):
+        return _reset_adapter_cf_unwrap(
+            self, acct_id=account_id, preserve_ext_unmatched=preserve_ext_unmatched
+        )
 
     def has_dirty_cf_unwrap(self):
         with self._cache_lock:
@@ -28560,7 +29768,7 @@ class WebullAdapter:
         )
         if not isinstance(raw_list, list):
             raw_list = []
-        self.accounts = []
+        parsed = []
         for item in raw_list:
             if not isinstance(item, dict):
                 continue
@@ -28579,21 +29787,29 @@ class WebullAdapter:
             anum = str(item.get("account_number") or aid)
             masked = f"...{anum[-4:]}" if len(anum) >= 4 else anum
             if aid:
-                self.accounts.append({
+                parsed.append({
                     "id": aid,
                     "label": f"Webull {atype} ({masked})"
                 })
+        if parsed or not self.accounts:
+            self.accounts = parsed
         if self.accounts and not self.account_id:
             self.account_id = self.accounts[0]["id"]
+        return len(parsed) > 0
 
-    def verify_accounts_live(self):
-        """Verifies live Webull API connectivity and refreshes self.accounts."""
-        for _v_try in range(2):
+    def verify_accounts_live(self, passive=False):
+        """Verifies live Webull API connectivity and refreshes self.accounts.
+        When `passive=True`, never calls `reconnect_session()`, never writes
+        `self.last_error`, and requires non-empty parsed accounts before
+        clearing `_fast_auth_deferred`."""
+        max_tries = 1 if passive else 2
+        for _v_try in range(max_tries):
             try:
                 res = self._call_get_account_list()
                 st_c = c_resp_code(res)
                 if (
-                    _v_try == 0
+                    not passive
+                    and _v_try == 0
                     and st_c == 401
                     and bool(getattr(self, "_fast_token_adopted", False))
                 ):
@@ -28618,26 +29834,32 @@ class WebullAdapter:
                         else None
                     )
                     if dto_err or not isinstance(raw_l, list):
-                        self.last_error = (
-                            f"HTTP 200 DTO error ({dto_code or 'EMPTY_NULL_DATA'}): {dto_msg}"
-                        )[:160]
-                        _record_webull_diag_event(
-                            stage="acct_list",
-                            http_status=200,
-                            error_code=dto_code or "EMPTY_NULL_DATA",
-                            reason="dto_error",
-                        )
+                        if not passive:
+                            self.last_error = (
+                                f"HTTP 200 DTO error ({dto_code or 'EMPTY_NULL_DATA'}): {dto_msg}"
+                            )[:160]
+                            _record_webull_diag_event(
+                                stage="acct_list",
+                                http_status=200,
+                                error_code=dto_code or "EMPTY_NULL_DATA",
+                                reason="dto_error",
+                            )
                         return False
-                    self._parse_webull_accounts(payload)
+                    if not self._parse_webull_accounts(payload):
+                        if not passive:
+                            self.last_error = "HTTP 200: empty account list"
+                        return False
                     self._fast_auth_deferred = False
                     self._fast_token_adopted = False
                     return True
-                self.last_error = f"HTTP {st_c}: {_format_safe_webull_auth_err(res)}"
-                _record_webull_diag_event(stage="acct_list", http_status=st_c)
+                if not passive:
+                    self.last_error = f"HTTP {st_c}: {_format_safe_webull_auth_err(res)}"
+                    _record_webull_diag_event(stage="acct_list", http_status=st_c)
                 return False
             except Exception as e:
                 if (
-                    _v_try == 0
+                    not passive
+                    and _v_try == 0
                     and _is_wb_401(exc_v=e)
                     and bool(getattr(self, "_fast_token_adopted", False))
                 ):
@@ -28651,8 +29873,9 @@ class WebullAdapter:
                     if self.reconnect_session(force_full_reinit=True):
                         continue
                     return False
-                self.last_error = str(e)
-                _record_webull_diag_event(stage="acct_list", exc=e)
+                if not passive:
+                    self.last_error = str(e)
+                    _record_webull_diag_event(stage="acct_list", exc=e)
                 return False
         return False
 
@@ -32359,6 +33582,132 @@ class WebullAdapter:
         except Exception:
             return True
 
+    def probe_flat_cash_transfer_evidence(
+        self,
+        acct_id,
+        today_str,
+        veto_since_epoch,
+        anchor_epoch,
+        expected_delta,
+        settled_order_qty,
+        consumed_tx_ids,
+        tier2_unmatched_amounts,
+    ):
+        """On-demand force-fresh Webull probe verifying zero working orders and
+        zero new filled orders since `veto_since_epoch` (fail-closed on open
+        order errors, order-history errors, truncation, or budget pause)."""
+        self._ensure_orders_cache_infra()
+        if (
+            not self.trade_client
+            or not acct_id
+            or str(self.account_id or "") != str(acct_id)
+        ):
+            return {"status": "API_UNAVAILABLE"}
+        veto_ep = float(veto_since_epoch or 0.0)
+        settled_by_oid, _ = _extract_settled_order_qty_lookup(
+            settled_order_qty, "WEBULL"
+        )
+        _clear_adapter_orders_fail_cooldown(self, force_fresh=True)
+
+        try:
+            open_ords = self._fetch_all_open_orders_webull()
+        except Exception:
+            return {"status": "API_UNAVAILABLE"}
+        if open_ords is None or bool(
+            getattr(self, "_last_wb_open_orders_incomplete", False)
+        ):
+            return {"status": "API_UNAVAILABLE"}
+        if len(open_ords) > 0:
+            return {"status": "VETO_ORDER_ACTIVITY"}
+
+        gen_start = int(getattr(self, "_snapshot_gen", 0))
+        try:
+            orders = self._get_orders_window_cached(
+                ttl_sec=0.0, respect_fail_cooldown=False
+            )
+        except Exception:
+            return {"status": "API_UNAVAILABLE"}
+        if not isinstance(orders, list):
+            return {"status": "API_UNAVAILABLE"}
+        gen_cur = int(getattr(self, "_snapshot_gen", 0))
+        if gen_cur != gen_start:
+            return {"status": "API_UNAVAILABLE"}
+        today_cur = get_today_str()
+        with self._cache_lock:
+            w_meta = self._last_wb_orders_window_meta.get(
+                (str(acct_id), gen_cur, today_cur)
+            )
+            b_paused = (str(acct_id), gen_cur) in self._orders_budget_paused_ts
+        if b_paused:
+            return {"status": "API_UNAVAILABLE"}
+        if isinstance(w_meta, dict) and (
+            w_meta.get("budget_paused") or not w_meta.get("complete", True)
+        ):
+            return {"status": "API_UNAVAILABLE"}
+
+        _WB_TERMINAL_STATUSES = frozenset(
+            {
+                "FILLED",
+                "CANCELLED",
+                "CANCELED",
+                "FAILED",
+                "REJECTED",
+                "EXPIRED",
+                "PARTIAL_CANCELLED",
+                "PARTIAL_CANCELED",
+                "PARTIALLY_CANCELLED",
+                "PARTIALLY_CANCELED",
+            }
+        )
+        fq_keys_pr = (
+            "filled_quantity",
+            "filled_qty",
+            "total_filled_quantity",
+            "filledQuantity",
+        )
+        for o in orders:
+            if not isinstance(o, dict):
+                continue
+            wb_f = self._extract_wb_single_leg_fields(o)
+            st = str(wb_f.get("status") or "").strip().upper()
+            if st and st not in _WB_TERMINAL_STATUSES:
+                return {"status": "VETO_ORDER_ACTIVITY"}
+            fq = float(wb_f.get("fq") or 0.0)
+            legs_arr = o.get("legs")
+            if isinstance(legs_arr, list) and len(legs_arr) > 1 and fq <= 0.0:
+                for lg_p in legs_arr:
+                    if isinstance(lg_p, dict):
+                        lg_fq = self._wb_pos_float(lg_p, fq_keys_pr)
+                        if lg_fq > fq:
+                            fq = lg_fq
+            if fq <= 0.0 and st == "FILLED":
+                fq = float(wb_f.get("orig_q") or 0.0)
+                if fq <= 0.0:
+                    fq = 1.0
+            if fq <= 0.0:
+                continue
+            latest_ep = self._webull_ts_to_epoch(wb_f.get("raw_ts") or "")
+            for ts_k in self._WB_ALL_TS_KEYS:
+                ep_c = self._webull_ts_to_epoch(o.get(ts_k))
+                if ep_c > latest_ep:
+                    latest_ep = ep_c
+            if isinstance(legs_arr, list):
+                for lg_p in legs_arr:
+                    if not isinstance(lg_p, dict):
+                        continue
+                    for ts_k in self._WB_ALL_TS_KEYS:
+                        ep_c = self._webull_ts_to_epoch(lg_p.get(ts_k))
+                        if ep_c > latest_ep:
+                            latest_ep = ep_c
+            oid_raw = str(
+                o.get("client_order_id") or o.get("order_id") or ""
+            ).strip()
+            settled_q = float(settled_by_oid.get(oid_raw, 0.0)) if oid_raw else 0.0
+            if fq > (settled_q + 1e-6):
+                if latest_ep <= 0.0 or latest_ep >= veto_ep:
+                    return {"status": "VETO_ORDER_ACTIVITY"}
+        return {"status": "CLEAN_NO_TX_YET"}
+
     _WB_FILL_TS_KEYS = (
         "filled_time",
         "filled_time_at",
@@ -35763,6 +37112,8 @@ class WebullAdapter:
         total_raw_pos_mkt_val = 0.0
         skipped_untracked_mkt_val = 0.0
         skipped_gross_mkt_val = 0.0
+        dust_mv = 0.0
+        raw_non_dust_pos_cnt = 0
         ignored_raw_pos_mkt_val = 0.0
         ignored_gross_pos_mkt_val = 0.0
         tracked_gross_pos_mkt_val = 0.0
@@ -35840,6 +37191,12 @@ class WebullAdapter:
                 for s_k, d_v in pos_details.items()
             }
             self._last_unrounded_true_live_eq[start_acct_id] = synth_true_eq
+            if not isinstance(getattr(self, "_last_untracked_mkt_val", None), dict):
+                self._last_untracked_mkt_val = {}
+            if not isinstance(getattr(self, "_last_raw_non_mm_flat", None), dict):
+                self._last_raw_non_mm_flat = {}
+            self._last_untracked_mkt_val[start_acct_id] = round(dust_mv, 2)
+            self._last_raw_non_mm_flat[start_acct_id] = False
             self._last_raw_adj_eq[start_acct_id] = _round_cents(synth_adj_eq)
             syn_ctx = (
                 "proactively from fresh positions"
@@ -36051,12 +37408,20 @@ class WebullAdapter:
                         or p.get("market_price")
                         or frac_avg
                     )
-                    frac_raw_mv = float(
-                        p.get("market_value") or (qty * frac_lp)
+                    frac_raw_mv_v = _parse_explicit_finite_float(
+                        p.get("market_value")
                     )
+                    if frac_raw_mv_v is not None and abs(frac_raw_mv_v) > 0.0:
+                        frac_raw_mv = math.copysign(
+                            abs(frac_raw_mv_v), float(qty)
+                        )
+                    else:
+                        frac_raw_mv = float(qty) * frac_lp
+                    dust_mv += frac_raw_mv
                     skipped_untracked_mkt_val += frac_raw_mv
                     skipped_gross_mkt_val += abs(frac_raw_mv)
                     continue
+                raw_non_dust_pos_cnt += 1
                 if is_opt:
                     has_options = True
                     open_opt_cache.append(
@@ -36897,11 +38262,15 @@ class WebullAdapter:
                 else None
             )
             used_webull_raw_adj = False
+            has_dust_mv = abs(dust_mv) >= 0.01
             if cash_bal is not None and cash_bal > 0:
                 unrounded_cash_plus_pos = cash_bal + total_pos_mkt_val
                 if (
                     unrounded_raw_adj_eq is not None
-                    and abs(unrounded_cash_plus_pos - unrounded_raw_adj_eq) > 15.0
+                    and (
+                        has_dust_mv
+                        or abs(unrounded_cash_plus_pos - unrounded_raw_adj_eq) > 15.0
+                    )
                 ):
                     unrounded_adj_eq = unrounded_raw_adj_eq
                     used_webull_raw_adj = True
@@ -36909,8 +38278,11 @@ class WebullAdapter:
                     unrounded_adj_eq = unrounded_cash_plus_pos
                 if (
                     unrounded_true_raw_adj_eq is not None
-                    and abs(unrounded_cash_plus_pos - unrounded_true_raw_adj_eq)
-                    > 15.0
+                    and (
+                        has_dust_mv
+                        or abs(unrounded_cash_plus_pos - unrounded_true_raw_adj_eq)
+                        > 15.0
+                    )
                 ):
                     true_live_eq = unrounded_true_raw_adj_eq
                 else:
@@ -36932,6 +38304,19 @@ class WebullAdapter:
             )
             flat_tol = (
                 0.01 if (used_webull_raw_adj and len(pos_details) > 0) else 0.0
+            )
+            raw_mv_flat_ok = (
+                abs(float(raw_gross_mv) - skipped_gross_mkt_val) < 0.25
+                if raw_gross_mv is not None
+                else abs(float(raw_bal_mv or 0.0) - dust_mv) < 0.25
+            )
+            if not isinstance(getattr(self, "_last_untracked_mkt_val", None), dict):
+                self._last_untracked_mkt_val = {}
+            if not isinstance(getattr(self, "_last_raw_non_mm_flat", None), dict):
+                self._last_raw_non_mm_flat = {}
+            self._last_untracked_mkt_val[start_acct_id] = round(dust_mv, 2)
+            self._last_raw_non_mm_flat[start_acct_id] = bool(
+                raw_non_dust_pos_cnt == 0 and raw_mv_flat_ok
             )
             self._last_unrounded_true_live_eq[start_acct_id] = true_live_eq
             self._last_flat_rounding_tol[start_acct_id] = flat_tol
@@ -37155,7 +38540,7 @@ class DemoBrokerAdapter:
     def reconnect_session(self):
         return True
 
-    def verify_accounts_live(self):
+    def verify_accounts_live(self, passive=False):
         return True
 
     def get_cached_trading_permission(self):
@@ -37187,7 +38572,7 @@ class DemoBrokerAdapter:
     def get_last_intraday_cash_flow(self):
         return float(self._last_intraday_cash_flow.get(self.account_id, 0.0))
 
-    def reset_cash_flow_unwrap(self, account_id=None):
+    def reset_cash_flow_unwrap(self, account_id=None, preserve_ext_unmatched=True):
         return 0.0
 
     def has_dirty_cf_unwrap(self):
@@ -52676,7 +54061,7 @@ def log_position_transitions(
     global prev_pos_snapshot, prev_flat_realized_pnl
     global win_trades, loss_trades, recent_loss_timestamps
     global _last_round_trip_close_ts, _pending_subpoll_consec_reason
-    global _last_flat_rt_score_ctx
+    global _last_flat_rt_score_ctx, _clean_settled_flat_polls
     global _breach_pin_rt_pending, _pending_flat_recap
     pending_sub = _pending_subpoll_consec_reason
     _pending_subpoll_consec_reason = None
@@ -52733,6 +54118,7 @@ def log_position_transitions(
         delta = _round_cents(realized_pnl - prev_flat_realized_pnl)
         streak_note, consec_trigger_reason = _classify_round_trip_delta(delta)
         _last_round_trip_close_ts = time.time()
+        _clean_settled_flat_polls = 0
         prev_flat_realized_pnl = realized_pnl
         if len(curr_sig_map) == 0 and not first_poll_of_launch:
             _last_flat_rt_score_ctx = {
@@ -52812,7 +54198,12 @@ def _is_untouched_fee_drift_candidate(eq_now, is_fl_now, adapter_override=None):
     if s_k_fd and get_today_unmerged_segments_summary(s_k_fd)[4] > 0:
         return False
     drift = round(float(eq_now) - float(start_equity), 2)
-    return 0.01 <= abs(drift) <= 2500.0
+    max_drift = (
+        25.0
+        if (is_committed_for_today() or committed_for_today)
+        else 2500.0
+    )
+    return 0.01 <= abs(drift) <= max_drift
 
 
 def _call_fetch_filled_orders_since(
@@ -54408,6 +55799,7 @@ def _maybe_absorb_untouched_flat_fee_drift(
     global prev_flat_realized_pnl, settled_realized_pnl
     global _last_round_trip_close_ts, _pending_subpoll_consec_reason, _last_flat_rt_score_ctx
     global seg_flat_realized_high_pnl, _pending_seg_flat_high_cand
+    global last_settled_flat_epoch, baseline_anchor_epoch, _off_session_flat_transfer_defer
     if not _is_untouched_fee_drift_candidate(eq_now, is_fl_now):
         return False
     drift = round(float(eq_now) - float(start_equity), 2)
@@ -54432,7 +55824,85 @@ def _maybe_absorb_untouched_flat_fee_drift(
     _last_round_trip_close_ts = 0.0
     _pending_subpoll_consec_reason = None
     _last_flat_rt_score_ctx = None
+    now_fd_ep = time.time()
+    baseline_anchor_epoch = now_fd_ep
+    last_settled_flat_epoch = now_fd_ep
+    _off_session_flat_transfer_defer = False
     _reset_open_wave_state(cold_launch=True)
+    if (
+        not (is_committed_for_today() or committed_for_today)
+        and abs(drift) > 25.0
+        and active_adapter is not None
+        and not is_demo_mode_active(active_adapter)
+        and getattr(active_adapter, "account_id", None)
+    ):
+        acct_fd = str(active_adapter.account_id)
+        st_map_fd = getattr(active_adapter, "_cf_unwrap_state", None)
+        if not isinstance(st_map_fd, dict):
+            st_map_fd = {}
+            try:
+                active_adapter._cf_unwrap_state = st_map_fd
+            except Exception:
+                st_map_fd = None
+        if isinstance(st_map_fd, dict):
+            lock_fd = getattr(active_adapter, "_cache_lock", None)
+            today_fd = active_session_date or get_today_str()
+            raw_eq_fd = float(new_start)
+            if hasattr(active_adapter, "get_last_true_live_eq"):
+                try:
+                    t_eq_fd = active_adapter.get_last_true_live_eq()
+                    if t_eq_fd is not None and float(t_eq_fd) > 0.0:
+                        raw_eq_fd = float(t_eq_fd)
+                except Exception:
+                    pass
+
+            def _record_fd_ext():
+                st_fd = st_map_fd.get(acct_fd)
+                if not isinstance(st_fd, dict):
+                    icf_fd = getattr(
+                        active_adapter, "_last_intraday_cash_flow", {}
+                    )
+                    seed_cf_fd = (
+                        round(float(icf_fd.get(acct_fd, 0.0) or 0.0), 2)
+                        if isinstance(icf_fd, dict)
+                        else 0.0
+                    )
+                    st_fd = {
+                        "date": str(today_fd)[:10],
+                        "raw_prev": seed_cf_fd,
+                        "eq_prev": raw_eq_fd,
+                        "persisted_eq_prev": None,
+                        "ts": now_fd_ep,
+                        "shift": 0.0,
+                        "ext_unmatched": 0.0,
+                        "consumed_tx_ids": [],
+                        "tier2_unmatched_tx_amounts": [],
+                        "last_raw_cf": seed_cf_fd,
+                        "last_raw_eq": raw_eq_fd,
+                        "missing_polls": 0,
+                        "pending_shift_delta": 0.0,
+                        "pending_polls": 0,
+                        "pending_since": 0.0,
+                        "pending_pre_raw": 0.0,
+                        "dirty": True,
+                    }
+                    st_map_fd[acct_fd] = st_fd
+                st_fd["ext_unmatched"] = round(
+                    float(st_fd.get("ext_unmatched", 0.0) or 0.0) + drift, 2
+                )
+                st_fd["eq_prev"] = raw_eq_fd
+                st_fd["last_raw_eq"] = raw_eq_fd
+                st_fd["ts"] = max(
+                    round(now_fd_ep, 2),
+                    round(float(st_fd.get("ts", 0.0) or 0.0) + 0.01, 2),
+                )
+                st_fd["dirty"] = True
+
+            if lock_fd is not None:
+                with lock_fd:
+                    _record_fd_ext()
+            else:
+                _record_fd_ext()
     if active_adapter is not None and getattr(active_adapter, "account_id", None):
         _clear_pnl_curve(
             get_session_key(active_adapter.name, active_adapter.account_id)
@@ -54485,6 +55955,7 @@ def _reconcile_off_session_activity(
     global win_trades, loss_trades, recent_loss_timestamps
     global _last_flat_rt_score_ctx
     global _off_session_reconciled, _off_session_pending_boundary
+    global _off_session_flat_transfer_defer
     global _reconciled_through_epoch, _reconciled_order_qty
     global _restored_session_was_flat, _restored_open_positions_at_save
     global _restored_has_open_pos_snapshot, _off_session_peak_reconstructed
@@ -55212,6 +56683,28 @@ def _reconcile_off_session_activity(
                     else:
                         raw_fills = None
                 else:
+                    _acct_36_off = (
+                        str(getattr(active_adapter, "account_id", "") or "").strip()
+                        if active_adapter is not None
+                        else ""
+                    )
+                    if (
+                        not preserve_live_equity
+                        and is_fl_now
+                        and was_flat_before_reconcile
+                        and abs(actual_off_delta) > 25.0
+                        and not inc_36
+                        and active_adapter is not None
+                        and not is_demo_mode_active(active_adapter)
+                        and bool(
+                            _acct_36_off
+                            and getattr(
+                                active_adapter, "_last_raw_non_mm_flat", {}
+                            ).get(_acct_36_off, False)
+                        )
+                        and not _has_active_open_ignored_positions(active_adapter)
+                    ):
+                        _off_session_flat_transfer_defer = True
                     return False
         elif (
             raw_fills is None
@@ -55535,6 +57028,7 @@ def _reconcile_off_session_activity(
                     off_curve_checkpoints,
                 )
             _reconciled_order_qty.update(new_roq_updates)
+            _sync_settled_flat_order_qty_from_reconciled(new_roq_updates)
             _reconciled_through_epoch = max(eff_since, max_fill_ep, snap_ep_now)
             if not preserve_live_equity:
                 _restored_session_was_flat = bool(is_fl_now)
@@ -55554,6 +57048,7 @@ def _reconcile_off_session_activity(
                 _restored_has_open_pos_snapshot = True
             _off_session_reconciled = True
             _off_session_pending_boundary = None
+            _off_session_flat_transfer_defer = False
             if completed_rts:
                 had_reconstructed_rts = True
                 log_event(
@@ -55632,10 +57127,39 @@ def _reconcile_off_session_activity(
                     closing_confirmed = bool(had_36h_closing_fallback)
                 else:
                     closing_confirmed = bool(closing_res)
+            _acct_off_chk = (
+                str(getattr(active_adapter, "account_id", "") or "").strip()
+                if active_adapter is not None
+                else ""
+            )
+            _raw_flat_off_chk = bool(
+                _acct_off_chk
+                and getattr(
+                    active_adapter, "_last_raw_non_mm_flat", {}
+                ).get(_acct_off_chk, False)
+            )
+            if (
+                not preserve_live_equity
+                and is_fl_now
+                and was_flat_before_reconcile
+                and abs(actual_off_delta) > 25.0
+                and raw_fills is not None
+                and not completed_rts
+                and not inc_fills
+                and not closing_confirmed
+                and active_adapter is not None
+                and not is_demo_mode_active(active_adapter)
+                and _raw_flat_off_chk
+                and not _has_active_open_ignored_positions(active_adapter)
+            ):
+                _off_session_flat_transfer_defer = True
+                return False
             _off_session_reconciled = True
             _off_session_pending_boundary = None
+            _off_session_flat_transfer_defer = False
             if new_roq_updates:
                 _reconciled_order_qty.update(new_roq_updates)
+                _sync_settled_flat_order_qty_from_reconciled(new_roq_updates)
             _reconciled_through_epoch = max(eff_since, max_fill_ep, snap_ep_now)
             if not preserve_live_equity:
                 _restored_session_was_flat = True
@@ -55673,8 +57197,10 @@ def _reconcile_off_session_activity(
                     return False
             _off_session_reconciled = True
             _off_session_pending_boundary = None
+            _off_session_flat_transfer_defer = False
             if new_roq_updates and abs(actual_off_delta) < 1.00:
                 _reconciled_order_qty.update(new_roq_updates)
+                _sync_settled_flat_order_qty_from_reconciled(new_roq_updates)
             _reconciled_through_epoch = max(eff_since, snap_ep_now)
             if not preserve_live_equity:
                 _restored_session_was_flat = True
@@ -55707,6 +57233,7 @@ def _reconcile_off_session_activity(
                 )
             if new_roq_updates:
                 _reconciled_order_qty.update(new_roq_updates)
+                _sync_settled_flat_order_qty_from_reconciled(new_roq_updates)
             _reconciled_through_epoch = max(eff_since, max_fill_ep, snap_ep_now)
             if not preserve_live_equity:
                 _restored_session_was_flat = False
@@ -55717,9 +57244,11 @@ def _reconcile_off_session_activity(
                 _restored_has_open_pos_snapshot = True
             _off_session_reconciled = True
             _off_session_pending_boundary = None
+            _off_session_flat_transfer_defer = False
     elif is_fl_now and not _off_session_reconciled:
         _off_session_reconciled = True
         _off_session_pending_boundary = None
+        _off_session_flat_transfer_defer = False
 
     if preserve_live_equity:
         if is_fl_now:
@@ -55891,6 +57420,105 @@ def _recheck_presync_save_lock_after_sync(
     return False
 
 
+def _should_suppress_poll1_raw_preview(current_eq, is_flat, adapter_override=None):
+    """Returns True when Poll #1's early raw HUD preview paint must be
+    suppressed to avoid flashing an unverified off-session flat cash transfer
+    (>$25 raw-flat balance jump/drop) before the Two-Tier Verifier runs."""
+    if _off_session_flat_transfer_defer:
+        return True
+    ad_ref = adapter_override if adapter_override is not None else active_adapter
+    if (
+        not is_flat
+        or not _restored_session_was_flat
+        or ad_ref is None
+        or is_demo_mode_active(ad_ref)
+        or last_flat_equity is None
+        or float(last_flat_equity or 0.0) <= 0.0
+        or current_eq is None
+        or float(current_eq or 0.0) <= 0.0
+    ):
+        return False
+    acct_p1 = str(getattr(ad_ref, "account_id", "") or "").strip()
+    if not acct_p1:
+        return False
+    if not bool(getattr(ad_ref, "_last_raw_non_mm_flat", {}).get(acct_p1, False)):
+        return False
+    if _has_active_open_ignored_positions(ad_ref):
+        return False
+    return abs(float(current_eq) - float(last_flat_equity)) > 25.0
+
+
+def _spawn_flat_transfer_probe_thread(hold, probe_idx):
+    """Launches Probe #1 or Probe #2 of the Two-Tier flat cash-transfer
+    verifier on a daemon thread so `data_loop()` is never blocked."""
+    ad_ref = hold["adapter"]
+    hold_acct = hold["acct_id"]
+    hold_today = hold["today_str"]
+    hold_veto_ep = float(hold["veto_since_epoch"])
+    hold_anc_ep = float(hold["anchor_epoch"])
+    hold_delta = float(hold["expected_delta"])
+    settled_ord_snap = dict(_settled_flat_order_qty)
+
+    consumed_ids_snap = []
+    t2_amts_snap = []
+    st_map = getattr(ad_ref, "_cf_unwrap_state", None)
+    lock_obj = getattr(ad_ref, "_cache_lock", None)
+    if isinstance(st_map, dict):
+        if lock_obj is not None:
+            with lock_obj:
+                st_cur = st_map.get(hold_acct)
+                if isinstance(st_cur, dict):
+                    consumed_ids_snap = list(st_cur.get("consumed_tx_ids") or ())
+                    t2_amts_snap = list(
+                        st_cur.get("tier2_unmatched_tx_amounts") or ()
+                    )
+        else:
+            st_cur = st_map.get(hold_acct)
+            if isinstance(st_cur, dict):
+                consumed_ids_snap = list(st_cur.get("consumed_tx_ids") or ())
+                t2_amts_snap = list(
+                    st_cur.get("tier2_unmatched_tx_amounts") or ()
+                )
+
+    with _flat_transfer_hold_lock:
+        hold["probe_num"] = int(probe_idx)
+        hold["inflight"] = True
+
+    def _run_probe():
+        res = None
+        try:
+            res = ad_ref.probe_flat_cash_transfer_evidence(
+                acct_id=hold_acct,
+                today_str=hold_today,
+                veto_since_epoch=hold_veto_ep,
+                anchor_epoch=hold_anc_ep,
+                expected_delta=hold_delta,
+                settled_order_qty=settled_ord_snap,
+                consumed_tx_ids=consumed_ids_snap,
+                tier2_unmatched_amounts=t2_amts_snap,
+            )
+        except Exception:
+            res = {"status": "API_UNAVAILABLE"}
+        done_m = time.monotonic()
+        res_clean = (
+            res if isinstance(res, dict) else {"status": "API_UNAVAILABLE"}
+        )
+        with _flat_transfer_hold_lock:
+            if _flat_transfer_hold is hold:
+                hold["inflight"] = False
+                if int(probe_idx) == 1:
+                    hold["probe1_result"] = res_clean
+                    hold["probe1_done_mono"] = done_m
+                else:
+                    hold["probe2_result"] = res_clean
+        try:
+            _data_loop_wake_event.set()
+        except Exception:
+            pass
+
+    threading.Thread(target=_run_probe, daemon=True).start()
+
+
 def _stabilize_mid_fill_realized_and_equity(
     current_eq,
     is_flat,
@@ -55909,7 +57537,36 @@ def _stabilize_mid_fill_realized_and_equity(
     global _last_round_trip_close_ts, _pending_subpoll_consec_reason, _last_flat_rt_score_ctx
     global _breach_pin_rt_pending, _launch_live_sync_deferred
     global seg_flat_realized_high_pnl, _pending_seg_flat_high_cand
+    global last_settled_flat_epoch, _last_settled_flat_untracked_mv
+    global _clean_settled_flat_polls, _flat_transfer_hold, _flat_desync_t0_mono
+    global _off_session_flat_transfer_defer, _off_session_reconciled
+    global _off_session_pending_boundary
     quiet_reverify = bool(is_reverify or reverify_live_replace)
+
+    def _get_live_snap_ep():
+        sp = 0.0
+        if active_adapter is not None and hasattr(
+            active_adapter, "get_last_snapshot_epoch"
+        ):
+            try:
+                sp = float(active_adapter.get_last_snapshot_epoch() or 0.0)
+            except Exception:
+                sp = 0.0
+        return sp if sp > 0.0 else time.time()
+
+    def _get_live_untracked_mv():
+        if active_adapter is None:
+            return 0.0
+        aid_mv = str(getattr(active_adapter, "account_id", "") or "").strip()
+        if not aid_mv:
+            return 0.0
+        mv_m = getattr(active_adapter, "_last_untracked_mkt_val", None)
+        if isinstance(mv_m, dict):
+            try:
+                return round(float(mv_m.get(aid_mv, 0.0) or 0.0), 2)
+            except Exception:
+                return 0.0
+        return 0.0
 
     if first_poll_of_launch or settled_realized_pnl is None or _launch_live_sync_deferred:
         if is_reverify:
@@ -55969,6 +57626,32 @@ def _stabilize_mid_fill_realized_and_equity(
                         and isinstance(_off_session_pending_boundary, dict)
                     ):
                         _off_session_pending_boundary["live_advanced"] = True
+            _has_pend_hold_p1 = bool(
+                last_flat_equity is not None
+                and float(last_flat_equity) > 0.0
+                and abs(float(current_eq) - float(last_flat_equity)) > 25.0
+                and _has_active_pending_flat_transfer_hold()
+            )
+            if (
+                (_off_session_flat_transfer_defer or _has_pend_hold_p1)
+                and last_flat_equity is not None
+                and float(last_flat_equity) > 0.0
+                and not is_demo_mode_active(active_adapter)
+            ):
+                current_eq = float(last_flat_equity)
+                realized_pnl = _round_cents(last_flat_equity - start_equity)
+                prev_flat_realized_pnl = realized_pnl
+                settled_realized_pnl = realized_pnl
+                _launch_live_sync_deferred = False
+                flat_desync_streak = 2
+                if _flat_desync_t0_mono <= 0.0:
+                    _flat_desync_t0_mono = time.monotonic()
+                in_trade_desync_streak = 0
+                pending_scale_out_tol = 0.0
+                for k in list(triggered_alarms.keys()):
+                    if k.startswith("Open PnL -"):
+                        del triggered_alarms[k]
+                return current_eq, realized_pnl, 0.0
             _recheck_presync_save_lock_after_sync(
                 current_eq, live_eq_now=current_eq, is_flat_now=True
             )
@@ -55979,6 +57662,10 @@ def _stabilize_mid_fill_realized_and_equity(
                 daily_max_equity = current_eq
             if daily_min_equity is None or current_eq < daily_min_equity:
                 daily_min_equity = current_eq
+            if last_settled_flat_epoch <= 0.0:
+                last_settled_flat_epoch = _get_live_snap_ep()
+            _last_settled_flat_untracked_mv = _get_live_untracked_mv()
+            _clean_settled_flat_polls = max(int(_clean_settled_flat_polls or 0), 1)
             save_session_state()
             realized_pnl = _round_cents(last_flat_equity - start_equity)
             prev_flat_realized_pnl = realized_pnl
@@ -55995,6 +57682,10 @@ def _stabilize_mid_fill_realized_and_equity(
                     del triggered_alarms[k]
         else:
             open_pnl = live_open_pnl
+            _clean_settled_flat_polls = 0
+            _off_session_flat_transfer_defer = False
+            with _flat_transfer_hold_lock:
+                _flat_transfer_hold = None
             if not _launch_fee_drift_checked:
                 _launch_fee_drift_checked = True
                 if (
@@ -56016,6 +57707,7 @@ def _stabilize_mid_fill_realized_and_equity(
         _launch_live_sync_deferred = False
         settled_realized_pnl = realized_pnl
         flat_desync_streak = 0
+        _flat_desync_t0_mono = 0.0
         in_trade_desync_streak = 0
         pending_scale_out_tol = 0.0
         return current_eq, realized_pnl, open_pnl
@@ -56090,13 +57782,27 @@ def _stabilize_mid_fill_realized_and_equity(
                 < abs(current_eq - last_flat_equity)
                 <= (ig_flat_tol + 1e-9)
             ):
+                was_clean_ig = (
+                    not is_reverify
+                    and not reverify_live_replace
+                    and flat_desync_streak == 0
+                    and _flat_transfer_hold is None
+                    and not _off_session_flat_transfer_defer
+                )
                 flat_desync_streak = 0
+                _flat_desync_t0_mono = 0.0
                 in_trade_desync_streak = 0
                 pending_scale_out_tol = 0.0
                 current_eq = last_flat_equity
                 realized_pnl = _round_cents(last_flat_equity - start_equity)
                 prev_flat_realized_pnl = realized_pnl
                 settled_realized_pnl = realized_pnl
+                if was_clean_ig:
+                    last_settled_flat_epoch = max(
+                        float(last_settled_flat_epoch or 0.0), _get_live_snap_ep()
+                    )
+                    _clean_settled_flat_polls += 1
+                    _last_settled_flat_untracked_mv = _get_live_untracked_mv()
                 if not is_reverify:
                     prev_fhi_ig = seg_flat_realized_high_pnl
                     seg_flat_realized_high_pnl = max(
@@ -56124,8 +57830,11 @@ def _stabilize_mid_fill_realized_and_equity(
                 last_flat_equity is not None
                 and abs(raw_flat_realized - settled_realized_pnl) > 25.0
                 and flat_desync_streak < 2
+                and not _off_session_flat_transfer_defer
             ):
                 if not is_reverify:
+                    if flat_desync_streak == 0:
+                        _flat_desync_t0_mono = time.monotonic()
                     flat_desync_streak += 1
                     if not quiet_reverify:
                         log_event(
@@ -56138,107 +57847,649 @@ def _stabilize_mid_fill_realized_and_equity(
                 current_eq = last_flat_equity
                 realized_pnl = settled_realized_pnl
             else:
-                flat_desync_streak = 0
-                in_trade_desync_streak = 0
-                pending_scale_out_tol = 0.0
-                last_flat_equity = current_eq
-                if current_eq > max_equity:
-                    max_equity = current_eq
-                if current_eq > daily_max_equity:
-                    daily_max_equity = current_eq
-                if daily_min_equity is None or current_eq < daily_min_equity:
-                    daily_min_equity = current_eq
-                realized_pnl = _round_cents(last_flat_equity - start_equity)
-                drift = _round_cents(realized_pnl - prev_flat_realized_pnl)
-                if abs(drift) > (ig_flat_tol + 1e-9):
-                    now_f = time.time()
-                    settle_reconcile_sfx = ""
-                    in_90s_settle = bool(
-                        _last_round_trip_close_ts > 0.0
-                        and 0.0 <= (now_f - _last_round_trip_close_ts) <= 90.0
+                # Non-blocking Two-Tier External Cash-Transfer Verification Hold
+                realized_pnl = settled_realized_pnl
+                _hold_fallthrough = True
+                if (
+                    last_flat_equity is not None
+                    and float(last_flat_equity) > 0.0
+                    and abs(raw_flat_realized - settled_realized_pnl) > 25.0
+                    and (flat_desync_streak >= 2 or _off_session_flat_transfer_defer)
+                ):
+                    now_f_h = time.time()
+                    now_m_h = time.monotonic()
+                    acct_h = (
+                        str(getattr(active_adapter, "account_id", "") or "").strip()
+                        if active_adapter is not None
+                        else ""
                     )
-                    if in_90s_settle:
-                        if not is_reverify and not first_poll_of_launch:
-                            if (now_f - _last_round_trip_close_ts) <= 30.0:
-                                settle_reconcile_sfx = (
-                                    _reconcile_flat_settle_round_trip(
-                                        realized_pnl, ig_flat_tol=ig_flat_tol
-                                    )
-                                )
-                            else:
-                                _last_flat_rt_score_ctx = None
-                        if not quiet_reverify:
-                            log_event(
-                                "POS_SETTLE",
-                                f"Post-close settlement drift while flat "
-                                f"({format_dollar(drift)}: "
-                                f"{format_dollar(prev_flat_realized_pnl)} -> "
-                                f"{format_dollar(realized_pnl)}) — baseline synced.{settle_reconcile_sfx}",
-                            )
-                    elif not quiet_reverify and not first_poll_of_launch:
-                        _last_flat_rt_score_ctx = None
-                        min_loss_mag = abs(
-                            float(config.get("consec_loss_min_dollars", 25.0))
+                    cur_ep_h = get_adapter_epoch()
+                    raw_eq_true_h = (
+                        active_adapter.get_last_true_live_eq()
+                        if (
+                            active_adapter is not None
+                            and hasattr(active_adapter, "get_last_true_live_eq")
                         )
-                        min_win_rst = abs(
-                            float(config.get("consec_win_reset_dollars", 10.0))
+                        else None
+                    )
+                    untracked_mv_h = _get_live_untracked_mv()
+                    cash_iso_now_h = (
+                        round(float(raw_eq_true_h) - untracked_mv_h, 2)
+                        if (
+                            raw_eq_true_h is not None
+                            and float(raw_eq_true_h) > 0.0
+                        )
+                        else None
+                    )
+                    ref_untracked_h = (
+                        float(_last_settled_flat_untracked_mv)
+                        if _last_settled_flat_untracked_mv is not None
+                        else untracked_mv_h
+                    )
+                    exp_cash_iso_flat_h = round(
+                        float(last_flat_equity) - ref_untracked_h, 2
+                    )
+                    unanc_now_h = (
+                        get_unanchored_cash_flow(
+                            active_adapter.get_last_intraday_cash_flow(),
+                            log=False,
                         )
                         if (
-                            drift <= -min_loss_mag
-                            or drift >= max(min_loss_mag, min_win_rst)
-                        ):
-                            sub_note, sub_reason = _classify_round_trip_delta(
-                                drift
+                            active_adapter is not None
+                            and hasattr(
+                                active_adapter, "get_last_intraday_cash_flow"
                             )
-                            if sub_reason:
-                                _pending_subpoll_consec_reason = sub_reason
-                            if _breach_pin_rt_pending:
-                                _breach_pin_rt_pending = False
-                            elif is_locked_down and last_breach_trigger_net_pnl is not None:
-                                _retire_stale_breach_trigger_pin("sub-poll round-trip")
-                            s_high = _round_cents(
-                                (daily_max_equity or start_equity)
-                                - start_equity
-                            )
-                            log_event(
-                                "POS_CHANGE",
-                                f"(Sub-poll flat round-trip) | "
-                                f"Realized: {format_dollar(realized_pnl)} | "
-                                f"Open: $0.00 | "
-                                f"Net: {format_dollar(realized_pnl)} | "
-                                f"High: {format_dollar(s_high)}{sub_note}",
-                            )
-                prev_flat_realized_pnl = realized_pnl
-                settled_realized_pnl = realized_pnl
-                if not is_reverify:
-                    prev_fhi_fl = seg_flat_realized_high_pnl
-                    seg_flat_realized_high_pnl = max(
-                        seg_flat_realized_high_pnl, max(0.0, realized_pnl)
-                    )
-                    was_pend_cand = _pending_seg_flat_high_cand is not None
-                    _pending_seg_flat_high_cand = None
-                    save_session_state()
-                    if (
-                        was_pend_cand
-                        or reverify_live_replace
-                        or seg_flat_realized_high_pnl > prev_fhi_fl + 0.005
-                        or abs(drift) > (ig_flat_tol + 1e-9)
-                    ):
-                        sync_active_session_to_ledger(
-                            is_flat_override=True, flush_disk=True
                         )
-                        if active_adapter is not None and getattr(
-                            active_adapter, "account_id", None
-                        ):
-                            sync_weekly_guard_checkpoint(
-                                get_session_key(
-                                    active_adapter.name, active_adapter.account_id
-                                ),
-                                persist=True,
+                        else 0.0
+                    )
+                    exp_delta_h = (
+                        round(
+                            (cash_iso_now_h - float(unanc_now_h))
+                            - exp_cash_iso_flat_h,
+                            2,
+                        )
+                        if cash_iso_now_h is not None
+                        else 0.0
+                    )
+                    post_close_ok_h = bool(
+                        _last_round_trip_close_ts <= 0.0
+                        or (
+                            (now_f_h - float(_last_round_trip_close_ts)) > 15.0
+                            and int(_clean_settled_flat_polls or 0) >= 3
+                        )
+                    )
+                    preconds_ok_h = bool(
+                        (not is_reverify)
+                        and (not reverify_live_replace)
+                        and active_adapter is not None
+                        and (not is_demo_mode_active(active_adapter))
+                        and hasattr(
+                            active_adapter, "probe_flat_cash_transfer_evidence"
+                        )
+                        and bool(acct_h)
+                        and was_flat_before
+                        and is_flat
+                        and post_close_ok_h
+                        and bool(
+                            getattr(
+                                active_adapter, "_last_raw_non_mm_flat", {}
+                            ).get(acct_h, False)
+                        )
+                        and (not _has_active_open_ignored_positions(active_adapter))
+                        and (not _manual_flatten_in_flight)
+                        and _flatten_in_flight_count == 0
+                        and pending_halt_breach is None
+                        and cash_iso_now_h is not None
+                        and abs(exp_delta_h) > 25.0
+                    )
+
+                    with _flat_transfer_hold_lock:
+                        cur_hold = _flat_transfer_hold
+
+                    # Check whether an already-latched REJECTED verdict matches this exact plateau
+                    already_rejected_plateau = bool(
+                        isinstance(cur_hold, dict)
+                        and cur_hold.get("verdict") == "REJECTED"
+                        and cur_hold.get("adapter") is active_adapter
+                        and cur_hold.get("acct_id") == acct_h
+                        and cur_hold.get("epoch") == cur_ep_h
+                        and cash_iso_now_h is not None
+                        and abs(
+                            cash_iso_now_h
+                            - float(cur_hold.get("candidate_cash_iso_eq", 0.0))
+                        )
+                        <= 0.05
+                    )
+
+                    if already_rejected_plateau:
+                        _off_session_flat_transfer_defer = False
+                    elif is_reverify and not reverify_live_replace and (
+                        _off_session_flat_transfer_defer
+                        or (
+                            isinstance(cur_hold, dict)
+                            and cur_hold.get("verdict") == "PENDING"
+                            and cur_hold.get("adapter") is active_adapter
+                            and cur_hold.get("acct_id") == acct_h
+                            and cur_hold.get("epoch") == cur_ep_h
+                        )
+                        or (
+                            flat_desync_streak >= 2
+                            and active_adapter is not None
+                            and not is_demo_mode_active(active_adapter)
+                            and hasattr(
+                                active_adapter,
+                                "probe_flat_cash_transfer_evidence",
                             )
-                else:
-                    save_session_state()
+                            and bool(acct_h)
+                            and post_close_ok_h
+                            and bool(
+                                getattr(
+                                    active_adapter, "_last_raw_non_mm_flat", {}
+                                ).get(acct_h, False)
+                            )
+                            and not _has_active_open_ignored_positions(
+                                active_adapter
+                            )
+                        )
+                    ):
+                        current_eq = last_flat_equity
+                        realized_pnl = settled_realized_pnl
+                        _hold_fallthrough = False
+                    elif not preconds_ok_h:
+                        if not is_reverify and not reverify_live_replace:
+                            with _flat_transfer_hold_lock:
+                                _flat_transfer_hold = None
+                            _off_session_flat_transfer_defer = False
+                    else:
+                        if (
+                            isinstance(cur_hold, dict)
+                            and cur_hold.get("verdict") != "PENDING"
+                        ):
+                            with _flat_transfer_hold_lock:
+                                if _flat_transfer_hold is cur_hold:
+                                    _flat_transfer_hold = None
+                            cur_hold = None
+                        hold_broken = False
+                        if isinstance(cur_hold, dict):
+                            if (
+                                cur_hold.get("adapter") is not active_adapter
+                                or cur_hold.get("acct_id") != acct_h
+                                or cur_hold.get("epoch") != cur_ep_h
+                                or abs(
+                                    cash_iso_now_h
+                                    - float(
+                                        cur_hold.get(
+                                            "candidate_cash_iso_eq", 0.0
+                                        )
+                                    )
+                                )
+                                > 0.05
+                                or abs(
+                                    exp_delta_h
+                                    - float(cur_hold.get("expected_delta", 0.0))
+                                )
+                                > 0.05
+                            ):
+                                hold_broken = True
+                                with _flat_transfer_hold_lock:
+                                    _flat_transfer_hold = None
+                                cur_hold = None
+                                _off_session_flat_transfer_defer = False
+
+                        if not hold_broken:
+                            if cur_hold is None:
+                                today_h = active_session_date or get_today_str()
+                                et_mid_h = _get_et_midnight_epoch(today_h)
+                                eff_sf_ep = float(last_settled_flat_epoch or 0.0)
+                                veto_ep_h = (
+                                    max(float(et_mid_h), eff_sf_ep - 15.0)
+                                    if eff_sf_ep > 0.0
+                                    else float(et_mid_h)
+                                )
+                                t0_h = (
+                                    float(_flat_desync_t0_mono)
+                                    if (
+                                        _flat_desync_t0_mono > 0.0
+                                        and 0.0
+                                        <= (now_m_h - _flat_desync_t0_mono)
+                                        <= 15.0
+                                    )
+                                    else now_m_h
+                                )
+                                new_hold = {
+                                    "adapter": active_adapter,
+                                    "acct_id": acct_h,
+                                    "epoch": cur_ep_h,
+                                    "today_str": today_h,
+                                    "t0_mono": t0_h,
+                                    "expected_flat_eq": float(last_flat_equity),
+                                    "expected_cash_iso_flat_eq": exp_cash_iso_flat_h,
+                                    "candidate_cash_iso_eq": cash_iso_now_h,
+                                    "expected_delta": exp_delta_h,
+                                    "veto_since_epoch": veto_ep_h,
+                                    "anchor_epoch": float(
+                                        baseline_anchor_epoch or 0.0
+                                    ),
+                                    "probe_num": 0,
+                                    "inflight": False,
+                                    "probe1_done_mono": 0.0,
+                                    "probe1_result": None,
+                                    "probe2_result": None,
+                                    "probe1_debt_applied": False,
+                                    "verdict": "PENDING",
+                                }
+                                with _flat_transfer_hold_lock:
+                                    _flat_transfer_hold = new_hold
+                                log_event(
+                                    "SESSION",
+                                    f"Sustained flat balance delta ({format_dollar(exp_delta_h)}) "
+                                    f"with zero open positions — verifying cash transfer before updating PnL...",
+                                )
+                                _spawn_flat_transfer_probe_thread(new_hold, 1)
+                                current_eq = last_flat_equity
+                                realized_pnl = settled_realized_pnl
+                                _hold_fallthrough = False
+                            else:
+                                with _flat_transfer_hold_lock:
+                                    h_inflight = bool(cur_hold.get("inflight"))
+                                    h_pnum = int(cur_hold.get("probe_num", 0))
+                                    h_p1_res = cur_hold.get("probe1_result")
+                                    h_p2_res = cur_hold.get("probe2_result")
+                                    h_p1_done = float(
+                                        cur_hold.get("probe1_done_mono", 0.0)
+                                        or 0.0
+                                    )
+                                    h_t0 = float(
+                                        cur_hold.get("t0_mono", now_m_h)
+                                        or now_m_h
+                                    )
+                                elapsed_h = max(0.0, now_m_h - h_t0)
+
+                                def _commit_verified_transfer(
+                                    probe_res_d, is_t2_flag, tier_lbl
+                                ):
+                                    nonlocal current_eq, realized_pnl, _hold_fallthrough
+                                    global last_flat_equity, prev_flat_realized_pnl
+                                    global settled_realized_pnl, flat_desync_streak
+                                    global _flat_desync_t0_mono, in_trade_desync_streak
+                                    global pending_scale_out_tol, _off_session_flat_transfer_defer
+                                    global _off_session_reconciled, _off_session_pending_boundary
+                                    global _last_settled_flat_untracked_mv, _flat_transfer_hold
+                                    if is_t2_flag:
+                                        d_ids_t2 = probe_res_d.get(
+                                            "debt_consumed_ids"
+                                        ) or ()
+                                        if d_ids_t2:
+                                            apply_cf_unwrap_tx_debt_reconciliation(
+                                                active_adapter,
+                                                acct_h,
+                                                d_ids_t2,
+                                                probe_res_d.get(
+                                                    "remaining_t2_amounts"
+                                                ),
+                                            )
+                                        ok_v, new_adj_eq = (
+                                            record_verified_external_cash_transfer(
+                                                active_adapter,
+                                                acct_h,
+                                                cur_hold["expected_delta"],
+                                                cur_hold["expected_flat_eq"],
+                                                consumed_ids=(),
+                                                is_tier2=True,
+                                                expected_cash_iso_flat_eq=cur_hold[
+                                                    "expected_cash_iso_flat_eq"
+                                                ],
+                                            )
+                                        )
+                                    else:
+                                        ok_v, new_adj_eq = (
+                                            record_verified_external_cash_transfer(
+                                                active_adapter,
+                                                acct_h,
+                                                cur_hold["expected_delta"],
+                                                cur_hold["expected_flat_eq"],
+                                                consumed_ids=(
+                                                    probe_res_d.get("tx_ids")
+                                                    or ()
+                                                ),
+                                                is_tier2=False,
+                                                remaining_t2_amounts=probe_res_d.get(
+                                                    "remaining_t2_amounts"
+                                                ),
+                                                expected_cash_iso_flat_eq=cur_hold[
+                                                    "expected_cash_iso_flat_eq"
+                                                ],
+                                            )
+                                        )
+                                    if ok_v and new_adj_eq is not None:
+                                        last_flat_equity = float(new_adj_eq)
+                                        current_eq = float(new_adj_eq)
+                                        realized_pnl = _round_cents(
+                                            last_flat_equity - start_equity
+                                        )
+                                        prev_flat_realized_pnl = realized_pnl
+                                        settled_realized_pnl = realized_pnl
+                                        flat_desync_streak = 0
+                                        _flat_desync_t0_mono = 0.0
+                                        in_trade_desync_streak = 0
+                                        pending_scale_out_tol = 0.0
+                                        _off_session_flat_transfer_defer = False
+                                        _off_session_reconciled = True
+                                        _off_session_pending_boundary = None
+                                        _last_settled_flat_untracked_mv = (
+                                            untracked_mv_h
+                                        )
+                                        with _flat_transfer_hold_lock:
+                                            _flat_transfer_hold = None
+                                        log_event(
+                                            "SESSION",
+                                            f"Confirmed external cash transfer "
+                                            f"({format_dollar(cur_hold['expected_delta'])} | "
+                                            f"{tier_lbl}) — daily PnL preserved at "
+                                            f"{format_dollar(realized_pnl)}.",
+                                        )
+                                        save_session_state()
+                                        _hold_fallthrough = False
+                                        return True
+                                    with _flat_transfer_hold_lock:
+                                        cur_hold["verdict"] = "REJECTED"
+                                    _off_session_flat_transfer_defer = False
+                                    return False
+
+                                if h_inflight:
+                                    if elapsed_h >= 30.0:
+                                        log_event(
+                                            "WARN",
+                                            "Flat balance delta verification unconfirmed after 30s — "
+                                            "applying standard PnL calculation.",
+                                        )
+                                        with _flat_transfer_hold_lock:
+                                            cur_hold["verdict"] = "REJECTED"
+                                        _off_session_flat_transfer_defer = False
+                                    else:
+                                        current_eq = last_flat_equity
+                                        realized_pnl = settled_realized_pnl
+                                        _hold_fallthrough = False
+                                elif h_pnum == 1 and isinstance(h_p1_res, dict):
+                                    st1 = str(
+                                        h_p1_res.get("status")
+                                        or "API_UNAVAILABLE"
+                                    ).upper()
+                                    if st1 in (
+                                        "VETO_ORDER_ACTIVITY",
+                                        "VETO_TX_ACTIVITY",
+                                    ):
+                                        log_event(
+                                            "GUARDRAIL",
+                                            f"Flat balance delta verification vetoed ({st1}) — "
+                                            f"applying standard PnL calculation.",
+                                        )
+                                        with _flat_transfer_hold_lock:
+                                            cur_hold["verdict"] = "REJECTED"
+                                        _off_session_flat_transfer_defer = False
+                                    elif st1 == "TIER1_MATCH":
+                                        _commit_verified_transfer(
+                                            h_p1_res,
+                                            is_t2_flag=False,
+                                            tier_lbl="Tier-1 /transactions verified",
+                                        )
+                                    elif st1 == "CLEAN_NO_TX_YET":
+                                        if not cur_hold.get(
+                                            "probe1_debt_applied"
+                                        ):
+                                            d_ids1 = (
+                                                h_p1_res.get(
+                                                    "debt_consumed_ids"
+                                                )
+                                                or ()
+                                            )
+                                            if d_ids1:
+                                                apply_cf_unwrap_tx_debt_reconciliation(
+                                                    active_adapter,
+                                                    acct_h,
+                                                    d_ids1,
+                                                    h_p1_res.get(
+                                                        "remaining_t2_amounts"
+                                                    ),
+                                                )
+                                            cur_hold["probe1_debt_applied"] = (
+                                                True
+                                            )
+                                        if elapsed_h >= 30.0:
+                                            log_event(
+                                                "WARN",
+                                                "Flat balance delta verification unconfirmed after 30s — "
+                                                "applying standard PnL calculation.",
+                                            )
+                                            with _flat_transfer_hold_lock:
+                                                cur_hold["verdict"] = "REJECTED"
+                                            _off_session_flat_transfer_defer = (
+                                                False
+                                            )
+                                        else:
+                                            if (
+                                                elapsed_h >= 20.0
+                                                and (now_m_h - h_p1_done) >= 15.0
+                                            ):
+                                                _spawn_flat_transfer_probe_thread(
+                                                    cur_hold, 2
+                                                )
+                                            current_eq = last_flat_equity
+                                            realized_pnl = settled_realized_pnl
+                                            _hold_fallthrough = False
+                                    else:
+                                        if elapsed_h >= 30.0:
+                                            log_event(
+                                                "WARN",
+                                                "Flat balance delta verification unconfirmed after 30s — "
+                                                "applying standard PnL calculation.",
+                                            )
+                                            with _flat_transfer_hold_lock:
+                                                cur_hold["verdict"] = "REJECTED"
+                                            _off_session_flat_transfer_defer = (
+                                                False
+                                            )
+                                        else:
+                                            if (
+                                                (now_m_h - h_p1_done) >= 5.0
+                                                and elapsed_h < 25.0
+                                            ):
+                                                _spawn_flat_transfer_probe_thread(
+                                                    cur_hold, 1
+                                                )
+                                            current_eq = last_flat_equity
+                                            realized_pnl = settled_realized_pnl
+                                            _hold_fallthrough = False
+                                elif h_pnum == 2 and isinstance(h_p2_res, dict):
+                                    st2 = str(
+                                        h_p2_res.get("status")
+                                        or "API_UNAVAILABLE"
+                                    ).upper()
+                                    if st2 in (
+                                        "VETO_ORDER_ACTIVITY",
+                                        "VETO_TX_ACTIVITY",
+                                    ):
+                                        log_event(
+                                            "GUARDRAIL",
+                                            f"Flat balance delta verification vetoed on confirmation probe ({st2}) — "
+                                            f"applying standard PnL calculation.",
+                                        )
+                                        with _flat_transfer_hold_lock:
+                                            cur_hold["verdict"] = "REJECTED"
+                                        _off_session_flat_transfer_defer = False
+                                    elif st2 == "TIER1_MATCH":
+                                        _commit_verified_transfer(
+                                            h_p2_res,
+                                            is_t2_flag=False,
+                                            tier_lbl="Tier-1 /transactions verified",
+                                        )
+                                    elif st2 == "CLEAN_NO_TX_YET":
+                                        _commit_verified_transfer(
+                                            h_p2_res,
+                                            is_t2_flag=True,
+                                            tier_lbl="Tier-2 20s zero-order plateau verified",
+                                        )
+                                    else:
+                                        if elapsed_h >= 30.0:
+                                            log_event(
+                                                "WARN",
+                                                "Flat balance delta verification unconfirmed after 30s — "
+                                                "applying standard PnL calculation.",
+                                            )
+                                            with _flat_transfer_hold_lock:
+                                                cur_hold["verdict"] = "REJECTED"
+                                            _off_session_flat_transfer_defer = (
+                                                False
+                                            )
+                                        else:
+                                            current_eq = last_flat_equity
+                                            realized_pnl = settled_realized_pnl
+                                            _hold_fallthrough = False
+                                elif elapsed_h >= 30.0:
+                                    log_event(
+                                        "WARN",
+                                        "Flat balance delta verification unconfirmed after 30s — "
+                                        "applying standard PnL calculation.",
+                                    )
+                                    with _flat_transfer_hold_lock:
+                                        cur_hold["verdict"] = "REJECTED"
+                                    _off_session_flat_transfer_defer = False
+                                else:
+                                    current_eq = last_flat_equity
+                                    realized_pnl = settled_realized_pnl
+                                    _hold_fallthrough = False
+
+                if _hold_fallthrough:
+                    prev_desync_before_std = int(flat_desync_streak or 0)
+                    was_defer_before_std = bool(_off_session_flat_transfer_defer)
+                    flat_desync_streak = 0
+                    _flat_desync_t0_mono = 0.0
+                    in_trade_desync_streak = 0
+                    pending_scale_out_tol = 0.0
+                    _off_session_flat_transfer_defer = False
+                    last_flat_equity = current_eq
+                    if current_eq > max_equity:
+                        max_equity = current_eq
+                    if current_eq > daily_max_equity:
+                        daily_max_equity = current_eq
+                    if daily_min_equity is None or current_eq < daily_min_equity:
+                        daily_min_equity = current_eq
+                    realized_pnl = _round_cents(last_flat_equity - start_equity)
+                    drift = _round_cents(realized_pnl - prev_flat_realized_pnl)
+                    if abs(drift) > (ig_flat_tol + 1e-9):
+                        now_f = time.time()
+                        settle_reconcile_sfx = ""
+                        in_90s_settle = bool(
+                            _last_round_trip_close_ts > 0.0
+                            and 0.0 <= (now_f - _last_round_trip_close_ts) <= 90.0
+                        )
+                        if in_90s_settle:
+                            if not is_reverify and not first_poll_of_launch:
+                                if (now_f - _last_round_trip_close_ts) <= 30.0:
+                                    settle_reconcile_sfx = (
+                                        _reconcile_flat_settle_round_trip(
+                                            realized_pnl, ig_flat_tol=ig_flat_tol
+                                        )
+                                    )
+                                else:
+                                    _last_flat_rt_score_ctx = None
+                            if not quiet_reverify:
+                                log_event(
+                                    "POS_SETTLE",
+                                    f"Post-close settlement drift while flat "
+                                    f"({format_dollar(drift)}: "
+                                    f"{format_dollar(prev_flat_realized_pnl)} -> "
+                                    f"{format_dollar(realized_pnl)}) — baseline synced.{settle_reconcile_sfx}",
+                                )
+                        elif not quiet_reverify and not first_poll_of_launch:
+                            _last_flat_rt_score_ctx = None
+                            min_loss_mag = abs(
+                                float(config.get("consec_loss_min_dollars", 25.0))
+                            )
+                            min_win_rst = abs(
+                                float(config.get("consec_win_reset_dollars", 10.0))
+                            )
+                            if (
+                                drift <= -min_loss_mag
+                                or drift >= max(min_loss_mag, min_win_rst)
+                            ):
+                                sub_note, sub_reason = _classify_round_trip_delta(
+                                    drift
+                                )
+                                if sub_reason:
+                                    _pending_subpoll_consec_reason = sub_reason
+                                if _breach_pin_rt_pending:
+                                    _breach_pin_rt_pending = False
+                                elif is_locked_down and last_breach_trigger_net_pnl is not None:
+                                    _retire_stale_breach_trigger_pin("sub-poll round-trip")
+                                s_high = _round_cents(
+                                    (daily_max_equity or start_equity)
+                                    - start_equity
+                                )
+                                log_event(
+                                    "POS_CHANGE",
+                                    f"(Sub-poll flat round-trip) | "
+                                    f"Realized: {format_dollar(realized_pnl)} | "
+                                    f"Open: $0.00 | "
+                                    f"Net: {format_dollar(realized_pnl)} | "
+                                    f"High: {format_dollar(s_high)}{sub_note}",
+                                )
+                    prev_flat_realized_pnl = realized_pnl
+                    settled_realized_pnl = realized_pnl
+                    if not is_reverify and not reverify_live_replace:
+                        if abs(drift) > 25.0:
+                            _clean_settled_flat_polls = 0
+                        else:
+                            with _flat_transfer_hold_lock:
+                                _had_hold_std = _flat_transfer_hold is not None
+                                _flat_transfer_hold = None
+                            if (
+                                prev_desync_before_std == 0
+                                and not _had_hold_std
+                                and not was_defer_before_std
+                            ):
+                                last_settled_flat_epoch = max(
+                                    float(last_settled_flat_epoch or 0.0),
+                                    _get_live_snap_ep(),
+                                )
+                                _clean_settled_flat_polls += 1
+                                _last_settled_flat_untracked_mv = (
+                                    _get_live_untracked_mv()
+                                )
+                    if not is_reverify:
+                        prev_fhi_fl = seg_flat_realized_high_pnl
+                        seg_flat_realized_high_pnl = max(
+                            seg_flat_realized_high_pnl, max(0.0, realized_pnl)
+                        )
+                        was_pend_cand = _pending_seg_flat_high_cand is not None
+                        _pending_seg_flat_high_cand = None
+                        save_session_state()
+                        if (
+                            was_pend_cand
+                            or reverify_live_replace
+                            or seg_flat_realized_high_pnl > prev_fhi_fl + 0.005
+                            or abs(drift) > (ig_flat_tol + 1e-9)
+                        ):
+                            sync_active_session_to_ledger(
+                                is_flat_override=True, flush_disk=True
+                            )
+                            if active_adapter is not None and getattr(
+                                active_adapter, "account_id", None
+                            ):
+                                sync_weekly_guard_checkpoint(
+                                    get_session_key(
+                                        active_adapter.name,
+                                        active_adapter.account_id,
+                                    ),
+                                    persist=True,
+                                )
+                    else:
+                        save_session_state()
         else:
+            _clean_settled_flat_polls = 0
+            _off_session_flat_transfer_defer = False
+            with _flat_transfer_hold_lock:
+                _flat_transfer_hold = None
             est_open_sum = sum(
                 float(d.get("open_pnl", 0.0))
                 for d in prev_pos_snapshot.values()
@@ -56300,6 +58551,11 @@ def _stabilize_mid_fill_realized_and_equity(
 
     # Not flat (holding 1 or more open positions)
     flat_desync_streak = 0
+    _flat_desync_t0_mono = 0.0
+    _clean_settled_flat_polls = 0
+    _off_session_flat_transfer_defer = False
+    with _flat_transfer_hold_lock:
+        _flat_transfer_hold = None
     open_pnl = live_open_pnl
     raw_realized_pnl = round((current_eq - start_equity) - open_pnl, 2)
 
@@ -60162,6 +62418,7 @@ def _apply_pending_baseline_revert(
     global _off_session_pending_boundary, _reconstructed_window_peak_eq
     global seg_flat_realized_high_pnl, _pending_seg_flat_high_cand, _pre_rezero_seg_snap
     global _pm_last_fresh, _pending_done_today_push
+    global last_settled_flat_epoch, baseline_anchor_epoch
 
     req_s_key = pending_baseline_revert
     req_done_today = bool(pending_baseline_revert_done_today)
@@ -60418,6 +62675,10 @@ def _apply_pending_baseline_revert(
     current_upside_tier = compute_upside_tier(is_rth(), hwm_profit, config)
     _preseed_crossed_warning_alarms(actual_net, is_rth(), config, hwm_profit)
     _baseline_archive = None
+    _reset_flat_transfer_runtime_state(clear_watermarks=False)
+    now_rev_ep = time.time()
+    baseline_anchor_epoch = now_rev_ep
+    last_settled_flat_epoch = now_rev_ep
     _pre_rezero_seg_snap = {
         "s_key": live_s_key,
         "session_date": today_now,
@@ -61060,6 +63321,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
     global _off_session_pending_boundary
     global _reconciled_through_epoch, _reconciled_order_qty, _off_session_peak_reconstructed
     global _reconstructed_window_peak_eq
+    global last_settled_flat_epoch, baseline_anchor_epoch
     global _last_live_hud_snapshot, _pending_flat_recap
     global _pending_done_today_push, _pending_rth_handover_push
     global _pm_last_fresh, _rth_handover_latched
@@ -61262,7 +63524,12 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         config["active_broker"] = "DEMO"
                     if poll_ad is not None and hasattr(poll_ad, "reset_cash_flow_unwrap"):
                         try:
-                            poll_ad.reset_cash_flow_unwrap()
+                            try:
+                                poll_ad.reset_cash_flow_unwrap(
+                                    preserve_ext_unmatched=False
+                                )
+                            except TypeError:
+                                poll_ad.reset_cash_flow_unwrap()
                         except Exception:
                             pass
                     anchor_cash_flow = (
@@ -61373,7 +63640,11 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     _uncloseable_fractional_syms.clear()
                     _launch_grace_syms.clear()
                     _reconciled_order_qty.clear()
-                    _reconciled_through_epoch = time.time()
+                    _reset_flat_transfer_runtime_state(clear_watermarks=True)
+                    now_mid_ep = time.time()
+                    baseline_anchor_epoch = now_mid_ep
+                    last_settled_flat_epoch = now_mid_ep
+                    _reconciled_through_epoch = now_mid_ep
                     _off_session_peak_reconstructed = False
                     _reconstructed_window_peak_eq = None
                     prev_pos_snapshot = {}
@@ -61813,7 +64084,11 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     _clear_pnl_curve(re_s_key)
                     _launch_grace_syms.clear()
                     _reconciled_order_qty.clear()
-                    _reconciled_through_epoch = time.time()
+                    _reset_flat_transfer_runtime_state(clear_watermarks=True)
+                    now_re_ep = time.time()
+                    baseline_anchor_epoch = now_re_ep
+                    last_settled_flat_epoch = now_re_ep
+                    _reconciled_through_epoch = now_re_ep
                     _off_session_peak_reconstructed = False
                     _reconstructed_window_peak_eq = None
                     prev_pos_snapshot = {}
@@ -62022,6 +64297,21 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         }
                     has_reset_at_open = True
                     first_poll_of_launch = True
+                    _bnd_eq_930 = (
+                        float(last_flat_equity)
+                        if (
+                            is_flat
+                            and last_flat_equity is not None
+                            and float(last_flat_equity) > 0.0
+                            and (
+                                _off_session_flat_transfer_defer
+                                or _has_active_pending_flat_transfer_hold(
+                                    poll_ad, poll_epoch
+                                )
+                            )
+                        )
+                        else current_eq
+                    )
                     t_off_930 = (
                         get_today_unmerged_segments_summary(
                             s_k_930, today_str=today_now
@@ -62030,7 +64320,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         else 0.0
                     )
                     net_at_rth_open = _round_cents(
-                        t_off_930 + (current_eq - start_equity)
+                        t_off_930 + (_bnd_eq_930 - start_equity)
                     )
                     settled_realized_pnl = (
                         round(last_flat_equity - start_equity, 2)
@@ -62084,12 +64374,12 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             s_key=s_k_930,
                             today_str=today_now,
                             start_eq=start_equity,
-                            live_seg_net_pnl=_round_cents(current_eq - start_equity),
+                            live_seg_net_pnl=_round_cents(_bnd_eq_930 - start_equity),
                             live_seg_flat_high=seg_flat_realized_high_pnl,
                         )
                         _apply_rulebook_boundary_lock_state(
                             rth_target=True,
-                            current_eq=current_eq,
+                            current_eq=_bnd_eq_930,
                             wk_snap=wk_930,
                             cfg=config,
                             boundary_label="9:30 AM RTH Transition",
@@ -62155,6 +64445,21 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     has_reset_at_open = True
                     has_reset_at_close = True
                     first_poll_of_launch = True
+                    _bnd_eq_400 = (
+                        float(last_flat_equity)
+                        if (
+                            is_flat
+                            and last_flat_equity is not None
+                            and float(last_flat_equity) > 0.0
+                            and (
+                                _off_session_flat_transfer_defer
+                                or _has_active_pending_flat_transfer_hold(
+                                    poll_ad, poll_epoch
+                                )
+                            )
+                        )
+                        else current_eq
+                    )
                     s_k_400 = get_session_key(poll_ad.name, poll_ad.account_id)
                     t_off_400 = (
                         get_today_unmerged_segments_summary(
@@ -62164,7 +64469,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         else 0.0
                     )
                     net_at_rth_close = _round_cents(
-                        t_off_400 + (current_eq - start_equity)
+                        t_off_400 + (_bnd_eq_400 - start_equity)
                     )
                     settled_realized_pnl = (
                         round(last_flat_equity - start_equity, 2)
@@ -62223,12 +64528,12 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             s_key=s_k_400,
                             today_str=today_now,
                             start_eq=start_equity,
-                            live_seg_net_pnl=_round_cents(current_eq - start_equity),
+                            live_seg_net_pnl=_round_cents(_bnd_eq_400 - start_equity),
                             live_seg_flat_high=seg_flat_realized_high_pnl,
                         )
                         _apply_rulebook_boundary_lock_state(
                             rth_target=False,
-                            current_eq=current_eq,
+                            current_eq=_bnd_eq_400,
                             wk_snap=wk_400,
                             cfg=config,
                             boundary_label=_eh_trans_lbl,
@@ -62301,6 +64606,9 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     and start_equity > 0.0
                     and not _off_session_reconciled
                     and not _is_untouched_fee_drift_candidate(
+                        current_eq, is_flat, adapter_override=poll_ad
+                    )
+                    and not _should_suppress_poll1_raw_preview(
                         current_eq, is_flat, adapter_override=poll_ad
                     )
                     and _poll_still_valid()
@@ -64170,6 +66478,15 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                 _last_live_hud_snapshot["spark_snap"] = spark_snap_arg
                     except Exception:
                         spark_snap_arg = None
+                if (
+                    is_fresh_hud_snap
+                    and not snap_was_cached
+                    and consecutive_api_failures == 0
+                    and not is_demo_mode_active(poll_ad)
+                    and getattr(poll_ad, "_fast_auth_deferred", False)
+                    and poll_broker in ("SCHWAB", "WEBULL")
+                ):
+                    maybe_complete_deferred_fast_auth_async(poll_ad, poll_epoch)
                 if (
                     is_fresh_hud_snap
                     and (time.monotonic() - _loop_started_mono) >= 5.0
@@ -70636,6 +72953,7 @@ def show_preflight_window(
         global _initial_positions_verified, first_poll_of_launch
         global _restored_session_was_flat, _restored_session_saved_epoch
         global _restored_has_open_pos_snapshot, _reconciled_through_epoch
+        global last_settled_flat_epoch, baseline_anchor_epoch, _last_settled_flat_untracked_mv
         global _off_session_reconciled, _launch_fee_drift_checked, _pre_rezero_seg_snap
         global _cold_session_reconstructed, _cold_recon_unlaunched, _cold_recon_ctx_cache
         global _cold_recon_unverified_state, _cold_recon_sync_in_flight
@@ -70917,6 +73235,21 @@ def show_preflight_window(
         _reconciled_order_qty.clear()
         for ok_p, fq_p in (recon.get("preseed_roq") or {}).items():
             _reconciled_order_qty[str(ok_p)] = float(fq_p)
+        _sync_settled_flat_order_qty_from_reconciled(_reconciled_order_qty)
+        if baseline_anchor_epoch <= 0.0:
+            baseline_anchor_epoch = float(snap_ep)
+        if is_fl_now:
+            last_settled_flat_epoch = max(
+                float(last_settled_flat_epoch or 0.0), float(snap_ep)
+            )
+            mv_cr_m = getattr(ad_ref, "_last_untracked_mkt_val", None)
+            if isinstance(mv_cr_m, dict) and a_id in mv_cr_m:
+                try:
+                    _last_settled_flat_untracked_mv = round(
+                        float(mv_cr_m.get(a_id, 0.0) or 0.0), 2
+                    )
+                except Exception:
+                    pass
         _reconciled_through_epoch = float(snap_ep)
         _off_session_reconciled = False
         _launch_fee_drift_checked = False
@@ -72095,29 +74428,55 @@ def show_preflight_window(
             if active_adapter is not None
             else config.get("active_broker", "SCHWAB")
         )
-        badge_hdr_txt = (
-            f"🔒 IN TRADE · {len(raw_pos)} OPEN"
-            if read_only
-            else (
-                f"{b_lbl} · {len(new_today_tags)} NEW TODAY / {len(raw_pos)} OPEN"
-                if new_today_tags
-                else f"{b_lbl} · {len(raw_pos)} OPEN POSITION{'S' if len(raw_pos) != 1 else ''}"
+        only_tr_ro = bool(read_only and is_only_in_trade_locked())
+        open_tr_ro = bool(only_tr_ro and not current_is_flat)
+        comm_only_ro = bool(read_only and not only_tr_ro)
+        if open_tr_ro:
+            badge_hdr_txt = f"🔒 IN TRADE · {len(raw_pos)} OPEN"
+            badge_fg_ro = "#fde68a"
+            badge_bg_ro = "#33220c"
+        elif only_tr_ro:
+            badge_hdr_txt = f"🔒 VERIFYING · {len(raw_pos)} OPEN"
+            badge_fg_ro = "#fde68a"
+            badge_bg_ro = "#33220c"
+        elif comm_only_ro:
+            badge_hdr_txt = f"🔒 COMMITTED · {len(raw_pos)} OPEN"
+            badge_fg_ro = "#bae6fd"
+            badge_bg_ro = "#0f2537"
+        elif new_today_tags:
+            badge_hdr_txt = f"{b_lbl} · {len(new_today_tags)} NEW TODAY / {len(raw_pos)} OPEN"
+            badge_fg_ro = "#fde68a"
+            badge_bg_ro = "#33220c"
+        else:
+            badge_hdr_txt = (
+                f"{b_lbl} · {len(raw_pos)} OPEN POSITION{'S' if len(raw_pos) != 1 else ''}"
             )
-        )
+            badge_fg_ro = "#7dd3fc"
+            badge_bg_ro = "#142334"
         tk.Label(
             hdr_row,
             text=badge_hdr_txt,
             font=("Arial", 8, "bold"),
-            fg="#fde68a" if (read_only or new_today_tags) else "#7dd3fc",
-            bg="#33220c" if (read_only or new_today_tags) else "#142334",
+            fg=badge_fg_ro,
+            bg=badge_bg_ro,
             padx=8,
             pady=3,
         ).pack(side="right", padx=(12, 0))
 
-        if read_only:
+        if open_tr_ro:
             sub_txt = (
                 "An active daytrade is currently open. Position tracking & ignore status are locked in Read-Only mode\n"
                 "so an active daytrade cannot be switched to Ignored mid-trade. Flatten your daytrade to modify."
+            )
+        elif only_tr_ro:
+            sub_txt = (
+                "Verifying live broker positions. Position tracking & ignore status are temporarily in Read-Only mode\n"
+                "until the initial flat check completes."
+            )
+        elif comm_only_ro:
+            sub_txt = (
+                "Rulebook is Committed for Today. Position tracking & ignore status are locked in Read-Only mode\n"
+                "until 00:00 Midnight ET so your committed session scope stays consistent."
             )
         elif new_today_tags:
             sub_txt = (
@@ -72550,11 +74909,20 @@ def show_preflight_window(
         btn_bar.pack(fill="x")
 
         if read_only:
+            if open_tr_ro:
+                ro_foot_txt = "🔒 Position tracking cannot be modified while an active daytrade is open."
+                ro_foot_fg = "#fbbf24"
+            elif only_tr_ro:
+                ro_foot_txt = "🔒 Position tracking unlocks once live flat verification completes."
+                ro_foot_fg = "#fbbf24"
+            else:
+                ro_foot_txt = "🔒 Position tracking is locked until Midnight ET ('Commit Today' active)."
+                ro_foot_fg = "#7dd3fc"
             tk.Label(
                 btn_bar,
-                text="🔒 Position tracking cannot be modified while an active daytrade is open.",
+                text=ro_foot_txt,
                 font=("Arial", 9, "bold"),
-                fg="#fbbf24",
+                fg=ro_foot_fg,
                 bg="#0d1117",
                 anchor="w",
             ).pack(side="left")
@@ -79332,6 +81700,17 @@ def show_preflight_window(
                         str(rk): round(float(rv), 6)
                         for rk, rv in list(_reconciled_order_qty.items())[-500:]
                     }
+                    s_entry["last_settled_flat_epoch"] = round(
+                        float(last_settled_flat_epoch or 0.0), 2
+                    )
+                    s_entry["baseline_anchor_epoch"] = round(
+                        float(baseline_anchor_epoch or 0.0), 2
+                    )
+                    s_entry["last_settled_flat_untracked_mv"] = (
+                        round(float(_last_settled_flat_untracked_mv), 2)
+                        if _last_settled_flat_untracked_mv is not None
+                        else None
+                    )
                     s_entry["pending_reconstructed_window_peak"] = (
                         _serialize_stashed_reconstructed_window_peak(
                             s_key, get_today_str()
@@ -80063,18 +82442,29 @@ def show_preflight_window(
             anchor="w",
         ).pack(side="left")
 
+        only_tr_qf = is_only_in_trade_locked()
+        open_tr_qf = bool(only_tr_qf and not current_is_flat)
+        comm_qf = is_committed_for_today()
+        streak_qf = is_tilt_streak_tamper_locked()
         if is_locked:
-            lock_reason = (
-                "🔒 Locked In Trade"
-                if is_in_trade_tamper_locked()
-                else "🔒 Active Loss Streak"
-            )
+            if open_tr_qf:
+                lock_reason = "🔒 Locked In Trade"
+                lr_fg, lr_bg = "#fbbf24", "#2b2112"
+            elif only_tr_qf:
+                lock_reason = "🔒 Verifying Flat"
+                lr_fg, lr_bg = "#fbbf24", "#2b2112"
+            elif comm_qf:
+                lock_reason = "🔒 Committed Today"
+                lr_fg, lr_bg = "#bae6fd", "#0f2537"
+            else:
+                lock_reason = "🔒 Active Loss Streak"
+                lr_fg, lr_bg = "#fbbf24", "#2b2112"
             tk.Label(
                 hdr,
                 text=lock_reason,
                 font=("Arial", 8, "bold"),
-                fg="#fbbf24",
-                bg="#2b2112",
+                fg=lr_fg,
+                bg=lr_bg,
                 padx=8,
                 pady=2,
             ).pack(side="right")
@@ -80185,9 +82575,24 @@ def show_preflight_window(
         if is_locked:
             ent_m.config(state="disabled")
             ent_w.config(state="disabled")
+            if open_tr_qf:
+                qf_ro_txt = "Read-only while a daytrade is open."
+                qf_ro_fg = "#fbbf24"
+            elif only_tr_qf:
+                qf_ro_txt = "Read-only while verifying live positions."
+                qf_ro_fg = "#fbbf24"
+            elif comm_qf and not streak_qf:
+                qf_ro_txt = "Read-only until Midnight ET ('Commit Today' active)."
+                qf_ro_fg = "#7dd3fc"
+            elif comm_qf and streak_qf:
+                qf_ro_txt = "Read-only while 'Commit Today' and a loss streak are active."
+                qf_ro_fg = "#fbbf24"
+            else:
+                qf_ro_txt = "Read-only while a loss streak is active."
+                qf_ro_fg = "#fbbf24"
             err_lbl.config(
-                text="Read-only while a daytrade is open or a loss streak is active.",
-                fg="#fbbf24",
+                text=qf_ro_txt,
+                fg=qf_ro_fg,
             )
 
         def _on_cancel():
@@ -86472,12 +88877,20 @@ def show_preflight_window(
             if dry_run_lock_active or cooldown_active:
                 return
             if is_in_trade_tamper_locked():
-                messagebox.showwarning(
-                    "In Trade — Dry-Run Disabled",
-                    "Dry-Run OS Lockout is disabled while an active daytrade is open.\n\n"
-                    "Close your trade first so you are 100% flat before testing an OS lockout.",
-                    parent=active_parent,
-                )
+                if is_committed_for_today() and not is_only_in_trade_locked():
+                    messagebox.showwarning(
+                        "Committed Today — Dry-Run Disabled",
+                        "Dry-Run OS Lockout is disabled while 'Commit Today' is active.\n\n"
+                        "Your live session rulebook is locked in until 00:00 Midnight ET.",
+                        parent=active_parent,
+                    )
+                else:
+                    messagebox.showwarning(
+                        "In Trade — Dry-Run Disabled",
+                        "Dry-Run OS Lockout is disabled while an active daytrade is open.\n\n"
+                        "Close your trade first so you are 100% flat before testing an OS lockout.",
+                        parent=active_parent,
+                    )
                 return
             if not _confirm_dry_run_lockout():
                 return
@@ -91447,30 +93860,18 @@ def show_preflight_window(
     )
 
     def _compute_pf_idle_status(now_et_arg):
-        if is_in_trade_tamper_locked():
-            return (
-                "🔒 In Trade: Risk & Rulebook cards (1, 2, 4, 5) are locked. HUD Columns, Logs & Audio remain editable.",
-                "#fbbf24",
-            )
-        if done_for_today:
-            return (
-                "🔒 Session locked in for today — protected until Midnight ET.",
-                "#34d399",
-            )
-        if is_committed_for_today():
-            return (
-                "🔒 Rulebook committed until Midnight ET — rules set, trade your plan.",
-                "#7dd3fc",
-            )
-        if _get_pf_commit_week_state()[1]:
-            return (
-                "🔒 Weekly Loss Limit locked until Monday 12:00 AM ET — trade your plan.",
-                "#7dd3fc",
-            )
-        _sg = format_preflight_session_greeting(now_et_arg, var_broker.get())
-        if config.get("user_defaults"):
-            return (f"{_sg} · Custom defaults loaded ✓", "#8b9bb0")
-        return (f"{_sg} — dial in your stops & launch when ready", "#8b9bb0")
+        _only_tr_now = is_only_in_trade_locked()
+        return resolve_preflight_idle_status(
+            only_in_trade=_only_tr_now,
+            open_daytrade_now=bool(_only_tr_now and not current_is_flat),
+            comm_today=bool(is_committed_for_today()),
+            done_today=bool(done_for_today),
+            comm_week=bool(_get_pf_commit_week_state()[1]),
+            greeting_str=format_preflight_session_greeting(
+                now_et_arg, var_broker.get()
+            ),
+            has_user_defaults=bool(config.get("user_defaults")),
+        )
 
     def _apply_rulebook_aura(halos, bar_cv, title_w, badge_w, is_active):
         h0, outer_w = halos
