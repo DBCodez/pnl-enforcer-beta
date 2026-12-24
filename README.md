@@ -57,11 +57,14 @@ Your API credentials and tokens stay `100%` local on your computer inside `C:\Us
 4. Once `Ready for Use`, click **View Details** on your app and copy your **`Client ID`** and **`Client Secret`**.
 
 ### Option B: If Your Broker is Webull (Webull US)
-1. Go to [https://developer.webull.com/apis/docs/authentication/IndividualApplicationAPI](https://developer.webull.com/apis/docs/authentication/IndividualApplicationAPI) (or log into your Webull web portal -> **Account Management -> OpenAPI Management**).
-2. Apply for a **Retail Trading API Key** (typically approved in 1–2 business days).
-3. Once approved, generate and copy your **`App Key`** and **`App Secret`** in the OpenAPI portal.
-4. *(Note for Live Quotes)*: Webull's OpenAPI uses account position snapshots by default; if you subscribe to Webull OpenAPI real-time quotes (`webullapp.com/quote`), it will also poll live bid/ask quotes during extended-hours liquidations.
-5. *(Note for Webull Canada Users)*: Direct self-serve Retail OpenAPI keys (`App Key` / `App Secret`) are currently only offered by **Webull US** (*Webull Financial LLC*). **Webull Canada** (*Webull Securities (Canada) Limited*) does not currently issue direct individual OpenAPI keys and only supports third-party OAuth aggregators (such as SnapTrade), which are not natively supported out of the box due to aggregator refresh/caching latency.
+1. Go to [webull.com/developer/center](https://www.webull.com/developer/center), switch the top-left environment toggle to **`live`** *(not `paperTrade`)*, and confirm your **API Application** is approved (typically approved in 1–2 business days).
+2. **IP Whitelist:** Leave the IP Whitelist **blank / unrestricted** if you are on a residential or dynamic home ISP (otherwise your changing home IP will trigger `HTTP 403` rejections).
+3. Under **`Access Credentials -> API Keys`**, generate your **`App Key`** and **`App Secret`** with these scopes checked:
+   * **`Trading`** *(Required for PnL Enforcer account monitoring & automated flatten orders)*.
+   * **`Market Data`** *(Optional for PnL Enforcer Extended-Hours live bid/ask snapshots; **Recommended** if you also use linked **PnL Journal** 1m execution charts via `Use PnL Enforcer Credentials`)*.
+4. *(Optional — Free Live Quotes)*: Under **`Overview -> Advanced Quotes -> Market Data`** (`?mode=openApi`), claim the free **`Nasdaq Basic Non-Display`** pass. *(Note: Webull Desktop/Mobile app quotes are separate from OpenAPI entitlements, paid `OPRA`/`TotalView` feeds are unnecessary, and the free `Nasdaq Basic Non-Display` pass renews free annually.)*
+5. Paste your **`App Key`** and **`App Secret`** into Enforcer's **Webull API Setup Wizard** and click **`✓ Verify Connection`** to confirm Live connectivity, Trading scope, and Quote entitlement before saving (approve Mobile App / SMS 2FA on first connect if prompted).
+6. *(Note for Webull Canada Users)*: Direct self-serve Retail OpenAPI keys (`App Key` / `App Secret`) are currently only offered by **Webull US** (*Webull Financial LLC*). **Webull Canada** (*Webull Securities (Canada) Limited*) does not currently issue direct individual OpenAPI keys and only supports third-party OAuth aggregators (such as SnapTrade), which are not natively supported out of the box due to aggregator refresh/caching latency.
 
 ---
 

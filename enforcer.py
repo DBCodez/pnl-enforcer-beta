@@ -5,7 +5,7 @@ Not financial advice; no guarantee of loss prevention; not affiliated with Schwa
 See LICENSE.txt for full terms, limitation of liability, and indemnification.
 """
 
-APP_VERSION = "0.9.114"
+APP_VERSION = "0.9.115"
 
 import os
 import io
@@ -43,6 +43,8 @@ from array import array
 from collections import OrderedDict, deque
 import uuid
 import json
+import types
+import shutil
 import hashlib
 import ctypes
 import itertools
@@ -4980,6 +4982,525 @@ def _sanitize_vw_phrase(val, max_len=120):
         return ""
 
 
+_CRED_STRIP_CHARS = " \t\r\n\v\f\ufeff\u200b\u200c\u200d\u2060\u00a0"
+_CRED_QUOTE_CHARS = "\"'`\u201c\u201d\u2018\u2019"
+
+
+def sanitize_api_credential(raw_val):
+    """Sanitizes a pasted broker API Key / Secret (Schwab or Webull):
+    - Coerces to str (None -> '')
+    - Removes all ASCII control chars (0x00-0x1f, 0x7f, incl. CR/LF/TAB) and
+      BOM/zero-width chars (U+FEFF, U+200B..U+200D, U+2060)
+    - Strips leading/trailing whitespace/NBSP and matching or stray outer
+      ASCII/smart quote & backtick wrappers."""
+    if raw_val is None:
+        return ""
+    s = str(raw_val)
+    s = re.sub(r"[\x00-\x1f\x7f\ufeff\u200b\u200c\u200d\u2060]+", "", s)
+    s = s.strip(_CRED_STRIP_CHARS)
+    while s:
+        nxt = s.strip(_CRED_STRIP_CHARS).strip(_CRED_QUOTE_CHARS).strip(_CRED_STRIP_CHARS)
+        if nxt == s:
+            break
+        s = nxt
+    return s
+
+
+def _webull_app_key_sha12(app_key):
+    """Returns a non-secret 12-char SHA-256 fingerprint of a sanitized Webull
+    App Key so stale conf/token.txt files from a prior key are never reused."""
+    clean = sanitize_api_credential(app_key)
+    if not clean:
+        return ""
+    return hashlib.sha256(clean.encode("utf-8")).hexdigest()[:12]
+
+
+_WB_DTO_META_KEYS = frozenset({
+    "code",
+    "error_code",
+    "message",
+    "msg",
+    "error_msg",
+    "success",
+    "trace_id",
+    "request_id",
+    "timestamp",
+    "pagination_key",
+    "next_pagination_key",
+    "next_page_token",
+})
+_WB_DTO_CONTAINER_KEYS = (
+    "data",
+    "positions",
+    "orders",
+    "accounts",
+    "account_currency_assets",
+)
+
+
+def _extract_webull_business_error(payload):
+    """Inspects a parsed JSON payload from a Webull HTTP 200 response for
+    business-level error DTOs or explicit null container payloads.
+    Returns `(is_err: bool, err_code: str, err_msg: str)`.
+    - Explicit error flags (`success is False`, non-empty `error_code`, or
+      non-success `code`) ALWAYS win even when `data` is None or `{}`.
+    - Empty-account shapes (`[]`, `{}`, `{"code": 0, "data": []}`,
+      `{"code": 200, "data": []}`, `{"data": []}`, `{"positions": []}`,
+      `{"orders": []}`, `{"order_id": "..."}`) all return `(False, "", "")`."""
+    if not isinstance(payload, dict):
+        return False, "", ""
+
+    err_msg = ""
+    for mk in ("message", "msg", "error_msg"):
+        mv = payload.get(mk)
+        if mv is not None and not isinstance(mv, (dict, list, bool)):
+            ms = str(mv).strip()
+            if ms:
+                err_msg = ms
+                break
+
+    ec_raw = payload.get("error_code")
+    if ec_raw is None or isinstance(ec_raw, (dict, list)):
+        norm_error_code = ""
+    elif ec_raw is False:
+        norm_error_code = "BOOL_FALSE"
+    elif ec_raw is True:
+        norm_error_code = "BOOL_TRUE"
+    else:
+        norm_error_code = str(ec_raw).strip()
+
+    code_val = payload.get("code")
+    if code_val is None or isinstance(code_val, (dict, list)):
+        norm_code = ""
+    elif code_val is False:
+        norm_code = "BOOL_FALSE"
+    elif code_val is True:
+        norm_code = "BOOL_TRUE"
+    else:
+        norm_code = str(code_val).strip().upper()
+
+    has_err_flag = (
+        (payload.get("success") is False)
+        or (bool(norm_error_code) and norm_error_code.upper() != "0")
+        or (norm_code != "" and norm_code not in ("0", "200", "OK", "SUCCESS", "BOOL_TRUE"))
+    )
+    if has_err_flag:
+        return True, (norm_error_code or norm_code or "WEBULL_DTO_ERROR"), err_msg
+
+    has_null_container = any(
+        (ck in payload and payload.get(ck) is None)
+        for ck in _WB_DTO_CONTAINER_KEYS
+    )
+    if has_null_container:
+        has_other_valid_key = any(
+            (k not in _WB_DTO_META_KEYS and v is not None)
+            for k, v in payload.items()
+        )
+        if not has_other_valid_key:
+            return True, "EMPTY_NULL_DATA", (err_msg or "null data payload")
+
+    return False, "", ""
+
+
+def _is_wb_http200_order_dto_error(resp):
+    """Checks an HTTP 200/201/202/204 Webull cancel/place response for a
+    business-level JSON error DTO. Returns `(is_err, err_code, err_msg)`.
+    Non-JSON or empty bodies (e.g., HTTP 204 or minimal test stubs) return
+    `(False, "", "")`."""
+    if resp is None:
+        return False, "", ""
+    parsed = None
+    j_fn = getattr(resp, "json", None)
+    if callable(j_fn):
+        try:
+            parsed = j_fn()
+        except Exception:
+            parsed = None
+    if parsed is None:
+        raw_t = str(getattr(resp, "text", "") or "").strip()
+        if raw_t.startswith("{"):
+            try:
+                parsed = json.loads(raw_t)
+            except Exception:
+                parsed = None
+    if isinstance(parsed, dict):
+        return _extract_webull_business_error(parsed)
+    return False, "", ""
+
+
+_WEBULL_DIAG_ALLOWED_CODES = frozenset({
+    "ERROR_INIT_TOKEN",
+    "ERROR_CREATE_TOKEN",
+    "ERROR_CHECK_TOKEN",
+    "ERROR_CHECK_TOKEN_ENABLE",
+    "TOKEN_INVALID",
+    "TOKEN_EXPIRED",
+    "IP_NOT_IN_WHITELIST",
+    "IP_NOT_ALLOWED",
+    "INVALID_IP",
+    "IP_RESTRICTED",
+    "NO_TRADE_PERMISSION",
+    "TRADING_NOT_ALLOWED",
+    "INSUFFICIENT_SCOPE",
+    "PERMISSION_DENIED",
+    "APP_NOT_APPROVED",
+    "MARKET_DATA_NOT_SUBSCRIBED",
+    "SIGN_INVALID",
+    "SIGNATURE_INVALID",
+    "INVALID_SIGNATURE",
+    "SIGN_ERROR",
+    "TIMESTAMP_EXPIRED",
+    "TIMESTAMP_INVALID",
+    "INVALID_APP_KEY",
+    "APP_KEY_INVALID",
+    "UNAUTHORIZED",
+    "FORBIDDEN",
+    "TOO_MANY_REQUESTS",
+    "FREQUENCY_LIMIT",
+    "SDK_UNKNOWN_SERVER_ERROR",
+    "SDK_HTTP_ERROR",
+    "EMPTY_NULL_DATA",
+    "WEBULL_DTO_ERROR",
+    "TIMEOUT",
+    "CONNECTION_ERROR",
+    "HTTP_400",
+    "HTTP_401",
+    "HTTP_403",
+    "HTTP_404",
+    "HTTP_422",
+    "HTTP_429",
+    "HTTP_500",
+    "HTTP_502",
+    "HTTP_503",
+    "HTTP_504",
+    "OK",
+    "OTHER",
+})
+
+
+def _sanitize_webull_diag_code(raw_code, http_status=None):
+    """Maps any raw error code to a strict closed allowlist (or HTTP_<N>/OTHER)
+    so API keys, secrets, tokens, account IDs, balances, paths, and ticker
+    symbols can NEVER appear in sanitized Webull diagnostics."""
+    norm = re.sub(r"[^A-Za-z0-9]+", "_", str(raw_code or "").strip().upper()).strip("_")
+    if norm in _WEBULL_DIAG_ALLOWED_CODES:
+        return norm
+    if norm.startswith("FREQUENCY_LIMIT"):
+        return "FREQUENCY_LIMIT"
+    if norm.startswith("SIGNATURE_"):
+        return "SIGNATURE_INVALID"
+    if norm.startswith("TIMESTAMP_"):
+        return "TIMESTAMP_INVALID"
+    if norm.startswith("APP_KEY_"):
+        return "APP_KEY_INVALID"
+    try:
+        st_i = int(http_status) if http_status is not None else None
+    except Exception:
+        st_i = None
+    if st_i is not None:
+        http_tok = f"HTTP_{st_i}"
+        if http_tok in _WEBULL_DIAG_ALLOWED_CODES:
+            return http_tok
+    return "OTHER"
+
+
+def classify_webull_error(http_status=None, error_code="", body_or_msg="", stage=""):
+    """Structured classifier for Webull OpenAPI errors across closed reasons:
+    'token_rejected' | 'ip_rejected' | 'permission_missing' |
+    'hmac_auth_or_clock_skew' | 'rate_limited_429' | 'http_5xx' |
+    'network_timeout' | 'unknown'.
+    Returns `{reason, http_status, safe_code, user_hint, is_deterministic_startup}`."""
+    st_i = None
+    try:
+        if http_status is not None and str(http_status).strip().isdigit():
+            st_i = int(str(http_status).strip())
+    except Exception:
+        st_i = None
+    raw_ec = str(error_code or "").strip()
+    raw_msg = str(body_or_msg or "").strip()
+    st_l = str(stage or "").strip().lower()
+    comb = f"{raw_ec} {raw_msg}".strip()
+    comb_l = comb.lower()
+    comb_u = comb.upper()
+
+    if st_i is None:
+        m_st = re.search(
+            r"(?:http\s+status|status_code|status|http)\s*[:=]?\s*(40[0-9]|42[29]|50[0-9])(?![a-z0-9])",
+            comb_l,
+        )
+        if m_st:
+            try:
+                st_i = int(m_st.group(1))
+            except Exception:
+                st_i = None
+
+    def _pick_code(candidates, default_code):
+        ec_s = _sanitize_webull_diag_code(raw_ec, http_status=None)
+        if ec_s != "OTHER":
+            return ec_s
+        for cand in candidates:
+            if cand in comb_u:
+                return _sanitize_webull_diag_code(cand, http_status=st_i)
+        return _sanitize_webull_diag_code(default_code, http_status=st_i)
+
+    # 1) Token / 2FA verification errors (distinct from error_check_token_enable
+    # and never masking wrapped HTTP 403/429/5xx statuses from create_token/check_token)
+    is_5xx_st = isinstance(st_i, int) and 500 <= st_i <= 599
+    is_direct_tok_err = bool(
+        re.search(
+            r"(?<![a-z0-9_])(?:error_init_token|token_invalid|token_expired)(?![a-z0-9_])",
+            comb_l,
+        )
+        or "init_token status not verified" in comb_l
+        or "check_token loop" in comb_l
+    )
+    is_wrapped_tok_err = (
+        st_i not in (403, 429)
+        and not is_5xx_st
+        and bool(
+            re.search(
+                r"(?<![a-z0-9_])(?:error_create_token|error_check_token)(?![a-z0-9_])",
+                comb_l,
+            )
+        )
+    )
+    if is_direct_tok_err or is_wrapped_tok_err:
+        sc = _pick_code(
+            ("ERROR_INIT_TOKEN", "ERROR_CREATE_TOKEN", "ERROR_CHECK_TOKEN", "TOKEN_EXPIRED", "TOKEN_INVALID"),
+            "ERROR_INIT_TOKEN",
+        )
+        return {
+            "reason": "token_rejected",
+            "http_status": st_i,
+            "safe_code": sc,
+            "user_hint": (
+                "Webull 2FA / API token verification is pending or expired. "
+                "Approve the prompt in your Webull Mobile App / SMS (or check your token at "
+                "webull.com/developer/center), then retry."
+            ),
+            "is_deterministic_startup": True,
+        }
+
+    # 2) IP whitelist / IP restriction errors (word-bounded so 'ownership '/'membership ' never false-match)
+    is_ip_err = bool(
+        any(
+            k in comb_l
+            for k in (
+                "ip_not_in_whitelist",
+                "ip_not_allowed",
+                "invalid_ip",
+                "ip_restricted",
+                "ip_not",
+                "whitelist",
+            )
+        )
+        or (
+            st_i == 403
+            and bool(
+                re.search(
+                    r"(?<![a-z0-9])ip(?:\s+address|\s*:|\s+not\b|\s+denied|\s+blocked|\s+restricted)",
+                    comb_l,
+                )
+            )
+        )
+    )
+    if is_ip_err:
+        sc = _pick_code(
+            ("IP_NOT_IN_WHITELIST", "IP_NOT_ALLOWED", "INVALID_IP", "IP_RESTRICTED"),
+            "IP_NOT_IN_WHITELIST",
+        )
+        return {
+            "reason": "ip_rejected",
+            "http_status": st_i,
+            "safe_code": sc,
+            "user_hint": (
+                "Webull rejected your IP address (HTTP 403). Open webull.com/developer/center -> "
+                "Access Credentials -> API Keys and leave IP Whitelist blank/unrestricted on home/dynamic ISPs."
+            ),
+            "is_deterministic_startup": True,
+        }
+
+    # 3) Missing trading / market data permission or non-IP HTTP 403
+    is_md_unsub = "market_data_not_subscribed" in comb_l
+    is_perm_err = bool(
+        is_md_unsub
+        or any(
+            k in comb_l
+            for k in (
+                "no_trade_permission",
+                "trading_not_allowed",
+                "insufficient_scope",
+                "permission_denied",
+                "app_not_approved",
+                "no_permission",
+                "forbidden",
+            )
+        )
+        or st_i == 403
+    )
+    if is_perm_err:
+        sc = _pick_code(
+            (
+                "MARKET_DATA_NOT_SUBSCRIBED",
+                "NO_TRADE_PERMISSION",
+                "TRADING_NOT_ALLOWED",
+                "INSUFFICIENT_SCOPE",
+                "PERMISSION_DENIED",
+                "APP_NOT_APPROVED",
+                "FORBIDDEN",
+            ),
+            "MARKET_DATA_NOT_SUBSCRIBED" if is_md_unsub else "PERMISSION_DENIED",
+        )
+        if is_md_unsub or st_l == "market_data":
+            hint = (
+                "Webull Market Data quotes are not enabled (OK for Enforcer; claim free "
+                "'Nasdaq Basic Non-Display' at webull.com/developer/center -> Overview -> "
+                "Advanced Quotes -> Market Data for Extended-Hours quotes & PnL Journal 1m charts)."
+            )
+        else:
+            hint = (
+                "Webull API key lacks required permissions or Live approval (HTTP 403). "
+                "Open webull.com/developer/center, switch the top-left toggle to 'live', and ensure "
+                "'Trading' is checked under Access Credentials -> API Keys."
+            )
+        return {
+            "reason": "permission_missing",
+            "http_status": st_i,
+            "safe_code": sc,
+            "user_hint": hint,
+            "is_deterministic_startup": True,
+        }
+
+    # 4) Rate limit (HTTP 429 or business frequency limit)
+    is_429_err = bool(
+        st_i == 429
+        or any(
+            k in comb_l
+            for k in ("too_many_requests", "too many requests", "frequency_limit", "rate limit")
+        )
+    )
+    if is_429_err:
+        sc = _pick_code(("TOO_MANY_REQUESTS", "FREQUENCY_LIMIT"), "TOO_MANY_REQUESTS")
+        return {
+            "reason": "rate_limited_429",
+            "http_status": st_i,
+            "safe_code": sc,
+            "user_hint": "Webull OpenAPI rate limit reached (HTTP 429). Wait a few seconds and retry.",
+            "is_deterministic_startup": False,
+        }
+
+    # 5) HMAC / App Key / Clock skew / HTTP 401 (never mask wrapped HTTP 5xx on /openapi/config)
+    is_det_hmac = bool(
+        any(
+            k in comb_l
+            for k in (
+                "sign_invalid",
+                "signature_invalid",
+                "invalid_signature",
+                "invalid_app_key",
+                "app_key_invalid",
+                "timestamp_expired",
+                "timestamp_invalid",
+            )
+        )
+        or re.search(
+            r"(?<![a-z0-9])(?:signature_[a-z0-9_]+|timestamp_(?:expired|invalid|skew|error|out_of_range)|app_key_[a-z0-9_]+)(?![a-z0-9])",
+            comb_l,
+        )
+    )
+    is_401_or_hmac = bool(
+        is_det_hmac
+        or st_i == 401
+        or any(k in comb_l for k in ("unauthorized", "invalid credentials"))
+        or (not is_5xx_st and "error_check_token_enable" in comb_l)
+        or re.search(r"(?<![a-z0-9])sign(?:ature|_invalid|_error)?(?![a-z0-9])", comb_l)
+    )
+    if is_401_or_hmac:
+        sc = _pick_code(
+            (
+                "SIGN_INVALID",
+                "SIGNATURE_INVALID",
+                "INVALID_SIGNATURE",
+                "SIGN_ERROR",
+                "TIMESTAMP_EXPIRED",
+                "TIMESTAMP_INVALID",
+                "INVALID_APP_KEY",
+                "APP_KEY_INVALID",
+                "ERROR_CHECK_TOKEN_ENABLE",
+                "UNAUTHORIZED",
+            ),
+            "HTTP_401" if st_i == 401 else "UNAUTHORIZED",
+        )
+        return {
+            "reason": "hmac_auth_or_clock_skew",
+            "http_status": st_i,
+            "safe_code": sc,
+            "user_hint": (
+                "Webull rejected authentication (HTTP 401 / signature). Double-check your App Key & App Secret "
+                "(no extra quotes/spaces), confirm the top-left toggle at webull.com/developer/center is set to "
+                "'live' (not 'paperTrade'), and ensure Windows PC clock auto-sync is enabled."
+            ),
+            "is_deterministic_startup": bool(is_det_hmac),
+        }
+
+    # 6) Server 5xx
+    if (st_i is not None and 500 <= st_i <= 599) or any(
+        k in comb_l
+        for k in (
+            "sdk_unknown_server_error",
+            "unknownservererror",
+            "bad gateway",
+            "service unavailable",
+            "gateway timeout",
+            "internal server error",
+        )
+    ):
+        sc = _pick_code(("SDK_UNKNOWN_SERVER_ERROR",), f"HTTP_{st_i}" if st_i else "SDK_UNKNOWN_SERVER_ERROR")
+        return {
+            "reason": "http_5xx",
+            "http_status": st_i,
+            "safe_code": sc,
+            "user_hint": "Webull OpenAPI returned a temporary 5xx server error. Wait a moment and retry.",
+            "is_deterministic_startup": False,
+        }
+
+    # 7) Network / timeout / DNS / socket
+    if any(
+        k in comb_l
+        for k in (
+            "timed out",
+            "timeout",
+            "connection",
+            "reset",
+            "dns",
+            "getaddrinfo",
+            "sdk.httperror",
+            "socket",
+            "unreachable",
+            "ssl",
+        )
+    ):
+        sc = _pick_code(("TIMEOUT", "SDK_HTTP_ERROR", "CONNECTION_ERROR"), "TIMEOUT" if "time" in comb_l else "CONNECTION_ERROR")
+        return {
+            "reason": "network_timeout",
+            "http_status": st_i,
+            "safe_code": sc,
+            "user_hint": "Network timeout or connection error reaching api.webull.com. Check your internet/firewall and retry.",
+            "is_deterministic_startup": False,
+        }
+
+    return {
+        "reason": "unknown",
+        "http_status": st_i,
+        "safe_code": _sanitize_webull_diag_code(raw_ec, http_status=st_i),
+        "user_hint": (
+            "Webull OpenAPI returned an unexpected response. Verify your 'live' API key permissions at "
+            "webull.com/developer/center and retry."
+        ),
+        "is_deterministic_startup": False,
+    }
+
+
 def sanitize_verbal_warning_fields(src_dict, *, only_present=False):
     """Returns a sanitized dict of flat `vw_*` scalar config fields clamped to
     safe bounds. When `only_present=True`, only keys present in `src_dict` are
@@ -7096,6 +7617,34 @@ def _classify_preview_order_result(
         "no permission to trade",
     )
 
+    order_engine_keywords = (
+        "buying power",
+        "buying_power",
+        "insufficient_funds",
+        "insufficient funds",
+        "cash balance",
+        "margin buying power",
+        "margin requirement",
+        "margin_requirement",
+        "insufficient margin",
+        "margin deficit",
+        "margin call",
+        "day_trade_buying_power",
+        "day trade buying power",
+        "limit range",
+        "price is too far",
+        "price out of",
+        "price_out_of",
+        "out of range",
+        "market hours",
+        "order_validation",
+        "order validation",
+        "settled funds",
+        "minimum order",
+        "insufficient_buying_power",
+        "insufficient buying power",
+    )
+
     if status_int in (200, 201) or str(http_status).upper() == "OK":
         if raw_body.startswith("{"):
             try:
@@ -7108,11 +7657,25 @@ def _classify_preview_order_result(
                         else None
                     ) or parsed_200.get("rejects") or []
                     err_field = parsed_200.get("error") or parsed_200.get("errors") or ""
-                    rej_blob = f"{json.dumps(rejects)} {json.dumps(err_field)}".lower()
+                    wb_dto_err, wb_dto_code, wb_dto_msg = _extract_webull_business_error(parsed_200)
+                    rej_blob = (
+                        f"{wb_dto_code} {wb_dto_msg} "
+                        f"{json.dumps(rejects)} {json.dumps(err_field)}"
+                    ).lower()
                     if any(k in rej_blob for k in blocked_keywords):
                         return (
                             "BLOCKED",
                             f"Broker rejected order preview due to trading permission/scope restriction ({snip}).",
+                        )
+                    if wb_dto_err:
+                        if any(k in rej_blob for k in order_engine_keywords):
+                            return (
+                                "VERIFIED",
+                                f"Order reached broker validation engine ({snip}).",
+                            )
+                        return (
+                            "UNCONFIRMED",
+                            f"Broker returned HTTP 200 error DTO on order preview ({wb_dto_code}: {snip}).",
                         )
             except Exception:
                 pass
@@ -7153,33 +7716,6 @@ def _classify_preview_order_result(
             f"Broker returned HTTP {status_int} on order preview ({snip}).",
         )
 
-    order_engine_keywords = (
-        "buying power",
-        "buying_power",
-        "insufficient_funds",
-        "insufficient funds",
-        "cash balance",
-        "margin buying power",
-        "margin requirement",
-        "margin_requirement",
-        "insufficient margin",
-        "margin deficit",
-        "margin call",
-        "day_trade_buying_power",
-        "day trade buying power",
-        "limit range",
-        "price is too far",
-        "price out of",
-        "price_out_of",
-        "out of range",
-        "market hours",
-        "order_validation",
-        "order validation",
-        "settled funds",
-        "minimum order",
-        "insufficient_buying_power",
-        "insufficient buying power",
-    )
     is_html_err = "<html" in combined or "<!doctype" in combined
     has_broker_err_status = status_int in (400, 422) or (
         status_int is None
@@ -8263,9 +8799,15 @@ def _scrub_log_line(message):
                         if len(cid) > 4:
                             msg = msg.replace(cid, _mask_last4(cid))
                 for secret_k in ("app_key", "app_secret"):
-                    sec_v = str(b_info.get(secret_k) or "").strip()
-                    if len(sec_v) > 4:
-                        msg = msg.replace(sec_v, "[REDACTED]")
+                    raw_sec_v = str(b_info.get(secret_k) or "")
+                    seen_sec_forms = set()
+                    for sec_v in (
+                        raw_sec_v.strip(),
+                        sanitize_api_credential(raw_sec_v),
+                    ):
+                        if len(sec_v) > 4 and sec_v not in seen_sec_forms:
+                            seen_sec_forms.add(sec_v)
+                            msg = msg.replace(sec_v, "[REDACTED]")
         cur_ad_id = str(getattr(active_adapter, "account_id", "") or "").strip()
         if len(cur_ad_id) > 4 and cur_ad_id != DemoBrokerAdapter.DEMO_ACCOUNT_ID:
             msg = msg.replace(cur_ad_id, _mask_last4(cur_ad_id))
@@ -16273,9 +16815,17 @@ def load_config(log_restore=False):
                 ):
                     config["active_broker"] = "SCHWAB"
                 _last_real_broker = str(config.get("active_broker", "SCHWAB")).upper()
+                _cred_sanitized_changed = False
                 for b_name in ("SCHWAB", "WEBULL"):
                     if b_name in saved_brokers and isinstance(saved_brokers[b_name], dict):
                         config["brokers"][b_name].update(saved_brokers[b_name])
+                    if isinstance(config["brokers"].get(b_name), dict):
+                        for ck in ("app_key", "app_secret"):
+                            raw_cv = config["brokers"][b_name].get(ck, "")
+                            san_cv = sanitize_api_credential(raw_cv)
+                            if san_cv != raw_cv:
+                                config["brokers"][b_name][ck] = san_cv
+                                _cred_sanitized_changed = True
                 if isinstance(saved_sessions, dict):
                     config["account_sessions"].update(
                         {
@@ -16473,6 +17023,8 @@ def load_config(log_restore=False):
                     )
                 elif _need_quit_heal_flush:
                     save_config(config)
+                elif _cred_sanitized_changed:
+                    save_config(config)
             except Exception as e:
                 print(f"Could not apply saved config fields: {e}")
         elif not _config_load_corrupt:
@@ -16532,12 +17084,17 @@ def load_config(log_restore=False):
     )
 
 
+_config_save_retry_pending = False
+_last_config_save_warn_mono = 0.0
+
+
 def save_config(
     new_cfg=None,
     _allow_clear_weekly_keys=None,
     _allow_clear_reauth_brokers=None,
 ):
     global config, _config_load_corrupt, _config_loaded_once, _last_real_broker
+    global _config_save_retry_pending, _last_config_save_warn_mono
     vol_to_bake = DEFAULT_ALARM_VOLUME_PCT
     with _config_io_lock:
         if new_cfg is None:
@@ -16631,6 +17188,8 @@ def save_config(
                 prebake_alarm_tones_for_volume(vol_to_bake)
                 return
             _config_loaded_once = True
+        tmp_path = None
+        bak_tmp_path = None
         try:
             disk_cfg = json.loads(json.dumps(config))
             if str(disk_cfg.get("active_broker", "")).upper() == "DEMO":
@@ -16659,8 +17218,10 @@ def save_config(
             cfg_dir = os.path.dirname(os.path.abspath(CONFIG_PATH))
             if cfg_dir:
                 os.makedirs(cfg_dir, exist_ok=True)
-            tmp_path = f"{CONFIG_PATH}.{threading.get_ident()}.tmp"
+            pid_tid = f"{os.getpid()}.{threading.get_ident()}"
+            tmp_path = f"{CONFIG_PATH}.{pid_tid}.tmp"
             bak_path = CONFIG_PATH + ".bak"
+            bak_tmp_path = f"{bak_path}.{pid_tid}.tmp"
             with open(tmp_path, "w", encoding="utf-8") as f:
                 f.write(raw_json)
                 f.flush()
@@ -16668,14 +17229,64 @@ def save_config(
                     os.fsync(f.fileno())
                 except Exception:
                     pass
-            os.replace(tmp_path, CONFIG_PATH)
+            primary_delays = (0.015, 0.03, 0.05, 0.075, 0.10)
+            for p_idx in range(len(primary_delays) + 1):
+                try:
+                    os.replace(tmp_path, CONFIG_PATH)
+                    tmp_path = None
+                    break
+                except PermissionError:
+                    if p_idx < len(primary_delays):
+                        time.sleep(primary_delays[p_idx])
+                    else:
+                        raise
+            _config_save_retry_pending = False
             try:
-                with open(bak_path, "w", encoding="utf-8") as bf:
+                with open(bak_tmp_path, "w", encoding="utf-8") as bf:
                     bf.write(raw_json)
+                    bf.flush()
+                    try:
+                        os.fsync(bf.fileno())
+                    except Exception:
+                        pass
+                bak_delays = (0.015, 0.03, 0.05)
+                for b_idx in range(len(bak_delays) + 1):
+                    try:
+                        os.replace(bak_tmp_path, bak_path)
+                        bak_tmp_path = None
+                        break
+                    except PermissionError:
+                        if b_idx < len(bak_delays):
+                            time.sleep(bak_delays[b_idx])
+                        else:
+                            raise
             except Exception:
                 pass
+            finally:
+                if bak_tmp_path and os.path.exists(bak_tmp_path):
+                    try:
+                        os.remove(bak_tmp_path)
+                    except Exception:
+                        pass
         except Exception as e:
-            print(f"Error saving config file: {e}")
+            _config_save_retry_pending = True
+            now_sw_m = time.monotonic()
+            if (now_sw_m - float(_last_config_save_warn_mono or 0.0)) >= 15.0:
+                _last_config_save_warn_mono = now_sw_m
+                try:
+                    log_event(
+                        "WARN",
+                        f"Could not save enforcer_config.json ({type(e).__name__}: {e}) — "
+                        f"marked dirty for automatic retry.",
+                    )
+                except Exception:
+                    pass
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
     prebake_alarm_tones_for_volume(vol_to_bake)
 
 
@@ -16942,6 +17553,7 @@ def save_session_state(
                 cf_unwrap_flushed = False
         changed = (
             force_epoch_stamp
+            or _config_save_retry_pending
             or cf_unwrap_flushed
             or old_cmp != new_cmp
             or config.get("session_date") != today_str
@@ -20279,8 +20891,8 @@ class SchwabAdapter:
     name = "SCHWAB"
 
     def __init__(self, app_key, app_secret):
-        self.app_key = app_key.strip()
-        self.app_secret = app_secret.strip()
+        self.app_key = sanitize_api_credential(app_key)
+        self.app_secret = sanitize_api_credential(app_secret)
         self.client = None
         self.account_id = None
         self.accounts = []
@@ -25561,6 +26173,876 @@ class SchwabAdapter:
 
 WEBULL_POS_MIN_INTERVAL_SEC = 2.05
 
+_webull_token_init_lock = threading.RLock()
+_last_wb_tok_save_warn_mono = 0.0
+
+_WEBULL_DIAG_LOCK = threading.Lock()
+_WEBULL_DIAG_ALLOWED_STAGES = frozenset({
+    "init_token",
+    "connect",
+    "reconnect",
+    "acct_list",
+    "positions",
+    "balance",
+    "open_orders",
+    "order_history",
+    "order_detail",
+    "cancel_order",
+    "place_order",
+    "preview_order",
+    "market_data",
+    "wizard_verify",
+    "other",
+})
+_WEBULL_DIAG_ALLOWED_REASONS = frozenset({
+    "token_rejected",
+    "ip_rejected",
+    "permission_missing",
+    "hmac_auth_or_clock_skew",
+    "rate_limited_429",
+    "http_5xx",
+    "network_timeout",
+    "dto_error",
+    "unknown",
+})
+_WEBULL_DIAG_STATE = {
+    "counters": {
+        "polls_ok": 0,
+        "polls_err": 0,
+        "auth_401": 0,
+        "perm_403": 0,
+        "rate_429": 0,
+        "http_5xx": 0,
+        "net_err": 0,
+        "dto_err": 0,
+        "reconnects": 0,
+        "disk_token_adoptions": 0,
+    },
+    "events": deque(maxlen=25),
+}
+
+
+def reset_webull_diagnostics():
+    """Resets in-memory Webull OpenAPI diagnostic counters and recent events."""
+    with _WEBULL_DIAG_LOCK:
+        for ck in list(_WEBULL_DIAG_STATE["counters"].keys()):
+            _WEBULL_DIAG_STATE["counters"][ck] = 0
+        _WEBULL_DIAG_STATE["events"].clear()
+
+
+def _get_webull_token_file_meta_state(tok_dir=None):
+    """Returns a closed-enum metadata-only status for conf/token.txt
+    ('absent' | 'disabled_2fa' | 'normal_valid' | 'normal_expired' |
+    'pending' | 'invalid') reading ONLY lines 2-3 (expires, status) and
+    never storing or exposing line 1 token characters."""
+    try:
+        t_dir = tok_dir or WEBULL_TOKEN_DIR
+        t_file = os.path.join(t_dir, "token.txt")
+        if not os.path.isfile(t_file):
+            is_default_tok_dir = (
+                tok_dir is None
+                or os.path.normcase(os.path.abspath(t_dir))
+                == os.path.normcase(os.path.abspath(WEBULL_TOKEN_DIR))
+            )
+            if (
+                is_default_tok_dir
+                and active_adapter is not None
+                and str(getattr(active_adapter, "name", "") or "").upper() == "WEBULL"
+                and bool(getattr(active_adapter, "_token_check_disabled", False))
+            ):
+                return "disabled_2fa"
+            return "absent"
+        with open(t_file, "r", encoding="utf-8", errors="replace") as tf:
+            tf.readline()  # discard line 1 (token secret) immediately
+            exp_raw = tf.readline().strip()
+            status = tf.readline().strip().upper()
+        if status == "PENDING":
+            return "pending"
+        if status != "NORMAL":
+            return "invalid"
+        if not exp_raw:
+            return "invalid"
+        try:
+            exp_val = float(exp_raw)
+        except Exception:
+            return "invalid"
+        if exp_val <= 0.0:
+            return "invalid"
+        now_t = time.time()
+        if exp_val > 1e12:
+            return "normal_valid" if (exp_val / 1000.0) > now_t else "normal_expired"
+        if exp_val > 1e9:
+            return "normal_valid" if exp_val > now_t else "normal_expired"
+        mtime = os.path.getmtime(t_file)
+        return "normal_valid" if (mtime + exp_val) > now_t else "normal_expired"
+    except Exception:
+        return "invalid"
+
+
+def _record_webull_diag_event(
+    stage="other",
+    http_status=None,
+    error_code="",
+    reason="",
+    exc=None,
+    ok_poll=False,
+    reconnect=False,
+    reconnect_ok=False,
+    disk_adopt=False,
+    token_state=None,
+):
+    """Thread-safe session tracker for sanitized Webull OpenAPI diagnostics.
+    Zero disk I/O on healthy polls and counter-only updates; closed-enum fields
+    and allowlisted codes only so secrets, tokens, account IDs, balances, paths,
+    and tickers can never enter `_WEBULL_DIAG_STATE`."""
+    try:
+        if ok_poll:
+            with _WEBULL_DIAG_LOCK:
+                _WEBULL_DIAG_STATE["counters"]["polls_ok"] += 1
+            return
+        if reconnect_ok:
+            with _WEBULL_DIAG_LOCK:
+                _WEBULL_DIAG_STATE["counters"]["reconnects"] += 1
+            return
+        if disk_adopt:
+            with _WEBULL_DIAG_LOCK:
+                _WEBULL_DIAG_STATE["counters"]["disk_token_adoptions"] += 1
+            return
+
+        st_norm = str(stage or "other").strip().lower()
+        if st_norm not in _WEBULL_DIAG_ALLOWED_STAGES:
+            st_norm = "other"
+
+        st_code = http_status
+        ec_raw = str(error_code or "").strip()
+        msg_raw = ""
+        if exc is not None:
+            if st_code is None:
+                st_fn = getattr(exc, "get_http_status", None)
+                st_code = st_fn() if callable(st_fn) else getattr(exc, "http_status", None)
+            if not ec_raw:
+                ec_raw = str(getattr(exc, "error_code", "") or "").strip()
+            msg_raw = str(exc or "")
+
+        cls_info = classify_webull_error(
+            http_status=st_code,
+            error_code=ec_raw,
+            body_or_msg=msg_raw,
+            stage=st_norm,
+        )
+        final_reason = str(reason or cls_info.get("reason") or "unknown").strip().lower()
+        if final_reason not in _WEBULL_DIAG_ALLOWED_REASONS:
+            final_reason = "unknown"
+        final_http = cls_info.get("http_status")
+        ec_allow = _sanitize_webull_diag_code(ec_raw, http_status=None)
+        pref_code = (
+            ec_allow
+            if ec_allow != "OTHER"
+            else (cls_info.get("safe_code") or ec_raw)
+        )
+        final_code = _sanitize_webull_diag_code(pref_code, http_status=final_http)
+        if token_state in (
+            "absent",
+            "disabled_2fa",
+            "normal_valid",
+            "normal_expired",
+            "pending",
+            "invalid",
+        ):
+            tok_st = token_state
+        else:
+            tok_st = _get_webull_token_file_meta_state()
+
+        try:
+            ts_et = get_eastern_now().strftime("%H:%M:%S")
+        except Exception:
+            ts_et = datetime.now().strftime("%H:%M:%S")
+
+        ev_entry = {
+            "ts_et": ts_et,
+            "stage": st_norm,
+            "http_status": int(final_http) if isinstance(final_http, int) else 0,
+            "error_code": final_code,
+            "reason": final_reason,
+            "token_state": tok_st,
+        }
+        with _WEBULL_DIAG_LOCK:
+            c = _WEBULL_DIAG_STATE["counters"]
+            if reconnect:
+                c["reconnects"] += 1
+            if st_norm in ("positions", "balance"):
+                c["polls_err"] += 1
+            if final_http == 401 or final_reason == "hmac_auth_or_clock_skew":
+                c["auth_401"] += 1
+            elif final_http == 403 or final_reason in ("ip_rejected", "permission_missing"):
+                c["perm_403"] += 1
+            elif final_http == 429 or final_reason == "rate_limited_429":
+                c["rate_429"] += 1
+            elif (isinstance(final_http, int) and 500 <= final_http <= 599) or final_reason == "http_5xx":
+                c["http_5xx"] += 1
+            elif final_reason == "network_timeout":
+                c["net_err"] += 1
+            if final_reason == "dto_error" or final_code in ("EMPTY_NULL_DATA", "WEBULL_DTO_ERROR"):
+                c["dto_err"] += 1
+            _WEBULL_DIAG_STATE["events"].append(ev_entry)
+    except Exception:
+        pass
+
+
+def get_webull_diagnostics_snapshot(tok_dir=None):
+    """Returns a JSON-serializable, strictly secret/ticker/balance-free snapshot
+    of session Webull OpenAPI diagnostics."""
+    tok_meta = _get_webull_token_file_meta_state(tok_dir=tok_dir)
+    with _WEBULL_DIAG_LOCK:
+        counters_cp = dict(_WEBULL_DIAG_STATE["counters"])
+        events_cp = [dict(ev) for ev in _WEBULL_DIAG_STATE["events"]]
+    return {
+        "token_state": tok_meta,
+        "counters": counters_cp,
+        "recent_events": events_cp,
+    }
+
+
+def format_webull_diagnostics_trailer(active_broker=None, tok_dir=None):
+    """Formats the sanitized key=value Webull diagnostics trailer for today's
+    bug report / manual Safe Log export & preview ONLY (never prior-day archive
+    files). Contains zero '[HH:MM:SS.mmm] [CAT]', '===', '$', '...XXXX', or
+    'Account'/'Cash'/'Equity' substrings so backfill parsers & balance redactors
+    ignore it 100%."""
+    b_up = str(active_broker or "").strip().upper()
+    snap = get_webull_diagnostics_snapshot(tok_dir=tok_dir)
+    counters = snap.get("counters") or {}
+    events = snap.get("recent_events") or []
+    has_wb_activity = any(int(v or 0) > 0 for v in counters.values()) or bool(events)
+    if b_up != "WEBULL" and not has_wb_activity:
+        return ""
+    cnt_parts = ",".join(f"{k}:{int(counters.get(k, 0) or 0)}" for k in (
+        "polls_ok",
+        "polls_err",
+        "auth_401",
+        "perm_403",
+        "rate_429",
+        "http_5xx",
+        "net_err",
+        "dto_err",
+        "reconnects",
+        "disk_token_adoptions",
+    ))
+    lines = [
+        "",
+        "--- WEBULL OPENAPI DIAGNOSTICS (SANITIZED) ---",
+        f"wb_diag_token_state={snap.get('token_state', 'absent')}",
+        f"wb_diag_counters={cnt_parts}",
+    ]
+    for idx, ev in enumerate(events, 1):
+        lines.append(
+            f"wb_diag_event_{idx}="
+            f"ts_et:{ev.get('ts_et', '00:00:00')},"
+            f"stage:{ev.get('stage', 'other')},"
+            f"http_status:{int(ev.get('http_status', 0) or 0)},"
+            f"error_code:{ev.get('error_code', 'OTHER')},"
+            f"reason:{ev.get('reason', 'unknown')},"
+            f"token_state:{ev.get('token_state', 'absent')}"
+        )
+    lines.append("--- END WEBULL OPENAPI DIAGNOSTICS ---")
+    return "\n".join(lines) + "\n"
+
+
+def _unlink_webull_token_file_safe(tok_dir=None):
+    """Safely unlinks conf/token.txt with short Windows PermissionError retries."""
+    t_dir = tok_dir or WEBULL_TOKEN_DIR
+    tok_path = os.path.join(t_dir, "token.txt")
+    if not os.path.isfile(tok_path):
+        return True
+    delays = (0.015, 0.03)
+    for idx in range(len(delays) + 1):
+        try:
+            os.remove(tok_path)
+            return True
+        except FileNotFoundError:
+            return True
+        except PermissionError:
+            if idx < len(delays):
+                time.sleep(delays[idx])
+            else:
+                return False
+        except Exception:
+            return False
+    return False
+
+
+def _install_atomic_webull_token_writer():
+    """Idempotently wraps Webull SDK's TokenManager.save_token_to_local with an
+    makedirs-safe atomic write+fsync+os.replace writer (with PermissionError
+    retry and fail-open fallback) so concurrent Enforcer/PnL Journal reads
+    never observe a half-written token.txt and transient locks never abort
+    live init_token()."""
+    with _webull_token_init_lock:
+        try:
+            from webull.core.http.initializer.token.token_manager import TokenManager
+        except Exception:
+            return False
+        if getattr(TokenManager, "_enforcer_atomic_save_wrapped", False):
+            return True
+        orig_save = getattr(TokenManager, "save_token_to_local", None)
+        if not callable(orig_save):
+            return False
+
+        def _atomic_save_token_to_local(self, server_access_token):
+            global _last_wb_tok_save_warn_mono
+            if not isinstance(server_access_token, dict):
+                return orig_save(self, server_access_token)
+            tok_str = str(server_access_token.get("token") or "")
+            exp_str = str(server_access_token.get("expires"))
+            st_str = str(server_access_token.get("status"))
+            payload = f"{tok_str}\n{exp_str}\n{st_str}\n"
+            tmp_p = None
+            try:
+                tok_path = os.path.abspath(os.fspath(self.token_file_path))
+                tok_dir = os.path.dirname(tok_path)
+                if tok_dir:
+                    os.makedirs(tok_dir, exist_ok=True)
+                tmp_p = f"{tok_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+                with open(tmp_p, "w", encoding="utf-8") as tf:
+                    tf.write(payload)
+                    tf.flush()
+                    try:
+                        os.fsync(tf.fileno())
+                    except Exception:
+                        pass
+                rep_delays = (0.015, 0.03, 0.06, 0.10)
+                for r_idx in range(len(rep_delays) + 1):
+                    try:
+                        os.replace(tmp_p, tok_path)
+                        tmp_p = None
+                        return None
+                    except PermissionError:
+                        if r_idx < len(rep_delays):
+                            time.sleep(rep_delays[r_idx])
+                        else:
+                            raise
+            except Exception as atomic_e:
+                if tmp_p and os.path.exists(tmp_p):
+                    try:
+                        os.remove(tmp_p)
+                    except Exception:
+                        pass
+                try:
+                    return orig_save(self, server_access_token)
+                except Exception as fallback_e:
+                    now_m = time.monotonic()
+                    if (now_m - float(_last_wb_tok_save_warn_mono or 0.0)) >= 30.0:
+                        _last_wb_tok_save_warn_mono = now_m
+                        try:
+                            log_event(
+                                "WARN",
+                                f"Webull local token.txt save failed "
+                                f"(atomic={type(atomic_e).__name__}, "
+                                f"fallback={type(fallback_e).__name__}) — "
+                                f"continuing fail-open with in-memory token.",
+                            )
+                        except Exception:
+                            pass
+                    return None
+
+        TokenManager._enforcer_orig_save_token_to_local = orig_save
+        TokenManager.save_token_to_local = _atomic_save_token_to_local
+        TokenManager._enforcer_atomic_save_wrapped = True
+        return True
+
+
+def _build_webull_data_client_shim(api_client):
+    """Returns a DataClient-compatible shim exposing `.market_data` via
+    MarketData(api_client) without running DataClient.__init__'s duplicate
+    ClientInitializer handshake."""
+    if api_client is None:
+        return None
+    try:
+        from webull.data.quotes.market_data import MarketData
+
+        return types.SimpleNamespace(market_data=MarketData(api_client))
+    except ImportError:
+        return None
+    except Exception:
+        return None
+
+
+def _build_webull_trade_client_no_handshake(api_client):
+    """Allocates a Webull TradeClient with all 8 exact SDK sub-client
+    attributes without invoking ClientInitializer, strictly for fast-startup
+    when a key-fingerprint-verified NORMAL conf/token.txt is adopted."""
+    import webull.trade.trade_client as _wb_tc_mod
+    from webull.trade.trade.account_info import Account
+    from webull.trade.trade.activity import Activity
+    from webull.trade.trade.order_operation import OrderOperation
+    from webull.trade.trade.trade_calendar import TradeCalendar
+    from webull.trade.trade.trade_instrument import TradeInstrument
+    from webull.trade.trade.v2.account_info_v2 import AccountV2
+    from webull.trade.trade.v2.order_operation_v2 import OrderOperationV2
+    from webull.trade.trade.v3.order_operation_v3 import OrderOperationV3
+
+    tc_cls = _wb_tc_mod.TradeClient
+    tc = tc_cls.__new__(tc_cls)
+    tc.account = Account(api_client)
+    tc.account_v2 = AccountV2(api_client)
+    tc.order = OrderOperation(api_client)
+    tc.order_v2 = OrderOperationV2(api_client)
+    tc.order_v3 = OrderOperationV3(api_client)
+    tc.activity = Activity(api_client)
+    tc.trade_instrument = TradeInstrument(api_client)
+    tc.trade_calendar = TradeCalendar(api_client)
+    return tc
+
+
+def _has_recognized_webull_balance_key(b_data):
+    """Returns True if `b_data` contains at least one recognized numeric
+    net-liquidation or cash balance key (top-level or inside
+    `account_currency_assets`), preventing unrecognized HTTP 200 dicts from
+    silently resolving as $0.00 equity."""
+    if not isinstance(b_data, dict):
+        return False
+    rec_keys = (
+        "total_net_liquidation_value",
+        "net_liquidation_value",
+        "total_net_liquidation",
+        "net_liquidation",
+        "total_asset",
+        "total_value",
+        "account_value",
+        "total_cash_balance",
+        "cash_balance",
+        "total_cash",
+        "settled_cash",
+    )
+
+    def _dict_has_num(d):
+        if not isinstance(d, dict):
+            return False
+        for rk in rec_keys:
+            if _parse_explicit_finite_float(d.get(rk)) is not None:
+                return True
+        return False
+
+    if _dict_has_num(b_data):
+        return True
+    assets = b_data.get("account_currency_assets")
+    if isinstance(assets, list):
+        for item in assets:
+            if _dict_has_num(item):
+                return True
+    return False
+
+
+def _promote_or_cleanup_webull_probe_dir(
+    probe_dir, promote_to_live=False, target_tok_dir=None
+):
+    """Atomically promotes a verified `.wb_probe_conf_<pid>/token.txt` to
+    `WEBULL_TOKEN_DIR/token.txt` (when `promote_to_live=True`) and always
+    cleans up the isolated probe directory afterward."""
+    promoted = False
+    if not probe_dir:
+        return False
+    try:
+        src_tok = os.path.join(probe_dir, "token.txt")
+        if promote_to_live and os.path.isfile(src_tok):
+            if _validate_webull_token_file(src_tok):
+                dst_dir = target_tok_dir or WEBULL_TOKEN_DIR
+                os.makedirs(dst_dir, exist_ok=True)
+                dst_tok = os.path.join(dst_dir, "token.txt")
+                tmp_p = f"{dst_tok}.{os.getpid()}.{threading.get_ident()}.tmp"
+                try:
+                    with open(src_tok, "r", encoding="utf-8") as sf:
+                        raw_tok_body = sf.read()
+                    with open(tmp_p, "w", encoding="utf-8") as df:
+                        df.write(raw_tok_body)
+                        df.flush()
+                        try:
+                            os.fsync(df.fileno())
+                        except Exception:
+                            pass
+                    delays = (0.015, 0.03, 0.06, 0.10)
+                    for idx in range(len(delays) + 1):
+                        try:
+                            os.replace(tmp_p, dst_tok)
+                            tmp_p = None
+                            promoted = True
+                            break
+                        except PermissionError:
+                            if idx < len(delays):
+                                time.sleep(delays[idx])
+                            else:
+                                raise
+                finally:
+                    if tmp_p and os.path.exists(tmp_p):
+                        try:
+                            os.remove(tmp_p)
+                        except Exception:
+                            pass
+    except Exception:
+        promoted = False
+    finally:
+        try:
+            if os.path.isdir(probe_dir):
+                shutil.rmtree(probe_dir, ignore_errors=True)
+        except Exception:
+            pass
+    return promoted
+
+
+def _run_webull_wizard_verify_probe(
+    raw_key, raw_secret, live_adapter=None, cfg=None
+):
+    """Runs a 3-part non-destructive Webull verification probe for the API Setup
+    Wizard: (1) AccountV2.get_account_list(), (2) OrderOperationV3.preview_order
+    (1-share DAY Limit BUY SPY @ $1.00, without mutating live_adapter._trade_perm_cache),
+    and (3) MarketData.get_snapshot(['AAPL'], 'US_STOCK', extend_hour_required=False).
+    Reuses live/disk NORMAL token with 0 create_token calls when the key matches;
+    otherwise isolates token handshake to `.wb_probe_conf_<pid>`."""
+    k = sanitize_api_credential(raw_key)
+    s = sanitize_api_credential(raw_secret)
+    if not k or not s:
+        return {
+            "ok": False,
+            "reason": "unknown",
+            "status_text": "✗ Please paste both your Webull App Key and App Secret first.",
+            "status_color": "#f87171",
+            "probe_dir": None,
+            "verified_key": "",
+            "verified_secret": "",
+            "used_cached_token": False,
+        }
+    cur_sha12 = _webull_app_key_sha12(k)
+    cfg_ref = cfg if isinstance(cfg, dict) else config
+    wb_cfg = (cfg_ref.get("brokers") or {}).get("WEBULL") or {}
+    saved_k = sanitize_api_credential(wb_cfg.get("app_key", ""))
+    stored_sha12 = str(wb_cfg.get("token_key_sha12") or "").strip()
+    is_live_wb = bool(
+        live_adapter is not None
+        and str(getattr(live_adapter, "name", "") or "").upper() == "WEBULL"
+    )
+    live_k = (
+        sanitize_api_credential(getattr(live_adapter, "app_key", ""))
+        if is_live_wb
+        else ""
+    )
+
+    reusable_tok = None
+    reuse_no_2fa = False
+    if is_live_wb and k == live_k:
+        if bool(getattr(live_adapter, "_token_check_disabled", False)):
+            reuse_no_2fa = True
+        else:
+            live_api = getattr(live_adapter, "api_client", None)
+            get_tok_fn = getattr(live_api, "get_token", None) if live_api is not None else None
+            if callable(get_tok_fn):
+                try:
+                    t_mem = get_tok_fn()
+                    if t_mem:
+                        reusable_tok = t_mem
+                except Exception:
+                    pass
+    if not reusable_tok and not reuse_no_2fa and k == saved_k and cur_sha12 and stored_sha12 == cur_sha12:
+        reusable_tok = _validate_webull_token_file(
+            os.path.join(WEBULL_TOKEN_DIR, "token.txt")
+        )
+
+    used_probe_dir = None
+    try:
+        _silence_webull_sdk_loggers()
+        import webull.core.client as _wb_core_cli
+        import webull.trade.trade_client as _wb_tc_mod
+        import webull.trade.trade.v2.account_info_v2 as _wb_av2_mod
+        import webull.trade.trade.v3.order_operation_v3 as _wb_ov3_mod
+        import webull.data.quotes.market_data as _wb_md_mod
+
+        if reusable_tok or reuse_no_2fa:
+            try:
+                probe_api = _wb_core_cli.ApiClient(
+                    k,
+                    s,
+                    "us",
+                    connect_timeout=WEBULL_CONNECT_TIMEOUT_SEC,
+                    timeout=WEBULL_READ_TIMEOUT_SEC,
+                )
+            except TypeError:
+                probe_api = _wb_core_cli.ApiClient(k, s, "us")
+                probe_api._connect_timeout = WEBULL_CONNECT_TIMEOUT_SEC
+                probe_api._read_timeout = WEBULL_READ_TIMEOUT_SEC
+            probe_api._stream_logger_set = True
+            probe_api._file_logger_set = True
+            probe_api.add_endpoint("us", "api.webull.com")
+            if reusable_tok and hasattr(probe_api, "set_token"):
+                probe_api.set_token(reusable_tok)
+            acct_cli = _wb_av2_mod.AccountV2(probe_api)
+            ord_cli = _wb_ov3_mod.OrderOperationV3(probe_api)
+            md_cli = _wb_md_mod.MarketData(probe_api)
+        else:
+            _install_atomic_webull_token_writer()
+            probe_dir = os.path.join(
+                ENFORCER_DATA_DIR,
+                f".wb_probe_conf_{os.getpid()}_{uuid.uuid4().hex[:8]}",
+            )
+            used_probe_dir = probe_dir
+            os.makedirs(probe_dir, exist_ok=True)
+            _unlink_webull_token_file_safe(probe_dir)
+            try:
+                probe_api = _wb_core_cli.ApiClient(
+                    k,
+                    s,
+                    "us",
+                    connect_timeout=WEBULL_CONNECT_TIMEOUT_SEC,
+                    timeout=WEBULL_READ_TIMEOUT_SEC,
+                    token_check_duration_seconds=12,
+                    token_check_interval_seconds=2,
+                )
+            except TypeError:
+                try:
+                    probe_api = _wb_core_cli.ApiClient(
+                        k,
+                        s,
+                        "us",
+                        connect_timeout=WEBULL_CONNECT_TIMEOUT_SEC,
+                        timeout=WEBULL_READ_TIMEOUT_SEC,
+                    )
+                except TypeError:
+                    probe_api = _wb_core_cli.ApiClient(k, s, "us")
+                    probe_api._connect_timeout = WEBULL_CONNECT_TIMEOUT_SEC
+                    probe_api._read_timeout = WEBULL_READ_TIMEOUT_SEC
+                probe_api._token_check_duration_seconds = 12
+                probe_api._token_check_interval_seconds = 2
+            probe_api._stream_logger_set = True
+            probe_api._file_logger_set = True
+            if hasattr(probe_api, "set_token_dir"):
+                probe_api.set_token_dir(probe_dir)
+            probe_api.add_endpoint("us", "api.webull.com")
+            probe_tc = _wb_tc_mod.TradeClient(probe_api)
+            acct_cli = getattr(probe_tc, "account_v2", None) or _wb_av2_mod.AccountV2(probe_api)
+            ord_cli = getattr(probe_tc, "order_v3", None) or _wb_ov3_mod.OrderOperationV3(probe_api)
+            md_cli = _wb_md_mod.MarketData(probe_api)
+        _silence_webull_sdk_loggers()
+
+        # 1) Accounts probe
+        acct_res = acct_cli.get_account_list()
+        acct_code = c_resp_code(acct_res)
+        if acct_code != 200:
+            acct_txt = str(getattr(acct_res, "text", "") or "")
+            cls_a = classify_webull_error(
+                http_status=acct_code, body_or_msg=acct_txt, stage="wizard_verify"
+            )
+            _record_webull_diag_event(
+                stage="wizard_verify",
+                http_status=acct_code,
+                error_code=cls_a["safe_code"],
+                reason=cls_a["reason"],
+            )
+            _promote_or_cleanup_webull_probe_dir(used_probe_dir, promote_to_live=False)
+            return {
+                "ok": False,
+                "reason": cls_a["reason"],
+                "status_text": f"✗ {cls_a['user_hint']}",
+                "status_color": "#f87171",
+                "probe_dir": None,
+                "verified_key": "",
+                "verified_secret": "",
+                "used_cached_token": bool(reusable_tok or reuse_no_2fa),
+            }
+        acct_payload = acct_res.json()
+        a_dto_err, a_dto_code, a_dto_msg = _extract_webull_business_error(acct_payload)
+        raw_accts = (
+            acct_payload
+            if isinstance(acct_payload, list)
+            else acct_payload.get("data", acct_payload.get("accounts", []))
+            if isinstance(acct_payload, dict)
+            else None
+        )
+        if a_dto_err or not isinstance(raw_accts, list):
+            cls_ad = classify_webull_error(
+                http_status=200,
+                error_code=a_dto_code or "EMPTY_NULL_DATA",
+                body_or_msg=a_dto_msg,
+                stage="wizard_verify",
+            )
+            _record_webull_diag_event(
+                stage="wizard_verify",
+                http_status=200,
+                error_code=a_dto_code or "EMPTY_NULL_DATA",
+                reason=cls_ad["reason"] if cls_ad["reason"] != "unknown" else "dto_error",
+            )
+            _promote_or_cleanup_webull_probe_dir(used_probe_dir, promote_to_live=False)
+            return {
+                "ok": False,
+                "reason": cls_ad["reason"],
+                "status_text": f"✗ {cls_ad['user_hint']}",
+                "status_color": "#f87171",
+                "probe_dir": None,
+                "verified_key": "",
+                "verified_secret": "",
+                "used_cached_token": bool(reusable_tok or reuse_no_2fa),
+            }
+        acct_ids = []
+        for item in raw_accts:
+            if isinstance(item, dict):
+                aid = str(
+                    item.get("account_id")
+                    or item.get("sec_account_id")
+                    or item.get("id")
+                    or ""
+                ).strip()
+                if aid:
+                    acct_ids.append(aid)
+        if not acct_ids:
+            _promote_or_cleanup_webull_probe_dir(used_probe_dir, promote_to_live=False)
+            return {
+                "ok": False,
+                "reason": "permission_missing",
+                "status_text": (
+                    "✗ Connected, but 0 Webull live accounts returned — confirm the portal "
+                    "toggle is set to 'live' (not 'paperTrade')."
+                ),
+                "status_color": "#f87171",
+                "probe_dir": None,
+                "verified_key": "",
+                "verified_secret": "",
+                "used_cached_token": bool(reusable_tok or reuse_no_2fa),
+            }
+
+        # 2) Non-destructive Trading permission preview (does NOT touch live_adapter._trade_perm_cache)
+        trade_state = "UNCONFIRMED"
+        trade_detail = ""
+        try:
+            if is_live_wb and hasattr(live_adapter, "_pace_preview_call"):
+                live_adapter._pace_preview_call()
+            preview_item = {
+                "client_order_id": uuid.uuid4().hex[:24],
+                "symbol": "SPY",
+                "instrument_type": "EQUITY",
+                "market": "US",
+                "order_type": "LIMIT",
+                "limit_price": "1.00",
+                "side": "BUY",
+                "quantity": "1",
+                "time_in_force": "DAY",
+                "support_trading_session": "CORE",
+                "entrust_type": "QTY",
+            }
+            p_res = None
+            if (
+                hasattr(probe_api, "get_response")
+                and "webull" in type(probe_api).__module__.lower()
+            ):
+                try:
+                    from webull.trade.request.v3.preview_order_request import (
+                        PreviewOrderRequest,
+                    )
+
+                    req_p = PreviewOrderRequest()
+                    req_p.set_account_id(account_id=acct_ids[0])
+                    req_p.set_new_orders(new_orders=[preview_item])
+                    req_p.add_header("category", "US_EQUITY")
+                    p_res = probe_api.get_response(req_p)
+                except Exception as inner_pv_e:
+                    if hasattr(inner_pv_e, "http_status") or hasattr(
+                        inner_pv_e, "error_code"
+                    ):
+                        raise
+                    p_res = None
+            if p_res is None:
+                p_res = ord_cli.preview_order(acct_ids[0], [preview_item])
+            p_code = c_resp_code(p_res)
+            p_txt = str(getattr(p_res, "text", "") or "")
+            trade_state, trade_detail = _classify_preview_order_result(
+                http_status=p_code, body_text=p_txt
+            )
+        except Exception as pe:
+            p_st = getattr(pe, "http_status", None)
+            p_ec = str(getattr(pe, "error_code", "") or "")
+            p_em = str(getattr(pe, "error_msg", "") or "")
+            trade_state, trade_detail = _classify_preview_order_result(
+                http_status=p_st,
+                body_text=f"{p_em} {str(pe)}".strip(),
+                error_code=p_ec,
+            )
+
+        # 3) Read-only Market Data quote entitlement probe (AAPL / US_STOCK)
+        quotes_active = False
+        try:
+            q_res = md_cli.get_snapshot(
+                ["AAPL"], "US_STOCK", extend_hour_required=False
+            )
+            q_code = c_resp_code(q_res)
+            if q_code == 200:
+                q_json = q_res.json()
+                q_dto_err, _, _ = _extract_webull_business_error(q_json)
+                if not q_dto_err:
+                    q_list = (
+                        q_json
+                        if isinstance(q_json, list)
+                        else q_json.get("data", [])
+                        if isinstance(q_json, dict)
+                        else []
+                    )
+                    if isinstance(q_list, list) and len(q_list) > 0:
+                        quotes_active = True
+                    elif isinstance(q_json, dict) and any(
+                        qk in q_json for qk in ("symbol", "price", "close", "bid_list", "ask_list")
+                    ):
+                        quotes_active = True
+        except Exception:
+            quotes_active = False
+
+        n_accts = len(acct_ids)
+        q_txt = (
+            "Quotes: Active (Ext-Hrs & PnL Journal ready)"
+            if quotes_active
+            else "Quotes: Not enabled (OK for Enforcer; enable Nasdaq Basic for Journal 1m charts)"
+        )
+        if trade_state == "VERIFIED":
+            status_text = f"✓ Connected ({n_accts} acct) · Trading: Verified · {q_txt}"
+            status_color = "#4ade80" if quotes_active else "#7dd3fc"
+        elif trade_state == "BLOCKED":
+            status_text = (
+                f"⚠ Connected ({n_accts} acct) · Trading: Blocked — check 'Trading' "
+                f"scope under Access Credentials -> API Keys · {q_txt}"
+            )
+            status_color = "#f87171"
+        else:
+            status_text = f"✓ Connected ({n_accts} acct) · Trading: Unconfirmed · {q_txt}"
+            status_color = "#fbbf24"
+
+        return {
+            "ok": True,
+            "account_count": n_accts,
+            "trade_state": trade_state,
+            "trade_detail": trade_detail,
+            "quotes_active": quotes_active,
+            "status_text": status_text,
+            "status_color": status_color,
+            "verified_key": k,
+            "verified_secret": s,
+            "verified_sha12": cur_sha12,
+            "probe_dir": used_probe_dir,
+            "used_cached_token": bool(reusable_tok or reuse_no_2fa),
+        }
+    except Exception as e:
+        cls_e = classify_webull_error(
+            http_status=getattr(e, "http_status", None),
+            error_code=str(getattr(e, "error_code", "") or ""),
+            body_or_msg=str(e or ""),
+            stage="wizard_verify",
+        )
+        _record_webull_diag_event(stage="wizard_verify", exc=e)
+        _promote_or_cleanup_webull_probe_dir(used_probe_dir, promote_to_live=False)
+        return {
+            "ok": False,
+            "reason": cls_e["reason"],
+            "status_text": f"✗ {cls_e['user_hint']}",
+            "status_color": "#f87171",
+            "probe_dir": None,
+            "verified_key": "",
+            "verified_secret": "",
+            "used_cached_token": bool(reusable_tok or reuse_no_2fa),
+        }
+
 
 def _validate_webull_token_file(tok_file):
     """Reads Webull SDK's 3-line ~/.pnl_enforcer/conf/token.txt (token, expires, status) and
@@ -25601,13 +27083,17 @@ class WebullAdapter:
     name = "WEBULL"
 
     def __init__(self, app_key, app_secret):
-        self.app_key = app_key.strip()
-        self.app_secret = app_secret.strip()
+        self.app_key = sanitize_api_credential(app_key)
+        self.app_secret = sanitize_api_credential(app_secret)
         self.api_client = None
         self.trade_client = None
         self.data_client = None
         self.account_id = None
         self.accounts = []
+        self._fast_token_adopted = False
+        self._token_check_disabled = False
+        self._last_reconnect_error = ""
+        self._last_reconnect_err_ts = 0.0
         self._logged_accounts = set()
         self._prev_pos_qty_map = {}
         self._last_pos_call_ts = 0.0
@@ -26846,11 +28332,18 @@ class WebullAdapter:
 
     def _parse_webull_accounts(self, payload):
         raw_list = (
-            payload if isinstance(payload, list)
+            payload
+            if isinstance(payload, list)
             else payload.get("data", payload.get("accounts", []))
+            if isinstance(payload, dict)
+            else []
         )
+        if not isinstance(raw_list, list):
+            raw_list = []
         self.accounts = []
         for item in raw_list:
+            if not isinstance(item, dict):
+                continue
             aid = str(
                 item.get("account_id")
                 or item.get("sec_account_id")
@@ -26875,14 +28368,107 @@ class WebullAdapter:
 
     def verify_accounts_live(self):
         """Verifies live Webull API connectivity and refreshes self.accounts."""
+        for _v_try in range(2):
+            try:
+                res = self._call_get_account_list()
+                st_c = c_resp_code(res)
+                if (
+                    _v_try == 0
+                    and st_c == 401
+                    and bool(getattr(self, "_fast_token_adopted", False))
+                ):
+                    self._fast_token_adopted = False
+                    self.last_error = "HTTP 401"
+                    log_event(
+                        "SESSION",
+                        "Fast-adopted Webull token returned HTTP 401 during account verification — "
+                        "running full ClientInitializer handshake immediately.",
+                    )
+                    if self.reconnect_session(force_full_reinit=True):
+                        continue
+                    return False
+                if st_c == 200:
+                    payload = res.json()
+                    dto_err, dto_code, dto_msg = _extract_webull_business_error(payload)
+                    raw_l = (
+                        payload
+                        if isinstance(payload, list)
+                        else payload.get("data", payload.get("accounts", []))
+                        if isinstance(payload, dict)
+                        else None
+                    )
+                    if dto_err or not isinstance(raw_l, list):
+                        self.last_error = (
+                            f"HTTP 200 DTO error ({dto_code or 'EMPTY_NULL_DATA'}): {dto_msg}"
+                        )[:160]
+                        _record_webull_diag_event(
+                            stage="acct_list",
+                            http_status=200,
+                            error_code=dto_code or "EMPTY_NULL_DATA",
+                            reason="dto_error",
+                        )
+                        return False
+                    self._parse_webull_accounts(payload)
+                    self._fast_auth_deferred = False
+                    self._fast_token_adopted = False
+                    return True
+                self.last_error = f"HTTP {st_c}: {_format_safe_webull_auth_err(res)}"
+                _record_webull_diag_event(stage="acct_list", http_status=st_c)
+                return False
+            except Exception as e:
+                if (
+                    _v_try == 0
+                    and _is_wb_401(exc_v=e)
+                    and bool(getattr(self, "_fast_token_adopted", False))
+                ):
+                    self._fast_token_adopted = False
+                    self.last_error = str(e)
+                    log_event(
+                        "SESSION",
+                        "Fast-adopted Webull token raised HTTP 401 during account verification — "
+                        "running full ClientInitializer handshake immediately.",
+                    )
+                    if self.reconnect_session(force_full_reinit=True):
+                        continue
+                    return False
+                self.last_error = str(e)
+                _record_webull_diag_event(stage="acct_list", exc=e)
+                return False
+        return False
+
+    def try_adopt_fresher_disk_token(self):
+        """0-network fast-path: if another process (e.g. PnL Journal) refreshed
+        conf/token.txt for the same App Key, adopt that NORMAL token into
+        self.api_client immediately without triggering an HTTP handshake."""
         try:
-            res = self._call_get_account_list()
-            if res.status_code == 200:
-                self._parse_webull_accounts(res.json())
-                self._fast_auth_deferred = False
+            if bool(getattr(self, "_token_check_disabled", False)) or self.api_client is None:
+                return False
+            cur_sha12 = _webull_app_key_sha12(self.app_key)
+            wb_cfg = (
+                config.get("brokers", {}).get("WEBULL", {})
+                if isinstance(config, dict)
+                else {}
+            )
+            stored_sha12 = str(wb_cfg.get("token_key_sha12") or "").strip()
+            if stored_sha12 and cur_sha12 and stored_sha12 != cur_sha12:
+                return False
+            tok_file = os.path.join(WEBULL_TOKEN_DIR, "token.txt")
+            disk_tok = _validate_webull_token_file(tok_file)
+            if not disk_tok:
+                return False
+            get_tok_fn = getattr(self.api_client, "get_token", None)
+            cur_tok = get_tok_fn() if callable(get_tok_fn) else None
+            if disk_tok != cur_tok:
+                self.api_client.set_token(disk_tok)
+                self._flush_wb_http_session()
+                _record_webull_diag_event(disk_adopt=True)
+                log_event(
+                    "SESSION",
+                    "Adopted fresher Webull disk token.txt in 0ms (skipping token handshake).",
+                )
                 return True
-        except Exception as e:
-            self.last_error = str(e)
+        except Exception:
+            pass
         return False
 
     def authenticate(self, fast_cached_accounts=None, allow_interactive_oauth=True):
@@ -26929,8 +28515,12 @@ class WebullAdapter:
             from webull.core.client import ApiClient
             from webull.trade.trade_client import TradeClient
         global _logged_webull_sdk_info
+        _install_atomic_webull_token_writer()
         self._trade_perm_cache.clear()
         self._flush_wb_http_session()
+        self._fast_token_adopted = False
+
+        tok_dur_s = 8 if not allow_interactive_oauth else 20
         try:
             self.api_client = ApiClient(
                 self.app_key,
@@ -26938,11 +28528,24 @@ class WebullAdapter:
                 "us",
                 connect_timeout=WEBULL_CONNECT_TIMEOUT_SEC,
                 timeout=WEBULL_READ_TIMEOUT_SEC,
+                token_check_duration_seconds=tok_dur_s,
+                token_check_interval_seconds=2,
             )
         except TypeError:
-            self.api_client = ApiClient(self.app_key, self.app_secret, "us")
-            self.api_client._connect_timeout = WEBULL_CONNECT_TIMEOUT_SEC
-            self.api_client._read_timeout = WEBULL_READ_TIMEOUT_SEC
+            try:
+                self.api_client = ApiClient(
+                    self.app_key,
+                    self.app_secret,
+                    "us",
+                    connect_timeout=WEBULL_CONNECT_TIMEOUT_SEC,
+                    timeout=WEBULL_READ_TIMEOUT_SEC,
+                )
+            except TypeError:
+                self.api_client = ApiClient(self.app_key, self.app_secret, "us")
+                self.api_client._connect_timeout = WEBULL_CONNECT_TIMEOUT_SEC
+                self.api_client._read_timeout = WEBULL_READ_TIMEOUT_SEC
+            self.api_client._token_check_duration_seconds = tok_dur_s
+            self.api_client._token_check_interval_seconds = 2
         self.api_client._stream_logger_set = True
         self.api_client._file_logger_set = True
         if hasattr(self.api_client, "set_token_dir"):
@@ -26966,7 +28569,74 @@ class WebullAdapter:
                 f"pooling={'GET-keepalive' if pooled_ok else 'stock-fallback'}, "
                 f"timeout=({WEBULL_CONNECT_TIMEOUT_SEC:.1f}s, {WEBULL_READ_TIMEOUT_SEC:.1f}s)).",
             )
-        self.trade_client = TradeClient(self.api_client)
+
+        cur_sha12 = _webull_app_key_sha12(self.app_key)
+        wb_cfg_now = (
+            config.get("brokers", {}).get("WEBULL", {})
+            if isinstance(config, dict)
+            else {}
+        )
+        stored_sha12 = str(wb_cfg_now.get("token_key_sha12") or "").strip()
+        if stored_sha12 and cur_sha12 and stored_sha12 != cur_sha12:
+            _unlink_webull_token_file_safe(WEBULL_TOKEN_DIR)
+            log_event(
+                "SESSION",
+                "Webull App Key changed — cleared stale cached conf/token.txt before authenticating.",
+            )
+
+        valid_cached_accts = (
+            [
+                dict(a)
+                for a in fast_cached_accounts
+                if isinstance(a, dict) and a.get("id")
+            ]
+            if (fast_cached_accounts and isinstance(fast_cached_accounts, list))
+            else []
+        )
+        can_adopt_fast = False
+        adopted_tok = None
+        if valid_cached_accts and cur_sha12 and stored_sha12 == cur_sha12:
+            adopted_tok = _validate_webull_token_file(
+                os.path.join(WEBULL_TOKEN_DIR, "token.txt")
+            )
+            if adopted_tok:
+                can_adopt_fast = True
+
+        ran_full_handshake = False
+        with _webull_token_init_lock:
+            if can_adopt_fast:
+                try:
+                    self.api_client.set_token(adopted_tok)
+                    self.trade_client = _build_webull_trade_client_no_handshake(
+                        self.api_client
+                    )
+                    self._fast_token_adopted = True
+                    self._token_check_disabled = False
+                except (ImportError, AttributeError):
+                    can_adopt_fast = False
+            if not can_adopt_fast:
+                try:
+                    self.trade_client = TradeClient(self.api_client)
+                except Exception as tc_e:
+                    _record_webull_diag_event(stage="init_token", exc=tc_e)
+                    raise
+                ran_full_handshake = True
+                self._fast_token_adopted = False
+                get_tok_fn = getattr(self.api_client, "get_token", None)
+                tok_after_init = get_tok_fn() if callable(get_tok_fn) else None
+                if not tok_after_init:
+                    self._token_check_disabled = True
+                    _unlink_webull_token_file_safe(WEBULL_TOKEN_DIR)
+                else:
+                    self._token_check_disabled = False
+        if ran_full_handshake and cur_sha12:
+            with _config_io_lock:
+                if isinstance(config, dict):
+                    wb_c_lock = config.setdefault("brokers", {}).setdefault("WEBULL", {})
+                    cfg_wb_k = sanitize_api_credential(wb_c_lock.get("app_key", ""))
+                    if cfg_wb_k in ("", self.app_key):
+                        wb_c_lock["token_key_sha12"] = cur_sha12
+
         self._ensure_orders_cache_infra()
         self._ensure_pos_bucket_attrs()
         with self._cache_lock:
@@ -26981,35 +28651,47 @@ class WebullAdapter:
         self._orders_rate_limit_until = 0.0
         self._bal_rate_limit_until = 0.0
         self._preview_rate_limit_until = 0.0
-        try:
-            from webull.data.data_client import DataClient
-            self.data_client = DataClient(self.api_client)
-        except Exception:
-            self.data_client = None
+        self.data_client = _build_webull_data_client_shim(self.api_client)
         _silence_webull_sdk_loggers()
 
-        if fast_cached_accounts and isinstance(fast_cached_accounts, list):
-            self.accounts = [
-                dict(a)
-                for a in fast_cached_accounts
-                if isinstance(a, dict) and a.get("id")
-            ]
-            if self.accounts:
-                if not self.account_id:
-                    self.account_id = self.accounts[0]["id"]
-                self._fast_auth_deferred = True
-                return True
+        if valid_cached_accts:
+            self.accounts = valid_cached_accts
+            if not self.account_id:
+                self.account_id = self.accounts[0]["id"]
+            self._fast_auth_deferred = True
+            return True
 
         res = self._call_get_account_list()
         if res.status_code == 200:
-            self._parse_webull_accounts(res.json())
+            payload = res.json()
+            dto_err, dto_code, dto_msg = _extract_webull_business_error(payload)
+            raw_l = (
+                payload
+                if isinstance(payload, list)
+                else payload.get("data", payload.get("accounts", []))
+                if isinstance(payload, dict)
+                else None
+            )
+            if dto_err or not isinstance(raw_l, list):
+                _record_webull_diag_event(
+                    stage="connect",
+                    http_status=200,
+                    error_code=dto_code or "EMPTY_NULL_DATA",
+                    reason="dto_error",
+                )
+                raise RuntimeError(
+                    f"Webull authentication failed (HTTP 200 DTO error {dto_code or 'EMPTY_NULL_DATA'}): "
+                    f"{_scrub_log_line(dto_msg or 'null/invalid accounts payload')[:240]}"
+                )
+            self._parse_webull_accounts(payload)
             self._fast_auth_deferred = False
             return True
+        _record_webull_diag_event(stage="connect", http_status=res.status_code)
         raise RuntimeError(
             f"Webull authentication failed (HTTP {res.status_code}): {_format_safe_webull_auth_err(res)}"
         )
 
-    def reconnect_session(self):
+    def reconnect_session(self, force_full_reinit=False):
         """Refreshes Webull client timeout state (or rebuilds ApiClient/TradeClient
         atomically on auth/token errors) with bounded token-check polling so
         pending 2FA checks never freeze data_loop, and without carrying stale
@@ -27017,15 +28699,23 @@ class WebullAdapter:
         try:
             err_l = str(getattr(self, "last_error", "") or "").lower()
             needs_full_reinit = (
-                self.api_client is None
+                bool(force_full_reinit)
+                or self.api_client is None
                 or self.trade_client is None
                 or bool(
                     re.search(
-                        r"(?<![a-z0-9])(?:401|403|unauthorized|invalid[_\s]+credentials|token|expired|sign|signature|error_check_token_enable|error_init_token)(?![a-z0-9])",
+                        r"(?<![a-z0-9])(?:401|403|unauthorized|invalid[_\s]+credentials|token|expired|sign|signature|error_check_token_enable|error_init_token|error_create_token|error_check_token)(?![a-z0-9])",
                         err_l,
                     )
                 )
             )
+            cur_sha12 = _webull_app_key_sha12(self.app_key)
+            wb_cfg_now = (
+                config.get("brokers", {}).get("WEBULL", {})
+                if isinstance(config, dict)
+                else {}
+            )
+            stored_sha12 = str(wb_cfg_now.get("token_key_sha12") or "").strip()
             if not needs_full_reinit:
                 self.api_client._connect_timeout = WEBULL_CONNECT_TIMEOUT_SEC
                 self.api_client._read_timeout = WEBULL_READ_TIMEOUT_SEC
@@ -27039,12 +28729,23 @@ class WebullAdapter:
                     self._orders_budget_paused_ts.clear()
                     self._last_wb_orders_page0_ts.clear()
                     self._wb_history_adaptive_gap_active = False
-                if not self.api_client.get_token():
+                if (
+                    not bool(getattr(self, "_token_check_disabled", False))
+                    and not self.api_client.get_token()
+                    and (not stored_sha12 or not cur_sha12 or stored_sha12 == cur_sha12)
+                ):
                     tok_file = os.path.join(WEBULL_TOKEN_DIR, "token.txt")
                     saved_tok = _validate_webull_token_file(tok_file)
                     if saved_tok:
                         self.api_client.set_token(saved_tok)
+                self._last_reconnect_error = ""
+                self._last_reconnect_err_ts = 0.0
+                _record_webull_diag_event(reconnect_ok=True)
                 return True
+
+            _install_atomic_webull_token_writer()
+            if stored_sha12 and cur_sha12 and stored_sha12 != cur_sha12:
+                _unlink_webull_token_file_safe(WEBULL_TOKEN_DIR)
 
             from webull.core.client import ApiClient
             from webull.trade.trade_client import TradeClient
@@ -27082,15 +28783,27 @@ class WebullAdapter:
                 new_api.set_token_dir(WEBULL_TOKEN_DIR)
             new_api.add_endpoint("us", "api.webull.com")
             self._attach_wb_get_keepalive_pool(new_api)
-            new_trade = TradeClient(new_api)
+            with _webull_token_init_lock:
+                new_trade = TradeClient(new_api)
+                get_tok_fn = getattr(new_api, "get_token", None)
+                tok_after_rc = get_tok_fn() if callable(get_tok_fn) else None
+                if not tok_after_rc:
+                    self._token_check_disabled = True
+                    _unlink_webull_token_file_safe(WEBULL_TOKEN_DIR)
+                else:
+                    self._token_check_disabled = False
+            if cur_sha12:
+                with _config_io_lock:
+                    if isinstance(config, dict):
+                        wb_c_rc = config.setdefault("brokers", {}).setdefault("WEBULL", {})
+                        cfg_wb_k_rc = sanitize_api_credential(wb_c_rc.get("app_key", ""))
+                        if cfg_wb_k_rc in ("", self.app_key):
+                            wb_c_rc["token_key_sha12"] = cur_sha12
+            self._fast_token_adopted = False
             self.api_client = new_api
             self.trade_client = new_trade
             self._flush_wb_http_session()
-            try:
-                from webull.data.data_client import DataClient
-                self.data_client = DataClient(new_api)
-            except Exception:
-                self.data_client = None
+            self.data_client = _build_webull_data_client_shim(new_api)
             _silence_webull_sdk_loggers()
             self._ensure_orders_cache_infra()
             self._ensure_pos_bucket_attrs()
@@ -27112,9 +28825,16 @@ class WebullAdapter:
             self._preview_rate_limit_until = 0.0
             self._trade_perm_cache.pop(self.account_id, None)
             self._market_data_unsubscribed_until = 0.0
+            self._last_reconnect_error = ""
+            self._last_reconnect_err_ts = 0.0
+            _record_webull_diag_event(reconnect_ok=True)
             return True
         except Exception as e:
-            self.last_error = str(e)
+            err_s = str(e)
+            self.last_error = err_s
+            self._last_reconnect_error = err_s
+            self._last_reconnect_err_ts = time.time()
+            _record_webull_diag_event(stage="reconnect", exc=e, reconnect=True)
             return False
 
     def _call_get_account_list(self):
@@ -27330,8 +29050,34 @@ class WebullAdapter:
                         if used_list_v3:
                             self._last_wb_open_orders_incomplete = True
                         break
+                    raw_p_json = r_p.json()
+                    p_dto_err, p_dto_code, p_dto_msg = _extract_webull_business_error(
+                        raw_p_json
+                    )
+                    raw_p_items = (
+                        raw_p_json
+                        if isinstance(raw_p_json, list)
+                        else raw_p_json.get("data", raw_p_json.get("orders", []))
+                        if isinstance(raw_p_json, dict)
+                        else None
+                    )
+                    if p_dto_err or not isinstance(raw_p_items, list):
+                        self._last_wb_open_orders_incomplete = True
+                        _record_webull_diag_event(
+                            stage="open_orders",
+                            http_status=200,
+                            error_code=p_dto_code or "EMPTY_NULL_DATA",
+                            reason="dto_error",
+                        )
+                        log_event(
+                            "WARN",
+                            f"Webull list_order_open returned HTTP 200 error/null DTO "
+                            f"({p_dto_code or 'EMPTY_NULL_DATA'}): {_clip_log_detail(p_dto_msg, 120)} — "
+                            f"marking open-order sweep incomplete!",
+                        )
+                        return collected if used_list_v3 else None
                     used_list_v3 = True
-                    added_page, next_k = _append_from_payload(r_p.json())
+                    added_page, next_k = _append_from_payload(raw_p_json)
                     if not added_page:
                         break
                     if not next_k and len(added_page) >= 20:
@@ -27421,13 +29167,31 @@ class WebullAdapter:
 
         if res is not None and getattr(res, "status_code", None) == 200:
             raw_fb_payload = res.json()
+            fb_dto_err, fb_dto_code, fb_dto_msg = _extract_webull_business_error(
+                raw_fb_payload
+            )
             raw_fb_items = (
                 raw_fb_payload
                 if isinstance(raw_fb_payload, list)
                 else raw_fb_payload.get("data", raw_fb_payload.get("orders", []))
                 if isinstance(raw_fb_payload, dict)
-                else []
+                else None
             )
+            if fb_dto_err or not isinstance(raw_fb_items, list):
+                self._last_wb_open_orders_incomplete = True
+                _record_webull_diag_event(
+                    stage="open_orders",
+                    http_status=200,
+                    error_code=fb_dto_code or "EMPTY_NULL_DATA",
+                    reason="dto_error",
+                )
+                log_event(
+                    "WARN",
+                    f"Webull get_order_open returned HTTP 200 error/null DTO "
+                    f"({fb_dto_code or 'EMPTY_NULL_DATA'}): {_clip_log_detail(fb_dto_msg, 120)} — "
+                    f"marking open-order sweep incomplete!",
+                )
+                return None
             if isinstance(raw_fb_items, list) and len(raw_fb_items) >= 100:
                 self._last_wb_open_orders_incomplete = True
                 log_event(
@@ -27635,14 +29399,29 @@ class WebullAdapter:
                     d_res is not None
                     and getattr(d_res, "status_code", None) == 200
                 ):
-                    detail_lookup_ok = True
                     d_json = d_res.json()
+                    d_dto_err, d_dto_code, d_dto_msg = _extract_webull_business_error(
+                        d_json
+                    )
                     cand = (
                         d_json.get("data", d_json)
                         if isinstance(d_json, dict)
-                        else {}
+                        else None
                     )
-                    if isinstance(cand, dict):
+                    if d_dto_err or not isinstance(cand, dict):
+                        _record_webull_diag_event(
+                            stage="order_detail",
+                            http_status=200,
+                            error_code=d_dto_code or "EMPTY_NULL_DATA",
+                            reason="dto_error",
+                        )
+                        log_event(
+                            "WARN",
+                            f"Webull get_order_detail ({_mask_last4(cid)}) returned HTTP 200 error/null DTO "
+                            f"({d_dto_code or 'EMPTY_NULL_DATA'}): {_clip_log_detail(d_dto_msg, 120)}",
+                        )
+                    else:
+                        detail_lookup_ok = True
                         d_obj = cand
             except Exception:
                 pass
@@ -27704,8 +29483,10 @@ class WebullAdapter:
                         t_res is not None
                         and getattr(t_res, "status_code", None) == 200
                     ):
-                        detail_lookup_ok = True
                         t_json = t_res.json()
+                        t_dto_err, t_dto_code, t_dto_msg = _extract_webull_business_error(
+                            t_json
+                        )
                         t_list = (
                             t_json
                             if isinstance(t_json, list)
@@ -27713,9 +29494,22 @@ class WebullAdapter:
                                 "data", t_json.get("orders", [])
                             )
                             if isinstance(t_json, dict)
-                            else []
+                            else None
                         )
-                        if isinstance(t_list, list):
+                        if t_dto_err or not isinstance(t_list, list):
+                            _record_webull_diag_event(
+                                stage="order_detail",
+                                http_status=200,
+                                error_code=t_dto_code or "EMPTY_NULL_DATA",
+                                reason="dto_error",
+                            )
+                            log_event(
+                                "WARN",
+                                f"Webull order coverage history lookup returned HTTP 200 error/null DTO "
+                                f"({t_dto_code or 'EMPTY_NULL_DATA'}): {_clip_log_detail(t_dto_msg, 120)}",
+                            )
+                        else:
+                            detail_lookup_ok = True
                             target_cid_s = str(cid).strip()
                             for item_o in t_list:
                                 if not isinstance(item_o, dict):
@@ -28267,6 +30061,7 @@ class WebullAdapter:
                         deferred_cascade = False
                         cancel_code = None
                         cancel_exc = None
+                        c_res = None
                         for _c_try in range(2):
                             cancel_code = None
                             cancel_exc = None
@@ -28325,7 +30120,28 @@ class WebullAdapter:
                                 "FLATTEN",
                                 f"Cancel response {masked_cid}: HTTP {cancel_code}"
                             )
+                            cancel_dto_err = False
+                            cancel_dto_code = ""
+                            cancel_dto_msg = ""
                             if cancel_code in (200, 201, 202, 204, "OK"):
+                                (
+                                    cancel_dto_err,
+                                    cancel_dto_code,
+                                    cancel_dto_msg,
+                                ) = _is_wb_http200_order_dto_error(c_res)
+                            if cancel_dto_err:
+                                _record_webull_diag_event(
+                                    stage="cancel_order",
+                                    http_status=200,
+                                    error_code=cancel_dto_code,
+                                    reason="dto_error",
+                                )
+                                log_event(
+                                    "WARN",
+                                    f"Webull cancel_order {masked_cid} rejected via HTTP 200 error DTO "
+                                    f"({cancel_dto_code}): {_clip_log_detail(cancel_dto_msg, 140)}",
+                                )
+                            elif cancel_code in (200, 201, 202, 204, "OK"):
                                 cancelled_any = True
                                 cancel_ok = True
                                 if wb_gid:
@@ -28842,15 +30658,18 @@ class WebullAdapter:
             last_fail_exc = None
 
             def _extract_wb_items(payload):
+                dto_err, dto_code, dto_msg = _extract_webull_business_error(payload)
+                if dto_err:
+                    return None, None, (dto_code, dto_msg)
                 items = (
                     payload
                     if isinstance(payload, list)
                     else payload.get("data", payload.get("orders", []))
                     if isinstance(payload, dict)
-                    else []
+                    else None
                 )
                 if not isinstance(items, list):
-                    return [], None
+                    return None, None, ("EMPTY_NULL_DATA", "non-list orders payload")
                 added = []
                 for it in items:
                     if not isinstance(it, dict):
@@ -28883,7 +30702,7 @@ class WebullAdapter:
                         or payload.get("next_pagination_key")
                         or payload.get("next_page_token")
                     )
-                return added, next_tok
+                return added, next_tok, None
 
             def _register_wb_batch(batch_list, dest_list, dest_seen):
                 new_cnt = 0
@@ -29335,7 +31154,17 @@ class WebullAdapter:
                                     getattr(res_h, "text", "") or ""
                                 )[:240]
                                 break
-                            b_items, _ = _extract_wb_items(res_h.json())
+                            b_items, _, b_dto_err = _extract_wb_items(res_h.json())
+                            if b_dto_err is not None:
+                                ep_code = b_dto_err[0] or "DTO_ERROR"
+                                ep_err_body = str(b_dto_err[1] or "")[:240]
+                                _record_webull_diag_event(
+                                    stage="order_history",
+                                    http_status=200,
+                                    error_code=ep_code,
+                                    reason="dto_error",
+                                )
+                                break
                             pages_succeeded_this_call += 1
                             if not b_items:
                                 ep_complete = True
@@ -29502,6 +31331,22 @@ class WebullAdapter:
                                         )
                                 break
                             raw_pg_payload = res_lh.json()
+                            b_items, next_pg, b_dto_err = _extract_wb_items(raw_pg_payload)
+                            if b_dto_err is not None:
+                                ep_code = b_dto_err[0] or "DTO_ERROR"
+                                ep_err_body = str(b_dto_err[1] or "")[:240]
+                                _record_webull_diag_event(
+                                    stage="order_history",
+                                    http_status=200,
+                                    error_code=ep_code,
+                                    reason="dto_error",
+                                )
+                                with self._cache_lock:
+                                    self._wb_orders_resume_cursor.pop(
+                                        (acct_before, gen_before, today_str),
+                                        None,
+                                    )
+                                break
                             raw_top_items = (
                                 raw_pg_payload
                                 if isinstance(raw_pg_payload, list)
@@ -29513,7 +31358,6 @@ class WebullAdapter:
                             )
                             if not isinstance(raw_top_items, list):
                                 raw_top_items = []
-                            b_items, next_pg = _extract_wb_items(raw_pg_payload)
                             pages_succeeded_this_call += 1
                             pg_act_eps = []
                             pg_act_inv = 0
@@ -29717,7 +31561,17 @@ class WebullAdapter:
                                     getattr(res_v2, "text", "") or ""
                                 )[:240]
                                 break
-                            b_items, _ = _extract_wb_items(res_v2.json())
+                            b_items, _, b_dto_err = _extract_wb_items(res_v2.json())
+                            if b_dto_err is not None:
+                                ep_code = b_dto_err[0] or "DTO_ERROR"
+                                ep_err_body = str(b_dto_err[1] or "")[:240]
+                                _record_webull_diag_event(
+                                    stage="order_history",
+                                    http_status=200,
+                                    error_code=ep_code,
+                                    reason="dto_error",
+                                )
+                                break
                             pages_succeeded_this_call += 1
                             if not b_items:
                                 ep_complete = True
@@ -29768,7 +31622,17 @@ class WebullAdapter:
                                     getattr(res_td, "text", "") or ""
                                 )[:240]
                                 break
-                            b_items, _ = _extract_wb_items(res_td.json())
+                            b_items, _, b_dto_err = _extract_wb_items(res_td.json())
+                            if b_dto_err is not None:
+                                ep_code = b_dto_err[0] or "DTO_ERROR"
+                                ep_err_body = str(b_dto_err[1] or "")[:240]
+                                _record_webull_diag_event(
+                                    stage="order_history",
+                                    http_status=200,
+                                    error_code=ep_code,
+                                    reason="dto_error",
+                                )
+                                break
                             pages_succeeded_this_call += 1
                             if not b_items:
                                 ep_complete = True
@@ -32162,65 +34026,88 @@ class WebullAdapter:
                 open_eq = []
                 open_opt = []
                 payload = res.json()
+                eq_dto_err, eq_dto_code, eq_dto_msg = _extract_webull_business_error(
+                    payload
+                )
                 pos_list = (
-                    payload if isinstance(payload, list)
+                    payload
+                    if isinstance(payload, list)
                     else payload.get("data", payload.get("positions", []))
+                    if isinstance(payload, dict)
+                    else None
                 )
-                for p in pos_list:
-                    itype = str(
-                        p.get("instrument_type")
-                        or p.get("asset_type")
-                        or "EQUITY"
-                    ).upper()
-                    is_opt = ("OPT" in itype) or bool(p.get("legs"))
-                    if is_opt:
-                        meta = self._parse_option_contract_meta(p)
-                        if meta["qty"] != 0 and not is_position_ignored(
-                            meta["display_sym"], is_opt=True
-                        ):
-                            open_opt.append(
-                                (meta["display_sym"], meta["qty"], meta)
-                            )
-                        continue
-                    sym = (
-                        p.get("symbol")
-                        or p.get("ticker", {}).get("symbol")
-                        or ""
+                if eq_dto_err or not isinstance(pos_list, list):
+                    self.last_positions_fetch_ok = False
+                    _record_webull_diag_event(
+                        stage="positions",
+                        http_status=200,
+                        error_code=eq_dto_code or "EMPTY_NULL_DATA",
+                        reason="dto_error",
                     )
-                    qty = self._normalize_webull_equity_qty(p, sym)
-                    if qty != 0:
-                        lp = float(
-                            p.get("last_price")
-                            or p.get("market_price")
-                            or p.get("cost_price")
-                            or 0.0
+                    log_event(
+                        "ERROR",
+                        f"Webull get_open_equity_positions returned HTTP 200 error/null DTO "
+                        f"({eq_dto_code or 'EMPTY_NULL_DATA'}): {_clip_log_detail(eq_dto_msg, 120)} — "
+                        f"refusing to treat as flat!",
+                    )
+                else:
+                    for p in pos_list:
+                        if not isinstance(p, dict):
+                            continue
+                        itype = str(
+                            p.get("instrument_type")
+                            or p.get("asset_type")
+                            or "EQUITY"
+                        ).upper()
+                        is_opt = ("OPT" in itype) or bool(p.get("legs"))
+                        if is_opt:
+                            meta = self._parse_option_contract_meta(p)
+                            if meta["qty"] != 0 and not is_position_ignored(
+                                meta["display_sym"], is_opt=True
+                            ):
+                                open_opt.append(
+                                    (meta["display_sym"], meta["qty"], meta)
+                                )
+                            continue
+                        sym = (
+                            p.get("symbol")
+                            or p.get("ticker", {}).get("symbol")
+                            or ""
                         )
-                        if (
-                            sym
-                            and not is_position_ignored(sym, is_opt=False)
-                            and not is_uncloseable_fractional_qty(
-                                self.account_id, sym, qty
+                        qty = self._normalize_webull_equity_qty(p, sym)
+                        if qty != 0:
+                            lp = float(
+                                p.get("last_price")
+                                or p.get("market_price")
+                                or p.get("cost_price")
+                                or 0.0
                             )
-                        ):
-                            open_eq.append((sym, qty, lp))
-                open_opt.sort(
-                    key=lambda item: (0 if item[1] < 0 else 1, str(item[0]))
-                )
-                self._prune_pending_flatten_cids(
-                    self.account_id,
-                    {
-                        **{sym: qty for sym, qty, _ in open_eq},
-                        **{sym: qty for sym, qty, _ in open_opt},
-                    },
-                )
-                self.last_positions_fetch_ok = True
-                now_t = time.time()
-                with self._cache_lock:
-                    if self._snapshot_gen == snap_gen_at_start:
-                        self._last_open_eq[self.account_id] = (now_t, list(open_eq))
-                        self._last_open_opt[self.account_id] = (now_t, list(open_opt))
-                return open_eq
-            if res is not None and res.status_code == 429:
+                            if (
+                                sym
+                                and not is_position_ignored(sym, is_opt=False)
+                                and not is_uncloseable_fractional_qty(
+                                    self.account_id, sym, qty
+                                )
+                            ):
+                                open_eq.append((sym, qty, lp))
+                    open_opt.sort(
+                        key=lambda item: (0 if item[1] < 0 else 1, str(item[0]))
+                    )
+                    self._prune_pending_flatten_cids(
+                        self.account_id,
+                        {
+                            **{sym: qty for sym, qty, _ in open_eq},
+                            **{sym: qty for sym, qty, _ in open_opt},
+                        },
+                    )
+                    self.last_positions_fetch_ok = True
+                    now_t = time.time()
+                    with self._cache_lock:
+                        if self._snapshot_gen == snap_gen_at_start:
+                            self._last_open_eq[self.account_id] = (now_t, list(open_eq))
+                            self._last_open_opt[self.account_id] = (now_t, list(open_opt))
+                    return open_eq
+            elif res is not None and res.status_code == 429:
                 c10, c60 = self._record_pos_429_and_stats()
                 log_event(
                     "WARN",
@@ -32348,65 +34235,88 @@ class WebullAdapter:
                 open_eq = []
                 open_opt = []
                 payload = res.json()
+                opt_dto_err, opt_dto_code, opt_dto_msg = _extract_webull_business_error(
+                    payload
+                )
                 pos_list = (
-                    payload if isinstance(payload, list)
+                    payload
+                    if isinstance(payload, list)
                     else payload.get("data", payload.get("positions", []))
+                    if isinstance(payload, dict)
+                    else None
                 )
-                for p in pos_list:
-                    itype = str(
-                        p.get("instrument_type")
-                        or p.get("asset_type")
-                        or "EQUITY"
-                    ).upper()
-                    is_opt = ("OPT" in itype) or bool(p.get("legs"))
-                    if is_opt:
-                        meta = self._parse_option_contract_meta(p)
-                        if meta["qty"] != 0 and not is_position_ignored(
-                            meta["display_sym"], is_opt=True
-                        ):
-                            open_opt.append(
-                                (meta["display_sym"], meta["qty"], meta)
-                            )
-                        continue
-                    sym = (
-                        p.get("symbol")
-                        or p.get("ticker", {}).get("symbol")
-                        or ""
+                if opt_dto_err or not isinstance(pos_list, list):
+                    self.last_positions_fetch_ok = False
+                    _record_webull_diag_event(
+                        stage="positions",
+                        http_status=200,
+                        error_code=opt_dto_code or "EMPTY_NULL_DATA",
+                        reason="dto_error",
                     )
-                    qty = self._normalize_webull_equity_qty(p, sym)
-                    if qty != 0:
-                        lp = float(
-                            p.get("last_price")
-                            or p.get("market_price")
-                            or p.get("cost_price")
-                            or 0.0
+                    log_event(
+                        "ERROR",
+                        f"Webull get_open_option_positions returned HTTP 200 error/null DTO "
+                        f"({opt_dto_code or 'EMPTY_NULL_DATA'}): {_clip_log_detail(opt_dto_msg, 120)} — "
+                        f"refusing to treat as flat!",
+                    )
+                else:
+                    for p in pos_list:
+                        if not isinstance(p, dict):
+                            continue
+                        itype = str(
+                            p.get("instrument_type")
+                            or p.get("asset_type")
+                            or "EQUITY"
+                        ).upper()
+                        is_opt = ("OPT" in itype) or bool(p.get("legs"))
+                        if is_opt:
+                            meta = self._parse_option_contract_meta(p)
+                            if meta["qty"] != 0 and not is_position_ignored(
+                                meta["display_sym"], is_opt=True
+                            ):
+                                open_opt.append(
+                                    (meta["display_sym"], meta["qty"], meta)
+                                )
+                            continue
+                        sym = (
+                            p.get("symbol")
+                            or p.get("ticker", {}).get("symbol")
+                            or ""
                         )
-                        if (
-                            sym
-                            and not is_position_ignored(sym, is_opt=False)
-                            and not is_uncloseable_fractional_qty(
-                                self.account_id, sym, qty
+                        qty = self._normalize_webull_equity_qty(p, sym)
+                        if qty != 0:
+                            lp = float(
+                                p.get("last_price")
+                                or p.get("market_price")
+                                or p.get("cost_price")
+                                or 0.0
                             )
-                        ):
-                            open_eq.append((sym, qty, lp))
-                open_opt.sort(
-                    key=lambda item: (0 if item[1] < 0 else 1, str(item[0]))
-                )
-                self._prune_pending_flatten_cids(
-                    self.account_id,
-                    {
-                        **{sym: qty for sym, qty, _ in open_eq},
-                        **{sym: qty for sym, qty, _ in open_opt},
-                    },
-                )
-                self.last_positions_fetch_ok = True
-                now_t = time.time()
-                with self._cache_lock:
-                    if self._snapshot_gen == snap_gen_at_start:
-                        self._last_open_eq[self.account_id] = (now_t, list(open_eq))
-                        self._last_open_opt[self.account_id] = (now_t, list(open_opt))
-                return open_opt
-            if res is not None and res.status_code == 429:
+                            if (
+                                sym
+                                and not is_position_ignored(sym, is_opt=False)
+                                and not is_uncloseable_fractional_qty(
+                                    self.account_id, sym, qty
+                                )
+                            ):
+                                open_eq.append((sym, qty, lp))
+                    open_opt.sort(
+                        key=lambda item: (0 if item[1] < 0 else 1, str(item[0]))
+                    )
+                    self._prune_pending_flatten_cids(
+                        self.account_id,
+                        {
+                            **{sym: qty for sym, qty, _ in open_eq},
+                            **{sym: qty for sym, qty, _ in open_opt},
+                        },
+                    )
+                    self.last_positions_fetch_ok = True
+                    now_t = time.time()
+                    with self._cache_lock:
+                        if self._snapshot_gen == snap_gen_at_start:
+                            self._last_open_eq[self.account_id] = (now_t, list(open_eq))
+                            self._last_open_opt[self.account_id] = (now_t, list(open_opt))
+                    return open_opt
+            elif res is not None and res.status_code == 429:
                 c10, c60 = self._record_pos_429_and_stats()
                 log_event(
                     "WARN",
@@ -32799,7 +34709,16 @@ class WebullAdapter:
                         place_exc = _oe2
 
             r_txt_opt = str(getattr(r, "text", "") or "").strip() if r is not None else ""
+            opt_http200_dto_err = False
+            opt_http200_dto_code = ""
+            opt_http200_dto_msg = ""
             if place_exc is None and code in (200, 201, 202, "OK"):
+                (
+                    opt_http200_dto_err,
+                    opt_http200_dto_code,
+                    opt_http200_dto_msg,
+                ) = _is_wb_http200_order_dto_error(r)
+            if place_exc is None and code in (200, 201, 202, "OK") and not opt_http200_dto_err:
                 log_event(
                     "ORDER_RESP",
                     f"Webull Option {pos_intent} {display_sym} ({_mask_last4(client_oid)}) -> HTTP {code}"
@@ -32815,7 +34734,9 @@ class WebullAdapter:
                 )
                 submitted_ok[display_sym] = float(abs_q)
             elif retried_same_cid and _is_duplicate_client_oid_error(
-                code_v=code, exc_v=place_exc, resp_text=r_txt_opt
+                code_v=(opt_http200_dto_code or code),
+                exc_v=place_exc,
+                resp_text=(r_txt_opt or opt_http200_dto_msg),
             ):
                 self._pending_flatten_cids[
                     (self.account_id, display_sym)
@@ -32866,6 +34787,22 @@ class WebullAdapter:
                     "WARN",
                     f"Webull Option {pos_intent} {display_sym} ({_mask_last4(client_oid)}) "
                     f"failed with HTTP 401 — cleared pending tracker and armed fast re-sweep.",
+                )
+            elif opt_http200_dto_err:
+                _record_webull_diag_event(
+                    stage="place_order",
+                    http_status=200,
+                    error_code=opt_http200_dto_code,
+                    reason="dto_error",
+                )
+                log_event(
+                    "WARN",
+                    f"Webull Option {pos_intent} {display_sym} ({_mask_last4(client_oid)}) "
+                    f"rejected via HTTP 200 error DTO ({opt_http200_dto_code}): "
+                    f"{_clip_log_detail(opt_http200_dto_msg, 140)}",
+                )
+                self._pending_flatten_cids.pop(
+                    (self.account_id, display_sym), None
                 )
             elif place_exc is None:
                 log_event(
@@ -32937,32 +34874,71 @@ class WebullAdapter:
                     and hasattr(self.data_client, "market_data")
                     and hasattr(self.data_client.market_data, "get_snapshot")
                 ):
-                    snap_res = self.data_client.market_data.get_snapshot(
-                        syms_to_quote, "US_STOCK", extend_hour_required=True
-                    )
-                    snap_code = getattr(snap_res, "status_code", None)
-                    if snap_code == 200:
-                        snap_json = snap_res.json()
-                        snap_list = (
-                            snap_json
-                            if isinstance(snap_json, list)
-                            else snap_json.get("data", [])
-                            if isinstance(snap_json, dict)
-                            else []
+                    def _fetch_wb_ext_snap_category(sym_batch, cat_name):
+                        snap_res = self.data_client.market_data.get_snapshot(
+                            sym_batch, cat_name, extend_hour_required=True
                         )
-                        if isinstance(snap_list, list):
-                            for sq in snap_list:
-                                if isinstance(sq, dict) and sq.get("symbol"):
-                                    ext_quotes[str(sq["symbol"]).strip()] = sq
-                    else:
-                        snap_txt = str(getattr(snap_res, "text", "") or "").lower()
-                        if snap_code == 403 or "market_data_not_subscribed" in snap_txt:
-                            self._market_data_unsubscribed_until = time.monotonic() + 1800.0
-                            log_event(
-                                "SESSION",
-                                "Webull Market Data quote add-on not subscribed (HTTP 403) — "
-                                "using live account position prices for Extended-Hours limit exits (re-checking in 30m).",
+                        snap_code = getattr(snap_res, "status_code", None)
+                        if snap_code == 200:
+                            snap_json = snap_res.json()
+                            s_dto_err, s_dto_code, s_dto_msg = _extract_webull_business_error(
+                                snap_json
                             )
+                            if s_dto_err:
+                                s_cls = classify_webull_error(
+                                    http_status=200,
+                                    error_code=s_dto_code,
+                                    body_or_msg=s_dto_msg,
+                                    stage="market_data",
+                                )
+                                if s_cls["reason"] == "permission_missing":
+                                    self._market_data_unsubscribed_until = (
+                                        time.monotonic() + 1800.0
+                                    )
+                                    log_event(
+                                        "SESSION",
+                                        "Webull Market Data quote add-on not subscribed (HTTP 200 DTO) — "
+                                        "using live account position prices for Extended-Hours limit exits (re-checking in 30m).",
+                                    )
+                                return
+                            snap_list = (
+                                snap_json
+                                if isinstance(snap_json, list)
+                                else snap_json.get("data", [])
+                                if isinstance(snap_json, dict)
+                                else []
+                            )
+                            if isinstance(snap_list, list):
+                                for sq in snap_list:
+                                    if isinstance(sq, dict) and sq.get("symbol"):
+                                        ext_quotes[str(sq["symbol"]).strip()] = sq
+                        else:
+                            snap_txt = str(getattr(snap_res, "text", "") or "").lower()
+                            if snap_code == 403 or "market_data_not_subscribed" in snap_txt:
+                                self._market_data_unsubscribed_until = (
+                                    time.monotonic() + 1800.0
+                                )
+                                log_event(
+                                    "SESSION",
+                                    "Webull Market Data quote add-on not subscribed (HTTP 403) — "
+                                    "using live account position prices for Extended-Hours limit exits (re-checking in 30m).",
+                                )
+
+                    _fetch_wb_ext_snap_category(syms_to_quote, "US_STOCK")
+                    missing_etf_syms = [
+                        s for s in syms_to_quote if s not in ext_quotes
+                    ]
+                    if (
+                        missing_etf_syms
+                        and time.monotonic()
+                        >= float(
+                            getattr(
+                                self, "_market_data_unsubscribed_until", 0.0
+                            )
+                            or 0.0
+                        )
+                    ):
+                        _fetch_wb_ext_snap_category(missing_etf_syms, "US_ETF")
             except Exception as qe:
                 q_st = getattr(qe, "get_http_status", None)
                 q_code = q_st() if callable(q_st) else getattr(qe, "http_status", None)
@@ -33181,7 +35157,16 @@ class WebullAdapter:
                 break
 
             r_txt_w = str(getattr(r, "text", "") or "").strip() if r is not None else ""
+            eq_http200_dto_err = False
+            eq_http200_dto_code = ""
+            eq_http200_dto_msg = ""
             if place_exc is None and code in (200, 201, 202, "OK"):
+                (
+                    eq_http200_dto_err,
+                    eq_http200_dto_code,
+                    eq_http200_dto_msg,
+                ) = _is_wb_http200_order_dto_error(r)
+            if place_exc is None and code in (200, 201, 202, "OK") and not eq_http200_dto_err:
                 log_event(
                     "ORDER_RESP",
                     f"Webull {side} {symbol} ({_mask_last4(client_oid)}) -> HTTP {code}"
@@ -33196,7 +35181,9 @@ class WebullAdapter:
                 )
                 submitted_ok[symbol] = float(order_qty)
             elif retried_401_this_sym and _is_duplicate_client_oid_error(
-                code_v=code, exc_v=place_exc, resp_text=r_txt_w
+                code_v=(eq_http200_dto_code or code),
+                exc_v=place_exc,
+                resp_text=(r_txt_w or eq_http200_dto_msg),
             ):
                 self._pending_flatten_cids[(self.account_id, symbol)] = (
                     client_oid,
@@ -33249,6 +35236,21 @@ class WebullAdapter:
                     f"cleared pending tracker and armed fast re-sweep.",
                 )
                 continue
+            elif eq_http200_dto_err:
+                _record_webull_diag_event(
+                    stage="place_order",
+                    http_status=200,
+                    error_code=eq_http200_dto_code,
+                    reason="dto_error",
+                )
+                self._pending_flatten_cids.pop(
+                    (self.account_id, symbol), None
+                )
+                log_event(
+                    "WARN",
+                    f"Webull {side} {symbol} ({_mask_last4(client_oid)}) rejected via HTTP 200 error DTO "
+                    f"({eq_http200_dto_code}): {_clip_log_detail(eq_http200_dto_msg, 140)}",
+                )
             elif place_exc is None:
                 log_event(
                     "ORDER_RESP",
@@ -33645,6 +35647,9 @@ class WebullAdapter:
             if self.account_id != start_acct_id or broker_reconfig_in_progress:
                 return None, True, 0.0, {}, False
             if p_res.status_code == 429:
+                _record_webull_diag_event(
+                    stage="positions", http_status=429, reason="rate_limited_429"
+                )
                 c10, c60 = self._record_pos_429_and_stats()
                 now_p429 = time.time()
                 should_log_p429 = False
@@ -33672,9 +35677,25 @@ class WebullAdapter:
                 self.last_error = "HTTP 429"
                 return None, True, 0.0, {}, False
             if p_res.status_code != 200:
+                if (
+                    p_res.status_code == 401
+                    and bool(getattr(self, "_fast_token_adopted", False))
+                ):
+                    self._fast_token_adopted = False
+                    self.last_error = "HTTP 401"
+                    log_event(
+                        "SESSION",
+                        "Fast-adopted Webull token returned HTTP 401 on positions fetch — "
+                        "running full ClientInitializer handshake immediately.",
+                    )
+                    if self.reconnect_session(force_full_reinit=True):
+                        return self.fetch_account_data(pace_as_verify=pace_as_verify)
                 self.last_positions_fetch_ok = False
                 self.last_error = (
                     f"HTTP {p_res.status_code}: {getattr(p_res, 'text', '')[:80]}"
+                )
+                _record_webull_diag_event(
+                    stage="positions", http_status=p_res.status_code
                 )
                 p_lvl = (
                     "WARN"
@@ -33693,10 +35714,82 @@ class WebullAdapter:
 
             call_stage = "parse_positions"
             p_json = p_res.json()
+            p_dto_err, p_dto_code, p_dto_msg = _extract_webull_business_error(p_json)
+            if p_dto_err:
+                p_cls = classify_webull_error(
+                    http_status=200,
+                    error_code=p_dto_code,
+                    body_or_msg=p_dto_msg,
+                    stage="positions",
+                )
+                _record_webull_diag_event(
+                    stage="positions",
+                    http_status=200,
+                    error_code=p_dto_code,
+                    reason=(
+                        p_cls["reason"]
+                        if p_cls["reason"] != "unknown"
+                        else "dto_error"
+                    ),
+                )
+                if p_cls["reason"] == "rate_limited_429":
+                    c10, c60 = self._record_pos_429_and_stats()
+                    now_p429 = time.time()
+                    should_log_p429 = False
+                    with self._pos_pace_lock:
+                        if self._last_429_log_ts > now_p429:
+                            self._last_429_log_ts = 0.0
+                        if (now_p429 - self._last_429_log_ts) >= 30.0:
+                            self._last_429_log_ts = now_p429
+                            should_log_p429 = True
+                    if should_log_p429:
+                        log_event(
+                            "WARN",
+                            f"Webull rate limit (HTTP 200 DTO {p_dto_code}) — backing off 2.5s and holding last snapshot "
+                            f"{self._format_pos_429_stats_suffix(c10, c60)}.",
+                        )
+                    with self._cache_lock:
+                        cached_snap = (
+                            self._last_good_snapshot.get(start_acct_id)
+                            if self._snapshot_gen == snap_gen_at_start
+                            else None
+                        )
+                    if cached_snap and 0.0 <= (time.time() - cached_snap[0]) <= 15.0:
+                        self.last_snapshot_was_cached = True
+                        return cached_snap[1]
+                    self.last_error = "HTTP 429"
+                    return None, True, 0.0, {}, False
+                self.last_positions_fetch_ok = False
+                self.last_error = (
+                    f"HTTP 200 DTO error ({p_dto_code}): {p_dto_msg}"
+                )[:160]
+                log_event(
+                    "ERROR",
+                    f"Webull get_account_position HTTP 200 error DTO ({p_dto_code}): "
+                    f"{_clip_log_detail(p_dto_msg, 120)} — rejecting snapshot.",
+                )
+                return None, True, 0.0, {}, False
             pos_list = (
-                p_json if isinstance(p_json, list)
+                p_json
+                if isinstance(p_json, list)
                 else p_json.get("data", p_json.get("positions", []))
+                if isinstance(p_json, dict)
+                else None
             )
+            if not isinstance(pos_list, list):
+                self.last_positions_fetch_ok = False
+                self.last_error = "Webull positions payload missing list container"
+                _record_webull_diag_event(
+                    stage="positions",
+                    http_status=200,
+                    error_code="EMPTY_NULL_DATA",
+                    reason="dto_error",
+                )
+                log_event(
+                    "ERROR",
+                    "Webull get_account_position returned non-list positions payload — rejecting snapshot.",
+                )
+                return None, True, 0.0, {}, False
             wb_eq_sess_open = bool(is_any_equity_session_open(self.name))
             wb_opt_sess_open = bool(wb_eq_sess_open and is_market_hours())
 
@@ -34102,6 +36195,9 @@ class WebullAdapter:
             if self.account_id != start_acct_id or broker_reconfig_in_progress:
                 return None, True, 0.0, {}, False
             if b_res.status_code == 429:
+                _record_webull_diag_event(
+                    stage="balance", http_status=429, reason="rate_limited_429"
+                )
                 should_log_b429 = False
                 with self._pos_pace_lock:
                     now_b429 = time.time()
@@ -34147,8 +36243,24 @@ class WebullAdapter:
                 self.last_error = "HTTP 429"
                 return None, True, 0.0, {}, False
             if b_res.status_code != 200:
+                if (
+                    b_res.status_code == 401
+                    and bool(getattr(self, "_fast_token_adopted", False))
+                ):
+                    self._fast_token_adopted = False
+                    self.last_error = "HTTP 401"
+                    log_event(
+                        "SESSION",
+                        "Fast-adopted Webull token returned HTTP 401 on balance fetch — "
+                        "running full ClientInitializer handshake immediately.",
+                    )
+                    if self.reconnect_session(force_full_reinit=True):
+                        return self.fetch_account_data(pace_as_verify=pace_as_verify)
                 self.last_error = (
                     f"HTTP {b_res.status_code}: {getattr(b_res, 'text', '')[:80]}"
+                )
+                _record_webull_diag_event(
+                    stage="balance", http_status=b_res.status_code
                 )
                 b_lvl = (
                     "WARN"
@@ -34167,10 +36279,88 @@ class WebullAdapter:
 
             call_stage = "parse_balance"
             b_json = b_res.json()
+            b_dto_err, b_dto_code, b_dto_msg = _extract_webull_business_error(b_json)
+            if b_dto_err:
+                b_cls = classify_webull_error(
+                    http_status=200,
+                    error_code=b_dto_code,
+                    body_or_msg=b_dto_msg,
+                    stage="balance",
+                )
+                _record_webull_diag_event(
+                    stage="balance",
+                    http_status=200,
+                    error_code=b_dto_code,
+                    reason=(
+                        b_cls["reason"]
+                        if b_cls["reason"] != "unknown"
+                        else "dto_error"
+                    ),
+                )
+                if b_cls["reason"] == "rate_limited_429":
+                    should_log_b429 = False
+                    with self._pos_pace_lock:
+                        now_b429 = time.time()
+                        cur_bal_rl = float(
+                            getattr(self, "_bal_rate_limit_until", 0.0) or 0.0
+                        )
+                        if cur_bal_rl > (now_b429 + 10.0):
+                            cur_bal_rl = 0.0
+                        self._bal_rate_limit_until = max(
+                            cur_bal_rl,
+                            now_b429 + 2.5,
+                        )
+                        if self._last_429_log_ts > now_b429:
+                            self._last_429_log_ts = 0.0
+                        if (now_b429 - self._last_429_log_ts) >= 30.0:
+                            self._last_429_log_ts = now_b429
+                            should_log_b429 = True
+                    if should_log_b429:
+                        log_event(
+                            "WARN",
+                            f"Webull balance rate limit (HTTP 200 DTO {b_dto_code}) — backing off 2.5s and holding last snapshot.",
+                        )
+                    syn_res = _try_verify_balance_429_synthesis()
+                    if syn_res is not None:
+                        return syn_res
+                    with self._cache_lock:
+                        cached_snap = (
+                            self._last_good_snapshot.get(start_acct_id)
+                            if self._snapshot_gen == snap_gen_at_start
+                            else None
+                        )
+                    if cached_snap and 0.0 <= (time.time() - cached_snap[0]) <= 15.0:
+                        self.last_snapshot_was_cached = True
+                        return cached_snap[1]
+                    self.last_error = "HTTP 429"
+                    return None, True, 0.0, {}, False
+                self.last_error = (
+                    f"HTTP 200 DTO error ({b_dto_code}): {b_dto_msg}"
+                )[:160]
+                log_event(
+                    "ERROR",
+                    f"Webull get_account_balance HTTP 200 error DTO ({b_dto_code}): "
+                    f"{_clip_log_detail(b_dto_msg, 120)} — rejecting snapshot.",
+                )
+                return None, True, 0.0, {}, False
             b_data = (
                 b_json.get("data", b_json)
-                if isinstance(b_json, dict) else {}
+                if isinstance(b_json, dict)
+                else None
             )
+            if not isinstance(b_data, dict) or not _has_recognized_webull_balance_key(b_data):
+                self.last_error = "Webull balance payload missing recognized equity/cash keys"
+                _record_webull_diag_event(
+                    stage="balance",
+                    http_status=200,
+                    error_code="EMPTY_NULL_DATA",
+                    reason="dto_error",
+                )
+                log_event(
+                    "ERROR",
+                    "Webull get_account_balance payload missing recognized equity/cash keys — rejecting snapshot.",
+                )
+                return None, True, 0.0, {}, False
 
             raw_eq, cash_bal, bal_mkt_val = (
                 self._extract_webull_equity_and_cash(b_data)
@@ -34539,6 +36729,10 @@ class WebullAdapter:
             )
 
             self.last_error = ""
+            self._fast_token_adopted = False
+            self._last_reconnect_error = ""
+            self._last_reconnect_err_ts = 0.0
+            _record_webull_diag_event(ok_poll=True)
             res_tuple = (
                 adj_eq,
                 is_flat,
@@ -34567,7 +36761,26 @@ class WebullAdapter:
             return res_tuple
         except Exception as e:
             err_s = str(e)
+            if (
+                _is_wb_401(exc_v=e)
+                and bool(getattr(self, "_fast_token_adopted", False))
+            ):
+                self._fast_token_adopted = False
+                self.last_error = err_s
+                log_event(
+                    "SESSION",
+                    "Fast-adopted Webull token raised HTTP 401 during poll — "
+                    "running full ClientInitializer handshake immediately.",
+                )
+                if self.reconnect_session(force_full_reinit=True):
+                    return self.fetch_account_data(pace_as_verify=pace_as_verify)
             if _is_wb_429(exc_v=e):
+                _record_webull_diag_event(
+                    stage=(call_stage if call_stage in ("positions", "balance") else "other"),
+                    http_status=429,
+                    reason="rate_limited_429",
+                    exc=e,
+                )
                 if call_stage == "positions":
                     c10_ex, c60_ex = self._record_pos_429_and_stats()
                     should_log_pex = False
@@ -34651,6 +36864,10 @@ class WebullAdapter:
                 self.last_error = "HTTP 429"
                 return None, True, 0.0, {}, False
             self.last_error = err_s
+            _record_webull_diag_event(
+                stage=(call_stage if call_stage in ("positions", "balance") else "other"),
+                exc=e,
+            )
             ex_lvl = (
                 "WARN"
                 if (
@@ -35914,8 +38131,15 @@ def show_options_flatten_beta_waiver(parent=None, force_prompt=True):
 
 def show_broker_setup_wizard(broker_name, parent=None):
     """Step-by-step tailored guide & API Key setup dialog for Schwab or Webull."""
+    hide_all_tooltips()
     load_config()
     saved_ok = {"status": False}
+    verify_state = {
+        "busy": False,
+        "probe_dir": None,
+        "verified_key": "",
+        "verified_secret": "",
+    }
 
     wiz = tk.Tk() if parent is None else tk.Toplevel(parent)
     wiz.withdraw()
@@ -35949,8 +38173,8 @@ def show_broker_setup_wizard(broker_name, parent=None):
         portal_btn_lbl = "Open Schwab Developer Portal ↗"
         guide_title = "HOW TO GET YOUR SCHWAB CLIENT ID & SECRET (One-Time Setup)"
     else:
-        portal_url = "https://developer.webull.com/apis/docs/authentication/IndividualApplicationAPI"
-        portal_btn_lbl = "Open Webull API Setup Guide ↗"
+        portal_url = "https://www.webull.com/developer/center"
+        portal_btn_lbl = "Open Webull Developer Center ↗"
         guide_title = "HOW TO GET YOUR WEBULL OPENAPI KEYS (One-Time Setup)"
 
     make_stadium_button(
@@ -36126,9 +38350,11 @@ def show_broker_setup_wizard(broker_name, parent=None):
             1,
             [
                 [
-                    ("Log in to ", "#b8c7d9", ("Arial", 10, "bold"), None),
-                    ("Webull Web ➔ Account Management ➔ OpenAPI Management", "#ffffff", ("Arial", 10, "bold"), None),
-                    (".", "#b8c7d9", ("Arial", 10, "bold"), None),
+                    ("Open ", "#cbd5e1", ("Arial", 10, "bold"), None),
+                    ("webull.com/developer/center", "#bae6fd", ("Consolas", 10, "bold"), "#1a2636"),
+                    (", switch the top-left toggle to ", "#cbd5e1", ("Arial", 10, "bold"), None),
+                    ("live", "#bae6fd", ("Consolas", 10, "bold"), "#1a2636"),
+                    (" (not paperTrade), and confirm API approval.", "#cbd5e1", ("Arial", 10, "bold"), None),
                 ]
             ],
         )
@@ -36136,9 +38362,8 @@ def show_broker_setup_wizard(broker_name, parent=None):
             2,
             [
                 [
-                    ("Apply for a ", "#b8c7d9", ("Arial", 10, "bold"), None),
-                    ("Retail Trading API Key", "#7dd3fc", ("Arial", 10, "bold"), "#192536"),
-                    (" (typically approved within a few minutes).", "#b8c7d9", ("Arial", 10, "bold"), None),
+                    ("IP Whitelist: ", "#7dd3fc", ("Arial", 10, "bold"), None),
+                    ("Leave blank / unrestricted if you are on a residential or dynamic home ISP.", "#cbd5e1", ("Arial", 10, "bold"), None),
                 ]
             ],
         )
@@ -36146,11 +38371,13 @@ def show_broker_setup_wizard(broker_name, parent=None):
             3,
             [
                 [
-                    ("Generate your ", "#b8c7d9", ("Arial", 10, "bold"), None),
-                    ("App Key", "#ffffff", ("Arial", 10, "bold"), None),
-                    (" and ", "#b8c7d9", ("Arial", 10, "bold"), None),
-                    ("App Secret", "#ffffff", ("Arial", 10, "bold"), None),
-                    (" in the Webull portal and paste both into the fields below.", "#b8c7d9", ("Arial", 10, "bold"), None),
+                    ("Under ", "#cbd5e1", ("Arial", 10, "bold"), None),
+                    ("Access Credentials ➔ API Keys", "#bae6fd", ("Arial", 10, "bold"), "#1a2636"),
+                    (", check ", "#cbd5e1", ("Arial", 10, "bold"), None),
+                    ("Trading", "#bae6fd", ("Arial", 10, "bold"), "#1a2636"),
+                    (" (Required for Enforcer) + ", "#cbd5e1", ("Arial", 10, "bold"), None),
+                    ("Market Data", "#bae6fd", ("Arial", 10, "bold"), "#1a2636"),
+                    (" (Optional here; Recommended for linked PnL Journal 1m charts).", "#94a3b8", ("Arial", 9, "bold"), None),
                 ]
             ],
         )
@@ -36158,20 +38385,29 @@ def show_broker_setup_wizard(broker_name, parent=None):
             4,
             [
                 [
-                    ("Click ", "#b8c7d9", ("Arial", 10, "bold"), None),
-                    ("Save & Connect", "#69f0ae", ("Arial", 10, "bold"), None),
-                    (" below to verify your credentials and load your Webull trading accounts.", "#b8c7d9", ("Arial", 10, "bold"), None),
-                ]
+                    ("Optional — Free Quotes: ", "#7dd3fc", ("Arial", 10, "bold"), None),
+                    ("Under ", "#cbd5e1", ("Arial", 10, "bold"), None),
+                    ("Overview ➔ Advanced Quotes ➔ Market Data", "#bae6fd", ("Arial", 9, "bold"), "#1a2636"),
+                    (" (?mode=openApi),", "#94a3b8", ("Consolas", 9, "bold"), None),
+                ],
+                [
+                    ("claim free ", "#cbd5e1", ("Arial", 9, "bold"), None),
+                    ("Nasdaq Basic Non-Display", "#bae6fd", ("Arial", 9, "bold"), "#1a2636"),
+                    (" (Desktop/Mobile quotes are separate; paid OPRA/TotalView unnecessary; renews free annually).", "#94a3b8", ("Arial", 9, "bold"), None),
+                ],
             ],
         )
         _add_step_row(
             5,
             [
                 [
-                    ("⚠️ Mobile 2FA:", "#fbbf24", ("Arial", 10, "bold"), "#262115"),
-                    (" On first connection, check your ", "#b8c7d9", ("Arial", 10, "bold"), None),
-                    ("Webull Mobile App / SMS", "#ffffff", ("Arial", 10, "bold"), None),
-                    (" if prompted for a verification code.", "#b8c7d9", ("Arial", 10, "bold"), None),
+                    ("Paste your ", "#cbd5e1", ("Arial", 10, "bold"), None),
+                    ("App Key", "#ffffff", ("Arial", 10, "bold"), None),
+                    (" & ", "#cbd5e1", ("Arial", 10, "bold"), None),
+                    ("App Secret", "#ffffff", ("Arial", 10, "bold"), None),
+                    (" below and click ", "#cbd5e1", ("Arial", 10, "bold"), None),
+                    ("✓ Verify Connection", "#bae6fd", ("Arial", 10, "bold"), "#1a2636"),
+                    (" (approve Mobile/SMS 2FA on first connect if prompted).", "#94a3b8", ("Arial", 9, "bold"), None),
                 ]
             ],
         )
@@ -36239,9 +38475,28 @@ def show_broker_setup_wizard(broker_name, parent=None):
         highlightcolor="#38bdf8",
     ).grid(row=1, column=1, pady=6, padx=8, ipady=5)
 
+    def _cleanup_wizard_probe_only():
+        p_dir = verify_state.get("probe_dir")
+        verify_state["probe_dir"] = None
+        if p_dir:
+            _promote_or_cleanup_webull_probe_dir(p_dir, promote_to_live=False)
+
+    def _on_cancel_wiz(_event=None):
+        _cleanup_wizard_probe_only()
+        try:
+            wiz.destroy()
+        except Exception:
+            pass
+
+    wiz.protocol("WM_DELETE_WINDOW", _on_cancel_wiz)
+
     def save_keys(force_token_renew=False):
-        k = var_key.get().strip()
-        s = var_sec.get().strip()
+        if verify_state.get("busy"):
+            return
+        k = sanitize_api_credential(var_key.get())
+        s = sanitize_api_credential(var_sec.get())
+        var_key.set(k)
+        var_sec.set(s)
         if not k or not s:
             missing_pair = (
                 "Schwab Client ID and Client Secret"
@@ -36261,6 +38516,42 @@ def show_broker_setup_wizard(broker_name, parent=None):
                     log_event("SESSION", "User requested manual 7-day Schwab token renewal.")
                 except Exception:
                     pass
+        if broker_name == "WEBULL":
+            old_wb_k = sanitize_api_credential(
+                config["brokers"].get("WEBULL", {}).get("app_key", "")
+            )
+            wb_key_changed = bool(k != old_wb_k)
+            p_dir = verify_state.get("probe_dir")
+            verify_state["probe_dir"] = None
+            can_promote = bool(
+                p_dir
+                and verify_state.get("verified_key") == k
+                and verify_state.get("verified_secret") == s
+                and os.path.isfile(os.path.join(p_dir, "token.txt"))
+            )
+            if can_promote:
+                promoted = _promote_or_cleanup_webull_probe_dir(
+                    p_dir, promote_to_live=True
+                )
+                if promoted:
+                    config["brokers"]["WEBULL"]["token_key_sha12"] = _webull_app_key_sha12(k)
+                    if wb_key_changed:
+                        config["brokers"]["WEBULL"]["cached_accounts"] = []
+                elif wb_key_changed:
+                    _unlink_webull_token_file_safe(WEBULL_TOKEN_DIR)
+                    config["brokers"]["WEBULL"]["token_key_sha12"] = ""
+                    config["brokers"]["WEBULL"]["cached_accounts"] = []
+            else:
+                if p_dir:
+                    _promote_or_cleanup_webull_probe_dir(p_dir, promote_to_live=False)
+                if wb_key_changed:
+                    _unlink_webull_token_file_safe(WEBULL_TOKEN_DIR)
+                    config["brokers"]["WEBULL"]["token_key_sha12"] = ""
+                    config["brokers"]["WEBULL"]["cached_accounts"] = []
+                    log_event(
+                        "SESSION",
+                        "Webull App Key updated in Setup Wizard — cleared stale conf/token.txt & fingerprint.",
+                    )
         config["brokers"][broker_name]["app_key"] = k
         config["brokers"][broker_name]["app_secret"] = s
         config["active_broker"] = broker_name
@@ -36268,6 +38559,7 @@ def show_broker_setup_wizard(broker_name, parent=None):
         saved_ok["status"] = True
         wiz.destroy()
 
+    lbl_wb_verify_status = None
     if broker_name == "SCHWAB":
         rem_h = get_schwab_token_remaining_hours()
         if rem_h is not None and rem_h > 0:
@@ -36287,6 +38579,18 @@ def show_broker_setup_wizard(broker_name, parent=None):
             bg="#0d1117",
             anchor="w"
         ).pack(fill="x", pady=(6, 2))
+    else:
+        lbl_wb_verify_status = tk.Label(
+            wiz,
+            text="● Click '✓ Verify Connection' to test your Live credentials, Trading scope & Quote entitlement before saving.",
+            font=("Arial", 9, "bold"),
+            fg="#94a3b8",
+            bg="#0d1117",
+            anchor="w",
+            justify="left",
+            wraplength=690,
+        )
+        lbl_wb_verify_status.pack(fill="x", pady=(6, 2))
 
     btn_bar = tk.Frame(wiz, bg="#0d1117", pady=12)
     btn_bar.pack(fill="x")
@@ -36306,10 +38610,10 @@ def show_broker_setup_wizard(broker_name, parent=None):
         width=112,
         height=36,
         pad_x=28,
-        command=wiz.destroy,
+        command=_on_cancel_wiz,
     ).pack(side="left")
 
-    make_stadium_button(
+    btn_save_connect = make_stadium_button(
         btn_bar,
         text=f"🚀 Save & Connect {broker_name} >>",
         font=("Arial", 10, "bold"),
@@ -36325,7 +38629,102 @@ def show_broker_setup_wizard(broker_name, parent=None):
         height=36,
         pad_x=32,
         command=lambda: save_keys(force_token_renew=False),
-    ).pack(side="right")
+    )
+    btn_save_connect.pack(side="right")
+
+    if broker_name == "WEBULL":
+        btn_verify_wb = None
+
+        def _on_verify_webull():
+            if verify_state.get("busy"):
+                return
+            k_v = sanitize_api_credential(var_key.get())
+            s_v = sanitize_api_credential(var_sec.get())
+            var_key.set(k_v)
+            var_sec.set(s_v)
+            if not k_v or not s_v:
+                if lbl_wb_verify_status is not None:
+                    lbl_wb_verify_status.config(
+                        text="✗ Please paste both your Webull App Key and App Secret first.",
+                        fg="#f87171",
+                    )
+                return
+            _cleanup_wizard_probe_only()
+            verify_state["busy"] = True
+            if btn_verify_wb is not None:
+                btn_verify_wb.config(text="⏳ Verifying...", state="disabled")
+            if btn_save_connect is not None:
+                btn_save_connect.config(state="disabled")
+            if lbl_wb_verify_status is not None:
+                lbl_wb_verify_status.config(
+                    text="⏳ Verifying Webull Live credentials, Trading scope & Quotes (AAPL probe)...",
+                    fg="#7dd3fc",
+                )
+
+            def _probe_worker():
+                res_dict = _run_webull_wizard_verify_probe(
+                    k_v, s_v, live_adapter=active_adapter, cfg=config
+                )
+
+                def _apply_probe():
+                    verify_state["busy"] = False
+                    try:
+                        if not wiz.winfo_exists():
+                            _promote_or_cleanup_webull_probe_dir(
+                                res_dict.get("probe_dir"), promote_to_live=False
+                            )
+                            return
+                    except Exception:
+                        _promote_or_cleanup_webull_probe_dir(
+                            res_dict.get("probe_dir"), promote_to_live=False
+                        )
+                        return
+                    if btn_verify_wb is not None:
+                        btn_verify_wb.config(text="✓ Verify Connection", state="normal")
+                    if btn_save_connect is not None:
+                        btn_save_connect.config(state="normal")
+                    if res_dict.get("ok"):
+                        verify_state["probe_dir"] = res_dict.get("probe_dir")
+                        verify_state["verified_key"] = res_dict.get("verified_key", "")
+                        verify_state["verified_secret"] = res_dict.get("verified_secret", "")
+                    else:
+                        verify_state["probe_dir"] = None
+                        verify_state["verified_key"] = ""
+                        verify_state["verified_secret"] = ""
+                    if lbl_wb_verify_status is not None:
+                        lbl_wb_verify_status.config(
+                            text=res_dict.get("status_text", ""),
+                            fg=res_dict.get("status_color", "#cbd5e1"),
+                        )
+
+                try:
+                    wiz.after(0, _apply_probe)
+                except Exception:
+                    verify_state["busy"] = False
+                    _promote_or_cleanup_webull_probe_dir(
+                        res_dict.get("probe_dir"), promote_to_live=False
+                    )
+
+            threading.Thread(target=_probe_worker, daemon=True).start()
+
+        btn_verify_wb = make_stadium_button(
+            btn_bar,
+            text="✓ Verify Connection",
+            font=("Arial", 10, "bold"),
+            fill_color="#141820",
+            fill_top_color="#1c212b",
+            border_color="#38bdf8",
+            hover_fill="#182230",
+            hover_fill_top="#202e40",
+            hover_border="#7dd3fc",
+            fg="#bae6fd",
+            canvas_bg="#0d1117",
+            width=178,
+            height=36,
+            pad_x=24,
+            command=_on_verify_webull,
+        )
+        btn_verify_wb.pack(side="right", padx=(0, 10))
 
     if broker_name == "SCHWAB" and os.path.exists(SCHWAB_TOKEN_PATH):
         make_stadium_button(
@@ -36376,6 +38775,43 @@ def _is_transient_startup_auth_error(broker_name, exc):
     ):
         return False
     if b_up == "WEBULL":
+        # Pending/rejected 2FA and deterministic IP/key/permission errors must NOT multiply across retries
+        # (unless error_create_token/error_check_token is merely wrapping a temporary HTTP 5xx server outage)
+        has_wb_5xx = bool(re.search(r"(?<![a-z0-9])50[0234](?![a-z0-9])", err_l))
+        if (
+            any(
+                k in err_l
+                for k in (
+                    "error_init_token",
+                    "ip_not",
+                    "whitelist",
+                    "sign_invalid",
+                    "invalid_app_key",
+                    "app_key_invalid",
+                    "no_trade_permission",
+                    "app_not_approved",
+                )
+            )
+            or (
+                not has_wb_5xx
+                and (
+                    "error_create_token" in err_l
+                    or bool(
+                        re.search(
+                            r"(?<![a-z0-9_])error_check_token(?![a-z0-9_])",
+                            err_l,
+                        )
+                    )
+                )
+            )
+            or bool(
+                re.search(
+                    r"(?<![a-z0-9])403(?![a-z0-9])",
+                    err_l,
+                )
+            )
+        ):
+            return False
         return any(
             k in err_l
             for k in (
@@ -36383,7 +38819,6 @@ def _is_transient_startup_auth_error(broker_name, exc):
                 "unauthorized",
                 "invalid credentials",
                 "error_check_token_enable",
-                "error_init_token",
                 "500",
                 "502",
                 "503",
@@ -36465,6 +38900,11 @@ def connect_broker_adapter(
     max_attempts = 1 + len(retry_delays)
     for attempt_idx in range(max_attempts):
         try:
+            prev_wb_sha12 = (
+                str(b_cfg.get("token_key_sha12") or "")
+                if broker_name == "WEBULL"
+                else ""
+            )
             if broker_name == "SCHWAB":
                 adapter = SchwabAdapter(b_cfg["app_key"], b_cfg["app_secret"])
             else:
@@ -36493,7 +38933,14 @@ def connect_broker_adapter(
 
             saved_acct = b_cfg.get("selected_account_id", "")
             valid_ids = [a["id"] for a in adapter.accounts]
-            cfg_dirty = False
+            cfg_dirty = bool(
+                broker_name == "WEBULL"
+                and str(
+                    config.get("brokers", {}).get("WEBULL", {}).get("token_key_sha12")
+                    or ""
+                )
+                != prev_wb_sha12
+            )
             if saved_acct in valid_ids:
                 adapter.account_id = saved_acct
             elif valid_ids:
@@ -36556,14 +39003,21 @@ def connect_broker_adapter(
         )
         return None
     log_event("ERROR", f"{broker_name} connection error: {e}")
-    extra_hint = (
-        "\n\n⚠️ NOTE FOR WEBULL USERS:\n"
-        "1. Check your Webull mobile app / SMS! Webull may send a 2FA code prompt "
-        "the first time your API keys are used.\n"
-        "2. Once you approve the 2FA code (or disable API 2FA in Webull portal), "
-        "click 'No' to open Pre-Flight settings or 'Yes' to re-enter keys."
-        if broker_name == "WEBULL" else ""
-    )
+    if broker_name == "WEBULL":
+        wb_err_cls = classify_webull_error(
+            http_status=getattr(e, "http_status", None),
+            error_code=str(getattr(e, "error_code", "") or ""),
+            body_or_msg=str(e or ""),
+            stage="connect",
+        )
+        extra_hint = (
+            f"\n\n⚠️ WEBULL TROUBLESHOOTING ({wb_err_cls['safe_code']}):\n"
+            f"• {wb_err_cls['user_hint']}\n"
+            "• Quick Checklist: webull.com/developer/center -> top-left toggle 'live', "
+            "leave IP Whitelist blank on home ISPs, and check 'Trading' under Access Credentials -> API Keys."
+        )
+    else:
+        extra_hint = ""
     retry = messagebox.askyesno(
         f"{broker_name} Connection Error",
         f"Could not authenticate with {broker_name}:\n\n{e}{extra_hint}\n\n"
@@ -37844,7 +40298,17 @@ def _classify_poll_auth_error(broker_name, err_lower):
                 "invalid credentials",
                 "error_check_token_enable",
                 "error_init_token",
-                "sign",
+                "error_create_token",
+            )
+        ) or bool(
+            re.search(
+                r"(?<![a-z0-9_])error_check_token(?![a-z0-9_])",
+                err_l,
+            )
+        ) or bool(
+            re.search(
+                r"(?<![a-z0-9])sign(?:ature|_invalid|_error)?(?![a-z0-9])",
+                err_l,
             )
         ):
             return "auth_transient"
@@ -37870,11 +40334,12 @@ def _classify_poll_auth_error(broker_name, err_lower):
 
 
 def _format_disconnect_alarm_copy(
-    is_tok_exp, is_wb_auth_err, auth_fail_count, total_fail_count
+    is_tok_exp, is_wb_auth_err, auth_fail_count, total_fail_count, wb_reason=""
 ):
     """Returns (base_prefix, reason_msg, voice_msg, pill_lbl_1, pill_lbl_2, is_hard_keys)
     so Attempt #2+ alerts, Attempt #N rewrites, and escalations stay uniform."""
     att = max(1, int(total_fail_count))
+    wb_r = str(wb_reason or "").strip().lower()
     if is_tok_exp:
         pfx = "BROKER TOKEN EXPIRED — RESTART APP TO RE-LOGIN"
         return (
@@ -37883,6 +40348,36 @@ def _format_disconnect_alarm_copy(
             "Warning. Broker token expired. Please restart Enforcer to log in.",
             "TOKEN",
             "EXPIRED",
+            True,
+        )
+    if wb_r == "token_rejected":
+        pfx = "WEBULL 2FA / TOKEN PENDING — APPROVE IN APP"
+        return (
+            pfx,
+            f"{pfx} (ATTEMPT #{att})",
+            "Warning. Webull two-factor token verification is pending. Approve in the Webull app.",
+            "AUTH",
+            f"2FA #{att}",
+            bool(int(auth_fail_count) >= 6 or att >= 6),
+        )
+    if wb_r == "ip_rejected":
+        pfx = "WEBULL IP REJECTED (403) — CHECK IP WHITELIST"
+        return (
+            pfx,
+            f"{pfx} (ATTEMPT #{att})",
+            "Warning. Webull rejected your IP address. Check your API IP whitelist.",
+            "AUTH",
+            "IP 403",
+            True,
+        )
+    if wb_r == "permission_missing":
+        pfx = "WEBULL PERMISSION BLOCKED (403) — CHECK API SCOPES"
+        return (
+            pfx,
+            f"{pfx} (ATTEMPT #{att})",
+            "Warning. Webull API permissions are blocked. Check your Trading scope in the developer portal.",
+            "AUTH",
+            "PERM 403",
             True,
         )
     if is_wb_auth_err:
@@ -37929,6 +40424,9 @@ def is_disconnect_alarm_reason(reason):
             "TOKEN EXPIRED",
             "AUTH/GATEWAY",
             "KEYS REJECTED",
+            "2FA / TOKEN PENDING",
+            "IP REJECTED",
+            "PERMISSION BLOCKED",
         )
     )
 
@@ -58371,6 +60869,11 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
 
     while True:
         _touch_data_loop_heartbeat()
+        if _config_save_retry_pending and _config_loaded_once:
+            try:
+                save_config(config)
+            except Exception:
+                pass
         poll_sec = 2
         poll_ad = None
         snap_was_cached = False
@@ -61527,6 +64030,42 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     is_wb_auth_err = is_webull_poll and (
                         auth_kind == "auth_transient"
                     )
+                    wb_err_reason = ""
+                    is_wb_403_poll = False
+                    if is_webull_poll:
+                        wb_cls_poll = classify_webull_error(
+                            body_or_msg=raw_err, stage="positions"
+                        )
+                        wb_err_reason = wb_cls_poll.get("reason", "")
+                        last_rc_err = str(
+                            getattr(poll_ad, "_last_reconnect_error", "") or ""
+                        ).strip()
+                        last_rc_ts = float(
+                            getattr(poll_ad, "_last_reconnect_err_ts", 0.0)
+                            or 0.0
+                        )
+                        if (
+                            last_rc_err
+                            and 0.0 <= (time.time() - last_rc_ts) <= 180.0
+                        ):
+                            wb_cls_rc = classify_webull_error(
+                                body_or_msg=last_rc_err, stage="reconnect"
+                            )
+                            if wb_cls_rc.get("reason") in (
+                                "token_rejected",
+                                "ip_rejected",
+                                "permission_missing",
+                            ):
+                                wb_err_reason = wb_cls_rc["reason"]
+                        is_wb_403_poll = wb_err_reason in (
+                            "ip_rejected",
+                            "permission_missing",
+                        ) or bool(
+                            re.search(
+                                r"(?<![a-z0-9])403(?![a-z0-9])",
+                                err_lower,
+                            )
+                        )
                     is_auth_grace_2 = (
                         not is_tok_exp
                         and auth_kind == "auth_transient"
@@ -61537,8 +64076,22 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         consecutive_api_failures == 1 and not is_tok_exp
                     ) or is_auth_grace_2:
                         att_g = consecutive_api_failures
-                        if is_wb_auth_err:
-                            if hasattr(poll_ad, "_flush_wb_http_session"):
+                        if is_wb_auth_err or is_wb_403_poll:
+                            adopted_disk_tok = False
+                            if (
+                                is_wb_auth_err
+                                and att_g == 1
+                                and hasattr(poll_ad, "try_adopt_fresher_disk_token")
+                            ):
+                                try:
+                                    adopted_disk_tok = bool(
+                                        poll_ad.try_adopt_fresher_disk_token()
+                                    )
+                                except Exception:
+                                    adopted_disk_tok = False
+                            if not adopted_disk_tok and hasattr(
+                                poll_ad, "_flush_wb_http_session"
+                            ):
                                 try:
                                     poll_ad._flush_wb_http_session()
                                 except Exception:
@@ -61607,17 +64160,33 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     elif is_tok_exp or consecutive_api_failures >= 2:
                         att = consecutive_api_failures
                         if not is_tok_exp and hasattr(poll_ad, "reconnect_session"):
-                            should_reinit_wb = is_wb_auth_err and (
+                            should_reinit_wb = (is_wb_auth_err or is_wb_403_poll) and (
                                 att == 3 or att % 6 == 0
                             )
-                            should_reinit_std = (not is_wb_auth_err) and (
-                                att == 2 or att % 3 == 0
-                            )
+                            should_reinit_std = (
+                                not is_wb_auth_err and not is_wb_403_poll
+                            ) and (att == 2 or att % 3 == 0)
                             if should_reinit_wb or should_reinit_std:
                                 try:
                                     poll_ad.reconnect_session()
                                 except Exception:
                                     pass
+                                if is_webull_poll:
+                                    post_rc_err = str(
+                                        getattr(poll_ad, "_last_reconnect_error", "")
+                                        or ""
+                                    ).strip()
+                                    if post_rc_err:
+                                        wb_cls_post = classify_webull_error(
+                                            body_or_msg=post_rc_err,
+                                            stage="reconnect",
+                                        )
+                                        if wb_cls_post.get("reason") in (
+                                            "token_rejected",
+                                            "ip_rejected",
+                                            "permission_missing",
+                                        ):
+                                            wb_err_reason = wb_cls_post["reason"]
                             elif hasattr(poll_ad, "_flush_wb_http_session"):
                                 try:
                                     poll_ad._flush_wb_http_session()
@@ -61635,6 +64204,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             is_wb_auth_err,
                             _consecutive_auth_failures,
                             att,
+                            wb_reason=wb_err_reason,
                         )
                         col_2_bg = "#7b241c" if is_hard_keys else "#92400e"
                         n_cols = max(1, len(get_active_hud_columns(config)))
@@ -71020,6 +73590,13 @@ def show_preflight_window(
         sanitized_txt = sanitize_log_for_export(
             raw_txt, redact_tester_id=(not bool(report_header))
         )
+        wb_diag_trailer = format_webull_diagnostics_trailer(
+            active_broker=str(
+                var_broker.get() or config.get("active_broker", "SCHWAB")
+            )
+        )
+        if wb_diag_trailer:
+            sanitized_txt = f"{sanitized_txt}{wb_diag_trailer}"
         if report_header:
             sanitized_txt = f"{report_header}{sanitized_txt}"
         if extra_tail:
@@ -71467,6 +74044,12 @@ def show_preflight_window(
                 with open(LOG_PATH, "r", encoding="utf-8", errors="replace") as f:
                     raw_today = f.read()
                 san_today = sanitize_log_for_export(raw_today)
+                wb_diag_snap = get_webull_diagnostics_snapshot()
+                wb_diag_trailer = format_webull_diagnostics_trailer(
+                    active_broker=active_b
+                )
+                if wb_diag_trailer:
+                    san_today = f"{san_today}{wb_diag_trailer}"
                 prior_block, prior_date_str = _get_selected_prior_block()
                 att_lbl = (
                     f"Today ({get_today_str()}) + Prior Day ({prior_fname})"
@@ -71558,6 +74141,7 @@ def show_preflight_window(
                         "report_type": "bug_report",
                         "contact": safe_contact_str,
                         "description": safe_desc_str,
+                        "webull_diagnostics": wb_diag_snap,
                     },
                 )
 
@@ -72064,6 +74648,11 @@ def show_preflight_window(
             active_b = str(
                 var_broker.get() or config.get("active_broker", "SCHWAB")
             )
+            wb_diag_trailer = format_webull_diagnostics_trailer(
+                active_broker=active_b
+            )
+            if wb_diag_trailer:
+                sanitized_txt = f"{sanitized_txt}{wb_diag_trailer}"
             upload_fname = f"enforcer_log_{get_today_str()}_manual_sanitized.txt"
 
             try:
@@ -82394,20 +84983,28 @@ def show_preflight_window(
                     "hdr_blue",
                 )
                 s2 = [
-                    ("    1. Enable 'Trade' Scope in Webull OpenAPI Management:\n", ("body",)),
-                    ("       Log in to Webull (", ("body",)),
-                    (" My Account -> OpenAPI Management ", ("body", "pill_blue")),
-                    (") and confirm your Application has\n       the ", ("body",)),
-                    (" Trade ", ("body", "pill_green")),
-                    (" permission box checked alongside ", ("body",)),
-                    (" Read ", ("body", "pill_blue")),
-                    (".\n", ("body",)),
-                    ("    2. Update Your App Key & Secret if You Changed Permissions:\n", ("body",)),
-                    ("       If your key was created as Read-Only, generate/copy your updated key pair and click\n       ", ("body",)),
+                    ("    1. Confirm Live Mode & Trading Scope at ", ("body",)),
+                    (" webull.com/developer/center ", ("body", "pill_blue")),
+                    (":\n", ("body",)),
+                    ("       Switch the top-left toggle to ", ("body",)),
+                    (" live ", ("body", "pill_blue")),
+                    (" (not paperTrade), then open ", ("body",)),
+                    (" Access Credentials ➔ API Keys ", ("body", "pill_blue")),
+                    ("\n       and confirm ", ("body",)),
+                    (" Trading ", ("body", "pill_green")),
+                    (" is checked (add ", ("body",)),
+                    (" Market Data ", ("body", "pill_blue")),
+                    (" for optional Extended-Hours quotes / PnL Journal 1m charts).\n", ("body",)),
+                    ("    2. Check IP Whitelist & Re-Verify Credentials:\n", ("body",)),
+                    ("       Leave IP Whitelist blank on dynamic home ISPs. If you updated scopes, click\n       ", ("body",)),
                     (" 🔑 Configure Webull API Keys ", ("body", "pill_blue")),
-                    (" below to reconnect.\n", ("body",)),
-                    ("    3. Confirm Account Trading Approval:\n", ("body",)),
-                    ("       Ensure your selected Webull account is approved for OpenAPI trading and has no closing-only restriction.", ("body",)),
+                    (" below and run ", ("body",)),
+                    (" ✓ Verify Connection ", ("body", "pill_blue")),
+                    (".\n", ("body",)),
+                    ("    3. Optional Free Quote Entitlement & Account Status:\n", ("body",)),
+                    ("       For live quotes, claim free ", ("body",)),
+                    (" Nasdaq Basic Non-Display ", ("body", "pill_blue")),
+                    (" under Overview ➔ Advanced Quotes ➔ Market Data\n       (renews free annually; paid OPRA/TotalView not needed) and verify your Webull account is live-trading approved.", ("body",)),
                 ]
             else:
                 txt_box.insert(
