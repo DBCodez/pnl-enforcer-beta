@@ -5,7 +5,7 @@ Not financial advice; no guarantee of loss prevention; not affiliated with Schwa
 See LICENSE.txt for full terms, limitation of liability, and indemnification.
 """
 
-APP_VERSION = "0.9.115"
+APP_VERSION = "0.9.116"
 
 import os
 import io
@@ -106,26 +106,47 @@ if _orig_tk_var_del is not None:
 
     tk.Variable.__del__ = _safe_tk_var_del
 
-# Test-only env-gated headless Tk shim: strictly inert in production runs
-# (active ONLY when a test runner explicitly sets ENFORCER_HEADLESS_TEST=1
-# and has not already installed the test harness shim in-process).
-if (
-    os.environ.get("ENFORCER_HEADLESS_TEST") == "1"
-    and not getattr(tk.Tk, "_enforcer_headless_installed", False)
-):
+# Standalone non-__main__ headless Tk guard:
+# - Production launches (__main__ / __mp_main__) immediately scrub any stray
+#   ENFORCER_HEADLESS_TEST env var and NEVER install the headless hook so the
+#   live HUD and lockout modals can never be hidden or silenced.
+# - Non-__main__ imports auto-arm headless protection (unless explicitly opted
+#   out via ENFORCER_HEADLESS_TEST=0, frozen, already having a Tk root, or
+#   re-importing the active __main__ script) and install a Win32 WH_CBT kernel
+#   veto + fail-fast OS modal/launch guards.
+if __name__ in ("__main__", "__mp_main__"):
+    os.environ.pop("ENFORCER_HEADLESS_TEST", None)
+else:
+    def _hl_should_install():
+        if getattr(tk.Tk, "_enforcer_headless_installed", False):
+            return False
+        v = os.environ.get("ENFORCER_HEADLESS_TEST")
+        if v == "0":
+            return False
+        if v == "1":
+            return True
+        if getattr(sys, "frozen", False) or getattr(tk, "_default_root", None) is not None:
+            return False
+        mf = getattr(sys.modules.get("__main__"), "__file__", None)
+        if mf and os.path.normcase(os.path.realpath(mf)) == os.path.normcase(os.path.realpath(__file__)):
+            return False
+        return True
+
     def _install_enforcer_headless_tk_hook():
         import weakref as _hl_weakref
 
         _hl_tops = _hl_weakref.WeakSet()
         _hl_grab = {}
         _hl_focus = {}
-        _cbt_ref_box = [None, 0]
+        _cbt_ref_box = [None, 0, 0]  # [proc_ref, hook_handle, veto_count]
 
         if os.name == "nt":
             try:
                 import ctypes.wintypes as _hl_wt
-                _u32 = ctypes.windll.user32
-                _k32 = ctypes.windll.kernel32
+                _u32 = ctypes.WinDLL("user32")
+                _k32 = ctypes.WinDLL("kernel32")
+                _k32.GetCurrentThreadId.argtypes = []
+                _k32.GetCurrentThreadId.restype = _hl_wt.DWORD
                 _get_l = getattr(_u32, "GetWindowLongPtrW", _u32.GetWindowLongW)
                 _set_l = getattr(_u32, "SetWindowLongPtrW", _u32.SetWindowLongW)
                 _get_l.argtypes = [ctypes.c_ssize_t, ctypes.c_int]
@@ -140,6 +161,7 @@ if (
                 _u32.CallNextHookEx.argtypes = [ctypes.c_ssize_t, ctypes.c_int, ctypes.c_ssize_t, ctypes.c_ssize_t]
                 _u32.CallNextHookEx.restype = ctypes.c_ssize_t
                 _u32.UnhookWindowsHookEx.argtypes = [ctypes.c_ssize_t]
+                _u32.UnhookWindowsHookEx.restype = ctypes.c_int
 
                 def _cbt(code, wp, lp):
                     if code == 3 and wp:
@@ -149,6 +171,9 @@ if (
                                 _set_l(wp, -20, (ex | 0x08000000 | 0x00000080) & ~0x00040000)
                         except Exception:
                             pass
+                    elif code in (5, 9):
+                        _cbt_ref_box[2] += 1
+                        return 1
                     return _u32.CallNextHookEx(_cbt_ref_box[1], code, wp, lp)
 
                 _cbt_ref_box[0] = _HP(_cbt)
@@ -156,7 +181,7 @@ if (
                     _u32.SetWindowsHookExW(5, _cbt_ref_box[0], 0, _k32.GetCurrentThreadId()) or 0
                 )
                 if _cbt_ref_box[1]:
-                    atexit.register(lambda _h=_cbt_ref_box: _h[1] and _u32.UnhookWindowsHookEx(_h[1]))
+                    atexit.register(lambda _h=_cbt_ref_box, _u=_u32: _h[1] and _u.UnhookWindowsHookEx(_h[1]))
             except Exception:
                 pass
 
@@ -177,6 +202,7 @@ if (
             if prev != w._hl_mapped:
                 try:
                     if w.winfo_exists():
+                        w.winfo_id()
                         w.event_generate("<Map>" if w._hl_mapped else "<Unmap>")
                 except Exception:
                     pass
@@ -237,6 +263,24 @@ if (
                         rem.extend((k, v))
                 return _hl_orig_wm_attrs(self, *rem) if rem else ""
             return _hl_orig_wm_attrs(self, *args)
+
+        def _iconbitmap(self, bitmap=None, default=None):
+            if default is not None:
+                self._hl_iconbitmap_default = str(default)
+                return ""
+            if bitmap is not None:
+                self._hl_iconbitmap = str(bitmap)
+                return ""
+            return getattr(self, "_hl_iconbitmap", "")
+
+        def _iconphoto(self, *a, **kw):
+            return None
+
+        def _transient(self, master=None):
+            if master is None:
+                return getattr(self, "_hl_transient", "")
+            self._hl_transient = str(master) if master else ""
+            return ""
 
         def _ismapped(self):
             if isinstance(self, (tk.Tk, tk.Toplevel)):
@@ -313,6 +357,30 @@ if (
                 except Exception:
                     pass
 
+        def _hl_blocked_os_call(*_a, **_kw):
+            raise RuntimeError("Blocked interactive OS modal/launch during headless enforcer import")
+
+        for _mb_name in (
+            "showinfo",
+            "showwarning",
+            "showerror",
+            "askyesno",
+            "askokcancel",
+            "askretrycancel",
+            "askquestion",
+            "askyesnocancel",
+        ):
+            setattr(messagebox, _mb_name, _hl_blocked_os_call)
+        try:
+            import tkinter.filedialog as _hl_fd
+            for _fd_name in ("askdirectory", "askopenfilename", "asksaveasfilename"):
+                setattr(_hl_fd, _fd_name, _hl_blocked_os_call)
+        except Exception:
+            pass
+        webbrowser.open = _hl_blocked_os_call
+        if os.name == "nt" and hasattr(os, "startfile"):
+            os.startfile = _hl_blocked_os_call
+
         tk.Tk.__init__ = _tk_init
         tk.Toplevel.__init__ = _tl_init
         tk.Wm.withdraw = tk.Wm.wm_withdraw = _withdraw
@@ -320,11 +388,15 @@ if (
         tk.Wm.deiconify = tk.Wm.wm_deiconify = _deiconify
         tk.Wm.state = tk.Wm.wm_state = _state
         tk.Wm.attributes = tk.Wm.wm_attributes = _attrs
+        tk.Wm.iconbitmap = tk.Wm.wm_iconbitmap = _iconbitmap
+        tk.Wm.iconphoto = tk.Wm.wm_iconphoto = _iconphoto
+        tk.Wm.transient = tk.Wm.wm_transient = _transient
         tk.Misc.winfo_ismapped = _ismapped
         tk.Misc.winfo_viewable = _ismapped
         tk.Misc.lift = tk.Misc.tkraise = _lift
-        tk.Misc.focus_force = tk.Misc.focus_set = _focus_set
+        tk.Misc.focus = tk.Misc.focus_force = tk.Misc.focus_set = _focus_set
         tk.Misc.focus_get = _focus_get
+        tk.Misc.wait_visibility = lambda self, window=None: None
         tk.Misc.grab_set = tk.Misc.grab_set_global = _grab_set
         tk.Misc.grab_release = _grab_release
         tk.Misc.grab_current = _grab_current
@@ -332,9 +404,20 @@ if (
         tk.Misc.update_idletasks = lambda self: (_hl_orig_updi(self), _sync_mapped_on_upd(self))[0]
         tk.Tk.destroy = lambda self: (_clear_refs(self), _hl_orig_tk_destroy(self))[1]
         tk.BaseWidget.destroy = lambda self: (_clear_refs(self), _hl_orig_bw_destroy(self))[1]
+        tk.Tk._enforcer_headless_cbt_ok = bool(_cbt_ref_box[1])
+        tk.Tk._enforcer_headless_veto_count = staticmethod(lambda _b=_cbt_ref_box: int(_b[2]))
         tk.Tk._enforcer_headless_installed = True
 
-    _install_enforcer_headless_tk_hook()
+    if _hl_should_install():
+        if os.environ.get("ENFORCER_HEADLESS_TEST") != "1":
+            try:
+                sys.stderr.write(
+                    "[HEADLESS] enforcer imported as non-__main__ module; "
+                    "headless Tk guard active (set ENFORCER_HEADLESS_TEST=0 to show UI).\n"
+                )
+            except Exception:
+                pass
+        _install_enforcer_headless_tk_hook()
 
 # ==========================================
 # 1. DYNAMIC USER PATHS (NO HARDCODED KEYS)
@@ -4236,6 +4319,7 @@ SPOTLIGHT_PF_TARGET_KEYS = frozenset(
         "btn_undo_edits",
         "btn_done_today_pill",
         "btn_commit_today_pill",
+        "btn_verbal_warnings",
         "btn_logs_menu",
         "btn_report_bug",
         "btn_privacy_mode",
@@ -4246,6 +4330,27 @@ SPOTLIGHT_PF_TARGET_KEYS = frozenset(
         "c3:recheck_trade_perm",
         "c3:open_demo_pad",
     }
+)
+
+SPOTLIGHT_PF_ALL_MODE_KEYS = (
+    "capsule_broker",
+    "btn_logs_menu",
+    "btn_report_bug",
+    "btn_privacy_mode",
+    "btn_preset_menu",
+    "btn_tilt_filter",
+    "btn_session_pacing",
+    "btn_weekly_limit",
+    "btn_review_ignored",
+    "btn_commit_today_pill",
+    "btn_done_today_pill",
+    "btn_verbal_warnings",
+    "btn_prefs_card3",
+    "btn_undo_edits",
+    "btn_alarms_only",
+    "c3:edit_api_keys",
+    "c3:recheck_trade_perm",
+    "c3:open_demo_pad",
 )
 
 SPOTLIGHT_PREFS_TARGET_KEYS = frozenset(
@@ -4259,7 +4364,122 @@ SPOTLIGHT_PREFS_TARGET_KEYS = frozenset(
     }
 )
 
+# Closed accounting maps verified by Suite 9 AST parity against show_preflight_window
+# and open_preferences_audio_dialog so no future control can be added silently.
+SPOTLIGHT_EXEMPT_REASONS = frozenset({"pre_catalog", "action", "declined"})
+
+SPOTLIGHT_PF_CONTROL_MAP = {
+    "btn_session_pacing": "btn_session_pacing",
+    "btn_weekly_limit": "btn_weekly_limit",
+    "btn_preset_menu": "btn_preset_menu",
+    "btn_prefs_card3": "btn_prefs_card3",
+    "btn_review_ignored": "btn_review_ignored",
+    "btn_undo_edits": "btn_undo_edits",
+    "btn_done_today_pill": "btn_done_today_pill",
+    "btn_commit_today_pill": "btn_commit_today_pill",
+    "btn_verbal_warnings": "btn_verbal_warnings",
+    "btn_logs_menu": "btn_logs_menu",
+    "btn_report_bug": "btn_report_bug",
+    "btn_privacy_mode": "btn_privacy_mode",
+    "btn_tilt_filter": "btn_tilt_filter",
+    "btn_alarms_only": "btn_alarms_only",
+}
+
+SPOTLIGHT_PF_CUSTOM_TARGETS = frozenset(
+    {
+        "ratchet_pills",
+        "fp_full_plan",
+        "capsule_broker",
+        "c3:edit_api_keys",
+        "c3:recheck_trade_perm",
+        "c3:open_demo_pad",
+    }
+)
+
+SPOTLIGHT_PF_EXEMPT_CONTROLS = {
+    "hud_cols_btn": "pre_catalog",
+    "badge_pill": "pre_catalog",
+    "w1": "pre_catalog",
+    "w2": "pre_catalog",
+    "cb_open_flat": "pre_catalog",
+    "cb_tilt_cd": "pre_catalog",
+    "cb_open_cd": "pre_catalog",
+    "cb_day_flat": "pre_catalog",
+    "cb_opt_flat": "pre_catalog",
+    "cb_kill_tos": "pre_catalog",
+    "cb_kill_wb": "pre_catalog",
+    "cb_lock_os": "pre_catalog",
+    "btn_reanchor_pill": "pre_catalog",
+    "cb_pm_lock": "pre_catalog",
+    "cb_t": "pre_catalog",
+    "btn_restore_def": "action",
+    "btn_save_def": "action",
+    "btn_launch": "action",
+    "btn_exit_demo_banner": "action",
+    "btn_open_demo_banner": "action",
+}
+
+SPOTLIGHT_PREFS_CONTROL_MAP = {
+    "cb_confirm_quit_lockout": "cb_confirm_quit_lockout",
+    "voice_menu": "voice_menu",
+    "btn_mobile_push": "btn_mobile_push",
+    "btn_switch_channel": "btn_switch_channel",
+    "cb_win_boot": "cb_win_boot",
+}
+
+SPOTLIGHT_PREFS_CUSTOM_TARGETS = frozenset({"master_volume"})
+
+SPOTLIGHT_PREFS_EXEMPT_CONTROLS = {
+    "cb_reset925": "pre_catalog",
+    "cb_ignore_prepos": "pre_catalog",
+    "cb_confirm_quit_on_pacing": "declined",
+    "btn_revert_base": "action",
+    "cb_mute_all": "pre_catalog",
+    "cb_voice": "pre_catalog",
+    "cb_chime": "pre_catalog",
+    "cb_lockout_sting": "declined",
+    "btn_preview_sting": "declined",
+    "audio_menu": "pre_catalog",
+    "btn_test_audio": "action",
+    "btn_sim_hud_breach": "action",
+    "btn_preview_breach_popup": "action",
+    "btn_preview_quit_popup": "action",
+    "cb_auto_share": "pre_catalog",
+    "cb_hud_top": "pre_catalog",
+    "cb_dbg_con": "pre_catalog",
+    "cb_chk_upd": "pre_catalog",
+    "btn_chk_upd_now": "action",
+    "btn_fix_ch_mismatch": "action",
+    "btn_done": "action",
+}
+
 SPOTLIGHT_FEATURE_CATALOG = (
+    {
+        "id": "pre_stop_early_alerts",
+        "introduced_in": "0.9.116",
+        "title": "Pre-Stop Early Alerts",
+        "badge": "Early Alerts · Card 3",
+        "desc": "Optional Ping chime and custom Voice callouts as you approach Tilt, Pacing, Open, Daily/Ratchet, or Weekly limits.",
+        "tone": "sky",
+        "pf_targets": ("btn_verbal_warnings",),
+        "prefs_targets": (),
+        "ui_literals": ("Early Alerts: OFF ▸", "PRE-STOP EARLY ALERTS"),
+    },
+    # Backfilled at "0.9.95": safe for all existing v0.9.93..v0.9.115 installs because
+    # LATEST_CATALOG_UI_VERSION remained "0.9.93" across v0.9.93..v0.9.115, so their
+    # watermark upgrade computes spotlight_since_version="0.9.93" and surfaces both
+    # Weekly Loss Limit (0.9.95) and Pre-Stop Early Alerts (0.9.116) together once.
+    {
+        "id": "weekly_loss_limit",
+        "introduced_in": "0.9.95",
+        "title": "Weekly Loss Limit",
+        "badge": "Weekly: OFF · Card 2",
+        "desc": "Optional Monday–Friday rolling WTD Max Loss or Trailing Peak cap with past-log backfill and Lock Until Monday.",
+        "tone": "amber",
+        "pf_targets": ("btn_weekly_limit",),
+        "prefs_targets": (),
+        "ui_literals": ("Weekly Loss Limit (Mon–Fri):", "Weekly: OFF ▸"),
+    },
     {
         "id": "session_pacing",
         "introduced_in": "0.9.93",
@@ -11938,10 +12158,10 @@ def build_flight_plan_summary(fp_state):
     if vw_sum_fp["effective_count"] > 0 and not st_done:
         if vw_sum_fp["audio_conflict"]:
             hl_segments.append(
-                f"Verbal ({vw_sum_fp['effective_count']} muted)"
+                f"Early Alerts ({vw_sum_fp['effective_count']} muted)"
             )
         else:
-            hl_segments.append(f"Verbal ({vw_sum_fp['effective_count']})")
+            hl_segments.append(f"Early Alerts ({vw_sum_fp['effective_count']})")
     headline = " · ".join(hl_segments)
 
     # Full Rich Hover Tooltip (clean grouped 2-column Key | Value layout)
@@ -11981,7 +12201,7 @@ def build_flight_plan_summary(fp_state):
             warn_val_str = "Off"
         if warn_past_stop:
             warn_val_str += " (note: sits at/past your stop)"
-        tt_lines.append(f"• Early Alerts | {warn_val_str}")
+        tt_lines.append(f"• Warning Alarms | {warn_val_str}")
 
     stop_detail = stop_clause
     if flat_on and (not rth_live or (et_mins_v < 570)) and (not st_done):
@@ -12108,7 +12328,7 @@ def build_flight_plan_summary(fp_state):
             vw_muted_sfx = (
                 " (audio/voice muted)" if vw_sum_fp["audio_conflict"] else ""
             )
-            tt_lines.append(f"• Verbal Cues | {vw_lbls}{vw_muted_sfx}")
+            tt_lines.append(f"• Early Alerts | {vw_lbls}{vw_muted_sfx}")
 
     tooltip_text = "\n".join(tt_lines)
     return headline, tooltip_text, style_mode
@@ -65179,7 +65399,7 @@ def get_danger_zone_exit_lock_info(
                             int(math.ceil(disk_sticky_rem))
                         )
                         rsn_lbl_d = (
-                            disk_sticky_reason or "pre-lockout warning"
+                            disk_sticky_reason or "early alert"
                         ).replace("_", " ")
                         return {
                             "locked": True,
@@ -65187,7 +65407,7 @@ def get_danger_zone_exit_lock_info(
                             "badge": f"DANGER HOLD ({rem_fmt_d})",
                             "tooltip": (
                                 f"HUD Exit Locked — Active Real-Account Danger-Zone Hold ({rem_fmt_d} remaining):\n"
-                                f"• Triggered by active pre-lockout warning ({rsn_lbl_d}).\n"
+                                f"• Triggered by active Pre-Stop Early Alert ({rsn_lbl_d}).\n"
                                 "• Releases automatically once the 2-minute hold clears.\n"
                                 f"• {_DZ_MINIMIZE_TIP_LINE}"
                             ),
@@ -65522,14 +65742,14 @@ def get_danger_zone_exit_lock_info(
             # 1. Sticky Post-Warning Hold (120s — holds even across breach or Done Today)
             if sticky_rem_s > 0.0:
                 rem_fmt = _format_countdown_mm_ss(int(math.ceil(sticky_rem_s)))
-                rsn_lbl = (sticky_reason or "pre-lockout warning").replace("_", " ")
+                rsn_lbl = (sticky_reason or "early alert").replace("_", " ")
                 return {
                     "locked": True,
                     "code": "sticky_hold",
                     "badge": f"DANGER HOLD ({rem_fmt})",
                     "tooltip": (
                         f"HUD Exit Locked — Danger-Zone Cooling-Off Hold ({rem_fmt} remaining):\n"
-                        f"• Triggered by active pre-lockout warning ({rsn_lbl}).\n"
+                        f"• Triggered by active Pre-Stop Early Alert ({rsn_lbl}).\n"
                         "• Releases automatically once the 2-minute hold clears.\n"
                         f"• {_DZ_MINIMIZE_TIP_LINE}"
                     ),
@@ -90144,9 +90364,14 @@ def show_preflight_window(
         hover_border="#38bdf8",
         fg="#cbd5e1",
         canvas_bg="#131922",
-        width=148,
+        width=152,
         height=24,
         pad_x=8,
+        reserve_texts=(
+            "⚙ Preferences & Audio...",
+            "🔇 Audio Muted · Prefs...",
+            "🔇 Vol 0% · Prefs...",
+        ),
         command=open_preferences_audio_dialog,
     )
     btn_prefs_card3.pack(side="right")
@@ -90165,7 +90390,7 @@ def show_preflight_window(
             except Exception:
                 pass
         apply_dark_title_bar(dlg)
-        dlg.title("PnL Enforcer — Pre-Lockout Verbal Warnings")
+        dlg.title("PnL Enforcer — Pre-Stop Early Alerts")
         dlg.configure(bg="#0d1117", padx=20, pady=16)
         dlg.resizable(False, False)
         dlg.attributes("-topmost", True)
@@ -90194,7 +90419,7 @@ def show_preflight_window(
         hdr_row.pack(fill="x", pady=(0, 8))
         _make_emoji_header_label(
             hdr_row,
-            text="🔊  PRE-LOCKOUT VERBAL WARNINGS",
+            text="🔊  PRE-STOP EARLY ALERTS",
             font=("Arial", 11, "bold"),
             fg="#7dd3fc",
             bg="#0d1117",
@@ -90686,7 +90911,7 @@ def show_preflight_window(
             if sum_d["audio_conflict"]:
                 if sum_d["audio_silent"]:
                     b_msg = (
-                        f"⚠️ Audio is {sum_d['silence_tag']} — active verbal cues won't play until unmuted."
+                        f"⚠️ Audio is {sum_d['silence_tag']} — active early alerts won't play until unmuted."
                     )
                 else:
                     b_msg = "⚠️ Voice Cues are OFF — Ping works, but Voice / Both rows need Voice enabled."
@@ -90916,7 +91141,7 @@ def show_preflight_window(
 
     btn_verbal_warnings = make_stadium_button(
         r_c3_actions,
-        text="Verbal: OFF ▸",
+        text="Early Alerts: OFF ▸",
         font=("Arial", 8, "bold"),
         fill_color="#141820",
         fill_top_color="#1c212b",
@@ -90928,15 +91153,15 @@ def show_preflight_window(
         canvas_bg="#131922",
         width=86,
         height=24,
-        pad_x=8,
-        reserve_texts=("Verbal: OFF ▸", "Verbal (5) ▸", "Verbal (5) ! ▸"),
+        pad_x=6,
+        reserve_texts=("Early Alerts: OFF ▸", "Early Alerts (5) ▸", "Early Alerts (5) ! ▸"),
         command=open_verbal_warnings_dialog,
     )
     btn_verbal_warnings.pack(side="right", padx=(0, 4))
     attach_tooltip(
         btn_verbal_warnings,
-        "Pre-Lockout Verbal Warnings (Advisory Cushions):\n"
-        "• Configure optional Ping / Voice / Both heads-up cues before hitting Tilt Cooldown,\n"
+        "Pre-Stop Early Alerts (Advisory Ping & Voice):\n"
+        "• Configure optional Ping / Voice / Both early alerts before hitting Tilt Cooldown,\n"
         "  Session Pacing, Open PnL Stop, Daily / Ratchet Stop, or Weekly Loss Limit.\n"
         "• Editable anytime (even while In Trade or Committed); zero orders sent.",
     )
@@ -90958,7 +91183,7 @@ def show_preflight_window(
             n_eff = int(vw_sum["effective_count"])
             if n_cfg <= 0:
                 btn_verbal_warnings.config(
-                    text="Verbal: OFF ▸",
+                    text="Early Alerts: OFF ▸",
                     fill_color="#141820",
                     fill_top_color="#1c212b",
                     border_color="#2e3746",
@@ -90969,7 +91194,7 @@ def show_preflight_window(
                 )
             elif n_eff <= 0:
                 btn_verbal_warnings.config(
-                    text="Verbal (0) ▸",
+                    text="Early Alerts (0) ▸",
                     fill_color="#12161e",
                     fill_top_color="#181d26",
                     border_color="#283242",
@@ -90980,7 +91205,7 @@ def show_preflight_window(
                 )
             elif vw_sum["audio_conflict"]:
                 btn_verbal_warnings.config(
-                    text=f"Verbal ({n_eff}) ! ▸",
+                    text=f"Early Alerts ({n_eff}) ! ▸",
                     fill_color="#291d0e",
                     fill_top_color="#382813",
                     border_color="#b45309",
@@ -90991,7 +91216,7 @@ def show_preflight_window(
                 )
             else:
                 btn_verbal_warnings.config(
-                    text=f"Verbal ({n_eff}) ▸",
+                    text=f"Early Alerts ({n_eff}) ▸",
                     fill_color="#0f2537",
                     fill_top_color="#16354d",
                     border_color="#38bdf8",
@@ -91019,7 +91244,6 @@ def show_preflight_window(
                     hover_fill_top="#473218",
                     hover_border="#f59e0b",
                     fg="#fde68a",
-                    width=152,
                 )
             elif _clamp_alarm_volume_pct(var_alarm_volume.get()) <= 0:
                 btn_prefs_card3.config(
@@ -91031,7 +91255,6 @@ def show_preflight_window(
                     hover_fill_top="#473218",
                     hover_border="#f59e0b",
                     fg="#fde68a",
-                    width=152,
                 )
             else:
                 btn_prefs_card3.config(
@@ -91043,7 +91266,6 @@ def show_preflight_window(
                     hover_fill_top="#232a36",
                     hover_border="#38bdf8",
                     fg="#cbd5e1",
-                    width=148,
                 )
         except Exception:
             pass
@@ -94470,6 +94692,11 @@ def show_preflight_window(
                 lambda: _clear_stadium_spot(btn_commit_today_pill),
                 btn_commit_today_pill,
             ),
+            "btn_verbal_warnings": (
+                lambda st: _apply_stadium_spot(btn_verbal_warnings, st),
+                lambda: _clear_stadium_spot(btn_verbal_warnings),
+                btn_verbal_warnings,
+            ),
             "btn_logs_menu": (
                 lambda st: _apply_stadium_spot(btn_logs_menu, st),
                 lambda: _clear_stadium_spot(btn_logs_menu),
@@ -94505,24 +94732,7 @@ def show_preflight_window(
                 sel_spot["prefs_targets"]
             )
         else:
-            active_keys = (
-                "capsule_broker",
-                "btn_logs_menu",
-                "btn_report_bug",
-                "btn_privacy_mode",
-                "btn_preset_menu",
-                "btn_tilt_filter",
-                "btn_session_pacing",
-                "btn_weekly_limit",
-                "btn_review_ignored",
-                "btn_commit_today_pill",
-                "btn_done_today_pill",
-                "btn_prefs_card3",
-                "btn_alarms_only",
-                "c3:edit_api_keys",
-                "c3:recheck_trade_perm",
-                "c3:open_demo_pad",
-            )
+            active_keys = SPOTLIGHT_PF_ALL_MODE_KEYS
 
         c3_keys = tuple(
             k.split(":", 1)[1] for k in active_keys if str(k).startswith("c3:")
