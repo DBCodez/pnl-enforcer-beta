@@ -5,7 +5,7 @@ Not financial advice; no guarantee of loss prevention; not affiliated with Schwa
 See LICENSE.txt for full terms, limitation of liability, and indemnification.
 """
 
-APP_VERSION = "0.9.117"
+APP_VERSION = "0.9.118"
 
 import os
 import io
@@ -4529,7 +4529,7 @@ SPOTLIGHT_FEATURE_CATALOG = (
         "introduced_in": "0.9.93",
         "title": "Post-Lockout Quit Check",
         "badge": "Preferences & Audio",
-        "desc": "Calm 3-second confirmation before closing Enforcer while a stop, tilt streak, pacing gate, or Commit lock is active.",
+        "desc": "Calm exit confirmation during market hours: armed Stops, Cooldowns, Tilt Streaks (7s HUD / 10s standalone Pre-Flight), Commit locks (10s), and optional 3s Pacing / Alarms Only checks.",
         "tone": "amber",
         "pf_targets": ("btn_prefs_card3",),
         "prefs_targets": ("cb_confirm_quit_lockout",),
@@ -5058,6 +5058,7 @@ DEFAULT_CONFIG = {
     "saved_account_id": "",
     "active_cooldown_end_epoch": 0.0,
     "active_cooldown_label": "",
+    "active_cooldown_enforced": False,
     "bug_report_contact": ""
 }
 
@@ -6274,12 +6275,14 @@ has_reset_at_open = False
 has_reset_at_close = False
 is_locked_down = False
 active_breach_source = ""
+_active_breach_was_enforced = False
 last_breach_trigger_net_pnl = None
 _breach_pin_rt_pending = False
 _breach_pin_retired = False
 _lock_from_presync_save = False
 _presync_rearm_token = None
 done_for_today = False
+_done_red_was_enforced = False
 committed_for_today = False
 force_reanchor = False
 _manual_reanchor_pending = False
@@ -7292,6 +7295,7 @@ _sync_pf_confirm_quit_var_fn = None
 _sync_pf_confirm_quit_pacing_var_fn = None
 LOCKOUT_QUIT_COUNTDOWN_SEC = 3.0
 DANGER_ZONE_QUIT_COUNTDOWN_SEC = 7.0
+BREACH_QUIT_COUNTDOWN_SEC = DANGER_ZONE_QUIT_COUNTDOWN_SEC
 COMMIT_QUIT_COUNTDOWN_SEC = 10.0
 DANGER_ZONE_HOT_STREAK_MAX_SEC = 300.0
 log_lock = threading.Lock()
@@ -16220,7 +16224,7 @@ def commit_backfilled_ledger_days(s_key, selected_rows, cfg=None, today_str=None
     (`source='log_backfill'`, permanently immutable once saved), syncs `weekly_guard`,
     and pre-latches calm `WEEKLY_CARRYOVER` BEFORE releasing to `data_loop` (`B3`)."""
     global pending_weekly_carry_entry, is_locked_down, active_breach_source
-    global daily_breach_settings_prompted
+    global _active_breach_was_enforced, daily_breach_settings_prompted
     c = cfg if isinstance(cfg, dict) else config
     eff_today = str(today_str or active_session_date or get_today_str())[:10]
     wk_now = get_week_start_str(eff_today)
@@ -16265,6 +16269,7 @@ def commit_backfilled_ledger_days(s_key, selected_rows, cfg=None, today_str=None
     prev_ld_state = (
         bool(is_locked_down),
         str(active_breach_source or ""),
+        bool(_active_breach_was_enforced),
         bool(daily_breach_settings_prompted),
     )
     if needs_calm_carry:
@@ -16272,17 +16277,27 @@ def commit_backfilled_ledger_days(s_key, selected_rows, cfg=None, today_str=None
         active_breach_source = (
             "DONE_RESTORE" if done_for_today else "WEEKLY_CARRYOVER"
         )
+        if active_breach_source != "DONE_RESTORE":
+            _active_breach_was_enforced = bool(
+                _active_breach_was_enforced
+                or not bool(
+                    apply_commit_week_action_clamps(
+                        c, s_key=s_key or None
+                    )[0]
+                )
+            )
         daily_breach_settings_prompted = True
         pending_weekly_carry_entry = str(s_key)
 
     def _rollback_calm_prelatch():
         global pending_weekly_carry_entry, is_locked_down, active_breach_source
-        global daily_breach_settings_prompted
+        global _active_breach_was_enforced, daily_breach_settings_prompted
         if needs_calm_carry:
             pending_weekly_carry_entry = prev_carry_flag
             (
                 is_locked_down,
                 active_breach_source,
+                _active_breach_was_enforced,
                 daily_breach_settings_prompted,
             ) = prev_ld_state
 
@@ -16598,6 +16613,7 @@ def restore_account_session(
     global start_equity, max_equity, daily_max_equity, daily_min_equity
     global last_flat_equity, anchor_cash_flow, _last_logged_unanchored_cash_flow
     global has_reset_at_open, has_reset_at_close, is_locked_down, active_breach_source
+    global _active_breach_was_enforced, _done_red_was_enforced
     global last_breach_trigger_net_pnl, _breach_pin_rt_pending, _breach_pin_retired, _lock_from_presync_save
     global _presync_rearm_token, daily_breach_settings_prompted
     global _last_fresh_poll_info, _feed_degrade_streak, _feed_wake_resync_until_fresh
@@ -16669,6 +16685,8 @@ def restore_account_session(
     _off_session_pending_boundary = None
     _cold_launch_ignored_qty_mutated = False
     active_breach_source = ""
+    _active_breach_was_enforced = False
+    _done_red_was_enforced = False
     _manual_reanchor_pending = False
     last_breach_trigger_net_pnl = None
     _breach_pin_rt_pending = False
@@ -16878,8 +16896,19 @@ def restore_account_session(
                 _lock_from_presync_save = bool(
                     s_data.get("lock_from_presync_save", False)
                 )
+                if active_breach_source == "DONE_RESTORE":
+                    _active_breach_was_enforced = False
+                elif "breach_enforced" in s_data:
+                    _active_breach_was_enforced = bool(
+                        s_data.get("breach_enforced", False)
+                    )
+                else:
+                    _active_breach_was_enforced = not bool(
+                        config.get("alarms_only_mode", False)
+                    )
             else:
                 active_breach_source = ""
+                _active_breach_was_enforced = False
                 last_breach_trigger_net_pnl = None
                 _breach_pin_rt_pending = False
                 _breach_pin_retired = False
@@ -16888,6 +16917,17 @@ def restore_account_session(
                 s_data.get("done_for_today", False)
                 and s_data.get("done_for_today_date") == today_str
             )
+            if done_for_today:
+                if "done_red_enforced" in s_data:
+                    _done_red_was_enforced = bool(
+                        s_data.get("done_red_enforced", False)
+                    )
+                else:
+                    _done_red_was_enforced = not bool(
+                        config.get("alarms_only_mode", False)
+                    )
+            else:
+                _done_red_was_enforced = False
             committed_for_today = bool(
                 (
                     s_data.get("committed_for_today", False)
@@ -17075,8 +17115,10 @@ def restore_account_session(
         has_reset_at_open = bool(config.get("saved_has_reset_at_open", False))
         has_reset_at_close = bool(config.get("saved_has_reset_at_close", False))
         is_locked_down = False
+        _active_breach_was_enforced = False
         daily_breach_settings_prompted = False
         done_for_today = False
+        _done_red_was_enforced = False
         committed_for_today = bool(
             str(config.get("committed_session_date", "")) == today_str
             and str(config.get("committed_broker", "") or "").upper()
@@ -17142,8 +17184,10 @@ def restore_account_session(
     has_reset_at_open = False
     has_reset_at_close = False
     is_locked_down = False
+    _active_breach_was_enforced = False
     daily_breach_settings_prompted = False
     done_for_today = False
+    _done_red_was_enforced = False
     committed_for_today = bool(
         str(broker_name).upper() != "DEMO"
         and str(config.get("committed_session_date", "")) == today_str
@@ -17341,6 +17385,13 @@ def load_config(log_restore=False):
                 _raw_quit_confirm_was_false = (
                     saved.get("confirm_quit_during_lockout") is False
                 )
+                _raw_missing_ud_quit_heal = (
+                    "quit_confirm_user_defaults_healed_v1" not in saved
+                )
+                _raw_ud_had_pacing_key = bool(
+                    isinstance(saved.get("user_defaults"), dict)
+                    and "confirm_quit_on_pacing" in saved["user_defaults"]
+                )
                 was_signed = bool(saved.get("signed_tier_stops", False))
                 _pruned_legacy_vcnt = (
                     ("share_anonymous_version_count" in saved)
@@ -17497,18 +17548,79 @@ def load_config(log_restore=False):
                 config["confirm_quit_on_pacing"] = bool(
                     config.get("confirm_quit_on_pacing", True)
                 )
+                if "active_cooldown_enforced" not in saved:
+                    try:
+                        if (
+                            float(
+                                config.get("active_cooldown_end_epoch", 0.0)
+                                or 0.0
+                            )
+                            > time.time()
+                        ):
+                            config["active_cooldown_enforced"] = not bool(
+                                config.get("alarms_only_mode", False)
+                            )
+                    except Exception:
+                        pass
                 _need_quit_heal_flush = False
+                _did_top_quit_heal = False
+                _did_ud_quit_heal = False
+                _did_ud_repoison_top_heal = False
                 if _raw_missing_quit_heal:
                     config["quit_confirm_pacing_healed_v1"] = True
                     _need_quit_heal_flush = True
                     if _raw_quit_confirm_was_false:
                         config["confirm_quit_during_lockout"] = True
                         config["confirm_quit_on_pacing"] = False
-                        log_event(
-                            "CONFIG",
-                            "One-time Quit Check self-heal: restored confirm_quit_during_lockout=True "
-                            "and moved pacing opt-out to confirm_quit_on_pacing=False.",
+                        _did_top_quit_heal = True
+                if _raw_missing_ud_quit_heal:
+                    config["quit_confirm_user_defaults_healed_v1"] = True
+                    _need_quit_heal_flush = True
+                    _ud_ref = config.get("user_defaults")
+                    if (
+                        isinstance(_ud_ref, dict)
+                        and "confirm_quit_during_lockout" in _ud_ref
+                        and not bool(
+                            _ud_ref.get("confirm_quit_during_lockout", True)
                         )
+                    ):
+                        _ud_ref["confirm_quit_during_lockout"] = True
+                        _did_ud_quit_heal = True
+                        if not _raw_ud_had_pacing_key:
+                            _ud_ref["confirm_quit_on_pacing"] = False
+                        if not bool(
+                            config.get("confirm_quit_during_lockout", True)
+                        ):
+                            config["confirm_quit_during_lockout"] = True
+                            _did_ud_repoison_top_heal = True
+                if _did_top_quit_heal and _did_ud_quit_heal:
+                    log_event(
+                        "CONFIG",
+                        "One-time Quit Check self-heal: restored confirm_quit_during_lockout=True "
+                        "(top-level & user_defaults) and moved pacing opt-out to confirm_quit_on_pacing=False.",
+                    )
+                elif _did_top_quit_heal:
+                    log_event(
+                        "CONFIG",
+                        "One-time Quit Check self-heal: restored confirm_quit_during_lockout=True "
+                        "and moved pacing opt-out to confirm_quit_on_pacing=False.",
+                    )
+                elif _did_ud_quit_heal:
+                    _ud_pace_sfx = (
+                        " (migrated pacing opt-out to user_defaults.confirm_quit_on_pacing=False)"
+                        if not _raw_ud_had_pacing_key
+                        else ""
+                    )
+                    _ud_top_sfx = (
+                        " and restored re-poisoned top-level confirm_quit_during_lockout=True"
+                        if _did_ud_repoison_top_heal
+                        else ""
+                    )
+                    log_event(
+                        "CONFIG",
+                        "One-time Quit Check user_defaults self-heal: restored "
+                        f"user_defaults.confirm_quit_during_lockout=True{_ud_pace_sfx}{_ud_top_sfx}.",
+                    )
                 config["enable_weekly_loss_limit"] = bool(
                     config.get("enable_weekly_loss_limit", False)
                 )
@@ -17582,6 +17694,7 @@ def load_config(log_restore=False):
                 print(f"Could not apply saved config fields: {e}")
         elif not _config_load_corrupt:
             config["quit_confirm_pacing_healed_v1"] = True
+            config["quit_confirm_user_defaults_healed_v1"] = True
 
         if str(config.get("anonymous_tester_id", "") or "").strip() or bool(
             config.get("auto_share_sanitized_logs", False)
@@ -17983,6 +18096,12 @@ def save_session_state(
             "breach_source": (
                 (active_breach_source or "LIVE") if is_locked_down else ""
             ),
+            "breach_enforced": bool(
+                _active_breach_was_enforced
+                and is_locked_down
+                and str(active_breach_source or "").strip().upper()
+                != "DONE_RESTORE"
+            ),
             "breach_trigger_net_pnl": (
                 round(float(last_breach_trigger_net_pnl), 2)
                 if (is_locked_down and last_breach_trigger_net_pnl is not None)
@@ -18003,6 +18122,9 @@ def save_session_state(
             ),
             "done_for_today": bool(done_for_today),
             "done_for_today_date": today_str if done_for_today else "",
+            "done_red_enforced": bool(
+                _done_red_was_enforced and done_for_today
+            ),
             "committed_for_today": bool(committed_for_today),
             "committed_date": today_str if committed_for_today else "",
             "win_trades": win_trades,
@@ -44462,6 +44584,7 @@ def _run_post_lock_watchdog(
                     cooldown_active = False
                     config["active_cooldown_end_epoch"] = 0.0
                     config["active_cooldown_label"] = ""
+                    config["active_cooldown_enforced"] = False
                     save_config(config)
                 trigger_alarm(
                     "POST-LOCK POSITION CHECK UNVERIFIED — CHECK BROKER!",
@@ -44505,6 +44628,7 @@ def _run_post_lock_watchdog(
                 cooldown_active = False
                 config["active_cooldown_end_epoch"] = 0.0
                 config["active_cooldown_label"] = ""
+                config["active_cooldown_enforced"] = False
                 save_config(config)
             trigger_alarm(
                 "POST-LOCK FLATTEN FAILED — CHECK POSITIONS!", ui_button
@@ -47365,8 +47489,24 @@ def start_cooldown_lock(
             cooldown_announced_mins = set(init_announced_mins)
             upgraded_any = True
             if not demo_mode:
+                _cd_sk_u = (
+                    get_session_key(
+                        getattr(adapter, "name", ""),
+                        getattr(adapter, "account_id", ""),
+                    )
+                    if adapter is not None
+                    else ""
+                )
                 config["active_cooldown_end_epoch"] = float(cooldown_end_time)
                 config["active_cooldown_label"] = str(cooldown_label)
+                config["active_cooldown_enforced"] = bool(
+                    config.get("active_cooldown_enforced", False)
+                    or not bool(
+                        apply_commit_week_action_clamps(
+                            config, s_key=_cd_sk_u or None
+                        )[0]
+                    )
+                )
                 save_config(config)
             log_event(
                 "COOLDOWN",
@@ -47430,8 +47570,32 @@ def start_cooldown_lock(
         except Exception:
             pass
     if not demo_mode:
+        _cd_sk_s = (
+            get_session_key(
+                getattr(adapter, "name", ""),
+                getattr(adapter, "account_id", ""),
+            )
+            if adapter is not None
+            else ""
+        )
+        _prev_cd_active_s = False
+        try:
+            _prev_cd_active_s = (
+                float(config.get("active_cooldown_end_epoch", 0.0) or 0.0)
+                > time.time()
+            )
+        except Exception:
+            _prev_cd_active_s = False
         config["active_cooldown_end_epoch"] = float(cooldown_end_time)
         config["active_cooldown_label"] = str(cooldown_label)
+        config["active_cooldown_enforced"] = bool(
+            (_prev_cd_active_s and config.get("active_cooldown_enforced", False))
+            or not bool(
+                apply_commit_week_action_clamps(
+                    config, s_key=_cd_sk_s or None
+                )[0]
+            )
+        )
         save_config(config)
     brief_s = min(
         12.0 if gui_demo else (3.5 if demo_mode else 15.0),
@@ -47509,8 +47673,24 @@ def start_cooldown_lock(
             eff_dur_mins = _cooldown_target_mins
             mono_end = time.monotonic() + (cooldown_end_time - now_w)
             if not demo_mode:
+                _cd_sk_w = (
+                    get_session_key(
+                        getattr(adapter, "name", ""),
+                        getattr(adapter, "account_id", ""),
+                    )
+                    if adapter is not None
+                    else ""
+                )
                 config["active_cooldown_end_epoch"] = float(cooldown_end_time)
                 config["active_cooldown_label"] = str(cooldown_label)
+                config["active_cooldown_enforced"] = bool(
+                    config.get("active_cooldown_enforced", False)
+                    or not bool(
+                        apply_commit_week_action_clamps(
+                            config, s_key=_cd_sk_w or None
+                        )[0]
+                    )
+                )
                 save_config(config)
             log_event(
                 "COOLDOWN",
@@ -47556,6 +47736,7 @@ def start_cooldown_lock(
             if _cooldown_seq_id == my_seq_id and not demo_mode:
                 config["active_cooldown_end_epoch"] = 0.0
                 config["active_cooldown_label"] = ""
+                config["active_cooldown_enforced"] = False
                 save_config(config)
             if _cooldown_seq_id == my_seq_id:
                 log_event(
@@ -47686,6 +47867,7 @@ def start_cooldown_lock(
             if _cooldown_seq_id == my_seq_id and not demo_mode:
                 config["active_cooldown_end_epoch"] = 0.0
                 config["active_cooldown_label"] = ""
+                config["active_cooldown_enforced"] = False
                 save_config(config)
             if _cooldown_seq_id == my_seq_id:
                 log_event(
@@ -47700,6 +47882,7 @@ def start_cooldown_lock(
         if not demo_mode:
             config["active_cooldown_end_epoch"] = 0.0
             config["active_cooldown_label"] = ""
+            config["active_cooldown_enforced"] = False
             save_config(config)
         log_event(
             "COOLDOWN",
@@ -50495,7 +50678,7 @@ def activate_done_for_today(
        background thread (when trigger_flatten=True).
     3. Enables Post-Breach Force-Flatten lockout so any subsequent accidental
        or tilt trade is immediately auto-flattened."""
-    global done_for_today, _pending_done_today_push
+    global done_for_today, _done_red_was_enforced, _pending_done_today_push
     cancel_active_verbal_warning_audio()
     if ui_button is None and mute_btn is not None:
         ui_button = mute_btn
@@ -50537,6 +50720,11 @@ def activate_done_for_today(
     entry_losses = int(loss_trades or 0)
 
     done_for_today = True
+    _done_red_was_enforced = not bool(
+        apply_commit_week_action_clamps(
+            config, s_key=done_s_key or None
+        )[0]
+    )
     _clear_launch_grace_state()
     save_session_state()
     sync_active_session_to_ledger(
@@ -50902,7 +51090,7 @@ def activate_done_for_today(
 def unlock_done_for_today(ui_button=None, parent_win=None, mute_btn=None, **_ignored):
     """Disarms the voluntary 'Done for Today' state if and only if
     'Commit Rulebook for Today' is NOT active."""
-    global done_for_today, pending_halt_breach, _pending_done_today_push
+    global done_for_today, _done_red_was_enforced, pending_halt_breach, _pending_done_today_push
     if ui_button is None and mute_btn is not None:
         ui_button = mute_btn
     if is_committed_for_today():
@@ -50928,6 +51116,7 @@ def unlock_done_for_today(ui_button=None, parent_win=None, mute_btn=None, **_ign
         except Exception:
             _pending_done_today_push = None
     done_for_today = False
+    _done_red_was_enforced = False
     if (
         isinstance(pending_halt_breach, dict)
         and pending_halt_breach.get("type") == "DONE_TODAY"
@@ -53325,7 +53514,7 @@ def trigger_lockdown(
     owed_intraday_cd=None,
     observation_only_expected=False,
 ):
-    global is_locked_down, active_breach_source, last_breach_trigger_net_pnl
+    global is_locked_down, active_breach_source, _active_breach_was_enforced, last_breach_trigger_net_pnl
     global _breach_pin_rt_pending, _breach_pin_retired, _lock_from_presync_save
     global alarm_active, pending_halt_breach, current_is_flat
     global daily_breach_settings_prompted, _lockdown_latch_seq, recent_loss_timestamps
@@ -53407,6 +53596,11 @@ def trigger_lockdown(
     ):
         is_locked_down = True
         active_breach_source = "LIVE"
+        _active_breach_was_enforced = not bool(
+            apply_commit_week_action_clamps(
+                config, s_key=s_key_lk or None, week_start=wk_start_lk
+            )[0]
+        )
         last_breach_trigger_net_pnl = trig_net_captured
         _breach_pin_rt_pending = bool(
             (not deferred_from_halt) and len(prev_pos_snapshot) > 0
@@ -53598,6 +53792,11 @@ def trigger_lockdown(
             pending_halt_breach = None
             is_locked_down = True
             active_breach_source = "LIVE"
+            _active_breach_was_enforced = not bool(
+                apply_commit_week_action_clamps(
+                    config, s_key=s_key_lk or None, week_start=wk_start_lk
+                )[0]
+            )
             last_breach_trigger_net_pnl = trig_net_captured
             _breach_pin_rt_pending = bool(
                 (not deferred_from_halt) and len(prev_pos_snapshot) > 0
@@ -57319,7 +57518,7 @@ def _recheck_presync_save_lock_after_sync(
     """If Settings saved while Pre-Flight background sync was still pending and
     locked against stale pre-sync state/pin, re-evaluates once after Poll #1
     finishes off-session catch-up."""
-    global is_locked_down, active_breach_source, last_breach_trigger_net_pnl
+    global is_locked_down, active_breach_source, _active_breach_was_enforced, last_breach_trigger_net_pnl
     global _breach_pin_rt_pending, _breach_pin_retired, daily_breach_settings_prompted
     global _lock_from_presync_save, _presync_rearm_token
     rearm_tok = _presync_rearm_token
@@ -57338,6 +57537,7 @@ def _recheck_presync_save_lock_after_sync(
         if fl_eq is not None and float(settled_flat_eq) > float(fl_eq):
             is_locked_down = False
             active_breach_source = ""
+            _active_breach_was_enforced = False
             last_breach_trigger_net_pnl = None
             _breach_pin_rt_pending = False
             _breach_pin_retired = False
@@ -57402,6 +57602,7 @@ def _recheck_presync_save_lock_after_sync(
     if eff_eq > float(fl_eq) and not pinless_blocks:
         is_locked_down = False
         active_breach_source = ""
+        _active_breach_was_enforced = False
         last_breach_trigger_net_pnl = None
         _breach_pin_rt_pending = False
         _breach_pin_retired = False
@@ -58803,9 +59004,9 @@ def evaluate_stop_decisions(
     """
     global start_equity, max_equity, daily_max_equity, daily_min_equity, last_flat_equity
     global prev_pos_snapshot, prev_flat_realized_pnl, settled_realized_pnl
-    global is_locked_down, active_breach_source, last_breach_trigger_net_pnl
+    global is_locked_down, active_breach_source, _active_breach_was_enforced, last_breach_trigger_net_pnl
     global _breach_pin_rt_pending, _breach_pin_retired, _lock_from_presync_save
-    global daily_breach_settings_prompted, done_for_today
+    global daily_breach_settings_prompted, done_for_today, _done_red_was_enforced
     global cooldown_active, pending_halt_breach
     global active_non_breach_halted_syms, _notified_non_breach_halt_syms
     global first_poll_of_launch, _launch_grace_pending, _launch_grace_syms
@@ -58869,6 +59070,12 @@ def evaluate_stop_decisions(
         if "is_locked_down" in state:
             is_locked_down = bool(state["is_locked_down"])
         active_breach_source = str(state.get("active_breach_source", "") or "")
+        if "_active_breach_was_enforced" in state:
+            _active_breach_was_enforced = bool(
+                state["_active_breach_was_enforced"]
+            )
+        elif not is_locked_down:
+            _active_breach_was_enforced = False
         if "last_breach_trigger_net_pnl" in state:
             last_breach_trigger_net_pnl = state["last_breach_trigger_net_pnl"]
         elif not is_locked_down:
@@ -58887,6 +59094,10 @@ def evaluate_stop_decisions(
             _lock_from_presync_save = False
         if "done_for_today" in state:
             done_for_today = bool(state["done_for_today"])
+        if "_done_red_was_enforced" in state:
+            _done_red_was_enforced = bool(state["_done_red_was_enforced"])
+        elif not done_for_today:
+            _done_red_was_enforced = False
         if "cooldown_active" in state:
             cooldown_active = bool(state["cooldown_active"])
         if "pending_halt_breach" in state:
@@ -59341,6 +59552,14 @@ def evaluate_stop_decisions(
                         active_breach_source = "WEEKLY_CARRYOVER"
                     else:
                         active_breach_source = "OFF_SESSION"
+                if active_breach_source != "DONE_RESTORE":
+                    _active_breach_was_enforced = not bool(
+                        apply_commit_week_action_clamps(
+                            cfg, s_key=eff_s_key or None
+                        )[0]
+                    )
+                else:
+                    _active_breach_was_enforced = False
     elif first_poll_of_launch and _launch_grace_pending and not is_flat:
         _launch_grace_pending = False
         first_poll_of_launch = False
@@ -59363,6 +59582,14 @@ def evaluate_stop_decisions(
                     )
                     else "OFF_SESSION"
                 )
+            if active_breach_source != "DONE_RESTORE":
+                _active_breach_was_enforced = not bool(
+                    apply_commit_week_action_clamps(
+                        cfg, s_key=eff_s_key or None
+                    )[0]
+                )
+            else:
+                _active_breach_was_enforced = False
         flatten_now_armed = False
         if isinstance(_launch_flatten_now_pending, tuple) and len(_launch_flatten_now_pending) == 2:
             fn_skey, fn_ep = _launch_flatten_now_pending
@@ -60434,6 +60661,7 @@ def evaluate_stop_decisions(
     ):
         is_locked_down = False
         active_breach_source = ""
+        _active_breach_was_enforced = False
         last_breach_trigger_net_pnl = None
         _breach_pin_rt_pending = False
         _breach_pin_retired = False
@@ -62408,6 +62636,7 @@ def _apply_pending_baseline_revert(
     global start_equity, max_equity, daily_max_equity, daily_min_equity
     global last_flat_equity, anchor_cash_flow, _last_logged_unanchored_cash_flow
     global has_reset_at_open, has_reset_at_close, is_locked_down, active_breach_source
+    global _active_breach_was_enforced, _done_red_was_enforced
     global last_breach_trigger_net_pnl, _breach_pin_rt_pending, _breach_pin_retired
     global _lock_from_presync_save, _presync_rearm_token, done_for_today, daily_breach_settings_prompted
     global win_trades, loss_trades, prev_flat_realized_pnl, settled_realized_pnl
@@ -62622,6 +62851,7 @@ def _apply_pending_baseline_revert(
     _pending_seg_flat_high_cand = None
     is_locked_down = False
     active_breach_source = ""
+    _active_breach_was_enforced = False
     _manual_reanchor_pending = False
     last_breach_trigger_net_pnl = None
     _breach_pin_rt_pending = False
@@ -62647,6 +62877,14 @@ def _apply_pending_baseline_revert(
     was_done_before_rev = bool(done_for_today)
     if req_done_today:
         done_for_today = True
+        _done_red_was_enforced = bool(
+            (was_done_before_rev and _done_red_was_enforced)
+            or not bool(
+                apply_commit_week_action_clamps(
+                    config, s_key=live_s_key or None
+                )[0]
+            )
+        )
 
     mark_reverted_segments_in_ledger(
         live_s_key, today_now, arch.get("covered_seg_ids")
@@ -62799,7 +63037,7 @@ def _apply_rulebook_boundary_lock_state(
       - Already-locked session now `> incoming_rulebook_floor` (wider incoming
         stop) clears `is_locked_down = False` cleanly.
       - Fails closed (preserves `is_locked_down`) if floor evaluation raises."""
-    global is_locked_down, active_breach_source, last_breach_trigger_net_pnl
+    global is_locked_down, active_breach_source, _active_breach_was_enforced, last_breach_trigger_net_pnl
     global _breach_pin_rt_pending, _breach_pin_retired, _lock_from_presync_save
     global daily_breach_settings_prompted
     c = cfg if isinstance(cfg, dict) else config
@@ -62809,6 +63047,25 @@ def _apply_rulebook_boundary_lock_state(
         if not active_breach_source:
             active_breach_source = (
                 "DONE_RESTORE" if done_for_today else "WEEKLY_CARRYOVER"
+            )
+        if active_breach_source != "DONE_RESTORE":
+            _rb_sk = (
+                get_session_key(
+                    getattr(active_adapter, "name", ""),
+                    getattr(active_adapter, "account_id", ""),
+                )
+                if (
+                    active_adapter is not None
+                    and not is_demo_mode_active(active_adapter)
+                    and getattr(active_adapter, "account_id", "")
+                )
+                else None
+            )
+            _active_breach_was_enforced = bool(
+                _active_breach_was_enforced
+                or not bool(
+                    apply_commit_week_action_clamps(c, s_key=_rb_sk)[0]
+                )
             )
         return True
     try:
@@ -62851,6 +63108,7 @@ def _apply_rulebook_boundary_lock_state(
 
     is_locked_down = False
     active_breach_source = ""
+    _active_breach_was_enforced = False
     last_breach_trigger_net_pnl = None
     _breach_pin_rt_pending = False
     _breach_pin_retired = False
@@ -62858,6 +63116,101 @@ def _apply_rulebook_boundary_lock_state(
     daily_breach_settings_prompted = False
     _clear_daily_breach_alarm_latches()
     return False
+
+
+def _is_latched_daily_breach_active_for_window(
+    c,
+    *,
+    s_key,
+    start_eq,
+    last_flat_eq,
+    max_eq,
+    has_rst_open,
+    has_rst_close,
+    today_str,
+    dt_et,
+    saved_pending_peak=None,
+    was_flat=True,
+):
+    """Fail-closed helper mirroring `_apply_rulebook_boundary_lock_state()` when
+    `data_loop()` has not yet polled across a `reset_at_925` rulebook boundary
+    (`09:30 ET` RTH or `16:00`/`13:00 ET` After-Hours). Returns `False` ONLY
+    when `reset_at_925` is True, the session is/was flat (`was_flat=True`), the
+    incoming window transition is still unapplied, `start_eq > 0`,
+    `last_flat_eq > 0`, and `last_flat_eq` is strictly above the incoming daily
+    floor; otherwise fails closed (`True`)."""
+    if not bool(c.get("reset_at_925", True)):
+        return True
+    if not bool(was_flat):
+        return True
+    try:
+        win_tag = _get_rulebook_window_tag(dt_et)
+    except Exception:
+        return True
+    pending_rth = bool(win_tag == "RTH" and not bool(has_rst_open))
+    pending_ah = bool(win_tag == "AFTER_HOURS" and not bool(has_rst_close))
+    if not (pending_rth or pending_ah):
+        return True
+    try:
+        if start_eq is None or last_flat_eq is None:
+            return True
+        st_f = float(start_eq)
+        lf_f = float(last_flat_eq)
+        if (
+            not math.isfinite(st_f)
+            or not math.isfinite(lf_f)
+            or st_f <= 0.0
+            or lf_f <= 0.0
+        ):
+            return True
+    except Exception:
+        return True
+    st_pk_val = 0.0
+    try:
+        mem_pk = _get_stashed_reconstructed_window_peak_eq(
+            s_key=s_key or None, today_str=today_str, win_tag=win_tag
+        )
+        if mem_pk is not None and math.isfinite(float(mem_pk)):
+            st_pk_val = max(st_pk_val, float(mem_pk))
+    except Exception:
+        pass
+    if (
+        isinstance(saved_pending_peak, (list, tuple))
+        and len(saved_pending_peak) == 3
+    ):
+        try:
+            sp_d = str(saved_pending_peak[0] or "")[:10]
+            sp_w = str(saved_pending_peak[1] or "")
+            sp_v = float(saved_pending_peak[2] or 0.0)
+            if (
+                sp_d == str(today_str or "")[:10]
+                and sp_w == win_tag
+                and math.isfinite(sp_v)
+                and sp_v > 0.0
+            ):
+                st_pk_val = max(st_pk_val, sp_v)
+        except Exception:
+            pass
+    recal_hwm = max(st_f, lf_f, st_pk_val)
+    try:
+        new_floor = describe_active_floor(
+            c,
+            rth_mode=(win_tag == "RTH"),
+            start_eq=st_f,
+            hwm_eq=recal_hwm,
+            s_key=s_key or None,
+            include_weekly=False,
+        )[0]
+    except Exception:
+        return True
+    if new_floor is not None:
+        try:
+            nf_f = float(new_floor)
+            if math.isfinite(nf_f) and lf_f > nf_f:
+                return False
+        except Exception:
+            return True
+    return True
 
 
 def _is_unlatched_off_session_daily_breach(
@@ -63297,6 +63650,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
     global start_equity, max_equity, daily_max_equity, daily_min_equity, last_flat_equity
     global anchor_cash_flow, _last_logged_unanchored_cash_flow
     global has_reset_at_open, has_reset_at_close, is_locked_down, active_breach_source
+    global _active_breach_was_enforced, _done_red_was_enforced
     global last_breach_trigger_net_pnl, _breach_pin_rt_pending, _breach_pin_retired, _lock_from_presync_save
     global force_reanchor, _manual_reanchor_pending
     global _baseline_archive, _pending_reanchor_curve_seed, _manual_reanchor_pending
@@ -63600,11 +63954,13 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     pending_weekly_carry_entry = None
                     is_locked_down = False
                     active_breach_source = ""
+                    _active_breach_was_enforced = False
                     last_breach_trigger_net_pnl = None
                     _breach_pin_rt_pending = False
                     _breach_pin_retired = False
                     _lock_from_presync_save = False
                     done_for_today = False
+                    _done_red_was_enforced = False
                     committed_for_today = False
                     breach_visual_sim_active = False
                     config["committed_session_date"] = ""
@@ -63680,6 +64036,11 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         if wk_mid_snap["is_weekly_breached"]:
                             is_locked_down = True
                             active_breach_source = "WEEKLY_CARRYOVER"
+                            _active_breach_was_enforced = not bool(
+                                apply_commit_week_action_clamps(
+                                    config, s_key=mid_s_key or None
+                                )[0]
+                            )
                             daily_breach_settings_prompted = True
                             log_event(
                                 "GUARDRAIL",
@@ -64045,6 +64406,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     pending_baseline_revert_done_today = False
                     is_locked_down = False
                     active_breach_source = ""
+                    _active_breach_was_enforced = False
                     last_breach_trigger_net_pnl = None
                     _breach_pin_rt_pending = False
                     _breach_pin_retired = False
@@ -64128,6 +64490,12 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                 if done_for_today
                                 else "WEEKLY_CARRYOVER"
                             )
+                            if active_breach_source != "DONE_RESTORE":
+                                _active_breach_was_enforced = not bool(
+                                    apply_commit_week_action_clamps(
+                                        config, s_key=re_s_key or None
+                                    )[0]
+                                )
                             daily_breach_settings_prompted = True
                         sync_active_session_to_ledger(
                             adapter=poll_ad,
@@ -64247,6 +64615,12 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                     if done_for_today
                                     else "WEEKLY_CARRYOVER"
                                 )
+                                if active_breach_source != "DONE_RESTORE":
+                                    _active_breach_was_enforced = not bool(
+                                        apply_commit_week_action_clamps(
+                                            config, s_key=cur_wk_sk or None
+                                        )[0]
+                                    )
                             save_session_state(
                                 expected_epoch=poll_epoch,
                                 adapter_override=poll_ad,
@@ -67304,7 +67678,7 @@ def _cleanup_demo_runtime_state(reset_demo_adapter=False, outgoing_adapter=None)
     global alarm_active, last_alarm_reason, breach_visual_sim_active
     global _active_penalty_box_overlay, _demo_sim_pad_win
     global current_is_flat, prev_pos_snapshot, committed_for_today
-    global is_locked_down, done_for_today, daily_breach_settings_prompted
+    global is_locked_down, _active_breach_was_enforced, done_for_today, _done_red_was_enforced, daily_breach_settings_prompted
     global dry_run_lock_active, penalty_box_until
     global flat_desync_streak, in_trade_desync_streak, pending_scale_out_tol
 
@@ -67348,7 +67722,9 @@ def _cleanup_demo_runtime_state(reset_demo_adapter=False, outgoing_adapter=None)
     _deferred_alarms.clear()
     breach_visual_sim_active = False
     is_locked_down = False
+    _active_breach_was_enforced = False
     done_for_today = False
+    _done_red_was_enforced = False
     daily_breach_settings_prompted = False
     current_is_flat = True
     prev_pos_snapshot = {}
@@ -67455,6 +67831,7 @@ _HIDE_NEVER_ASK_QUIT_REASONS = frozenset(
         "daily_breach",
         "done_red",
         "fail_closed",
+        "danger_zone_hold",
         "dz_daily",
         "dz_weekly",
         "dz_pacing",
@@ -67463,9 +67840,11 @@ _HIDE_NEVER_ASK_QUIT_REASONS = frozenset(
 )
 
 
-def _get_ledger_day_true_net_pnl(s_key, today_str):
+def _get_ledger_day_true_net_pnl(s_key, today_str, *, allow_disk_load=True):
     """Safely reads `true_net_pnl` for `(s_key, today_str)` from the daily
     ledger under `_ledger_io_lock`, returning `None` if absent or Demo.
+    When `allow_disk_load=False` and `_daily_ledger_cache` is None, returns
+    `None` without touching disk (zero-I/O hover tooltips).
     Must NEVER be called while holding `_config_io_lock`."""
     if not s_key or _is_demo_session_key(s_key):
         return None
@@ -67476,6 +67855,8 @@ def _get_ledger_day_true_net_pnl(s_key, today_str):
     val = None
     try:
         with _ledger_io_lock:
+            if not allow_disk_load and _daily_ledger_cache is None:
+                return None
             days_d, _is_d, p_logs = _get_ledger_acct_days_unlocked(
                 s_key, create=False
             )
@@ -67490,7 +67871,7 @@ def _get_ledger_day_true_net_pnl(s_key, today_str):
     return val
 
 
-def _is_done_today_red_for_quit_check(
+def _collect_done_today_red_accounts_for_quit_check(
     today_str,
     in_demo_now,
     act_done,
@@ -67500,16 +67881,22 @@ def _is_done_today_red_for_quit_check(
     act_s_key,
     act_b_arch,
     sess_items,
+    *,
+    act_done_enforced=False,
+    default_alarms_only=False,
+    allow_disk_load=True,
 ):
-    """Returns True when an active or saved real-broker `Done for Today` session
-    on `today_str` is net red (< -$0.005) — checking segment net, pre-Re-Zero
-    `baseline_archive` net, and daily ledger `true_net_pnl` so green/$0.00
-    walk-aways stay prompt-free while red walk-aways get the 3s Quit Check."""
+    """Returns a list of `(s_key, enforced_flag)` tuples for every active or
+    saved real-broker `Done for Today` session on `today_str` whose net PnL is
+    strictly red (`< -$0.005`) via segment net, pre-Re-Zero `baseline_archive`,
+    or daily ledger `true_net_pnl`."""
+    matches = []
     if (
         not in_demo_now
         and act_done
         and (act_sess_date is None or act_sess_date == today_str)
     ):
+        act_is_red = False
         eff_eq = None
         if act_last_flat_eq is not None and float(act_last_flat_eq) > 0.0:
             eff_eq = float(act_last_flat_eq)
@@ -67521,18 +67908,24 @@ def _is_done_today_red_for_quit_check(
             and eff_eq is not None
             and (eff_eq - float(act_start_eq)) < -0.005
         ):
-            return True
+            act_is_red = True
         if (
-            isinstance(act_b_arch, dict)
+            not act_is_red
+            and isinstance(act_b_arch, dict)
             and str(act_b_arch.get("session_date") or "") == today_str
             and float(act_b_arch.get("orig_start_equity") or 0.0) > 0.0
             and eff_eq is not None
             and (eff_eq - float(act_b_arch["orig_start_equity"])) < -0.005
         ):
-            return True
-        led_net = _get_ledger_day_true_net_pnl(act_s_key, today_str)
-        if led_net is not None and led_net < -0.005:
-            return True
+            act_is_red = True
+        if not act_is_red:
+            led_net = _get_ledger_day_true_net_pnl(
+                act_s_key, today_str, allow_disk_load=allow_disk_load
+            )
+            if led_net is not None and led_net < -0.005:
+                act_is_red = True
+        if act_is_red:
+            matches.append((str(act_s_key or ""), bool(act_done_enforced)))
 
     for sk, sv in sess_items or ():
         if not isinstance(sv, dict) or _is_demo_session_key(sk):
@@ -67542,6 +67935,7 @@ def _is_done_today_red_for_quit_check(
             and str(sv.get("done_for_today_date") or "") == today_str
         ):
             continue
+        sv_is_red = False
         try:
             sv_start = float(sv.get("start_equity") or 0.0)
         except Exception:
@@ -67556,20 +67950,64 @@ def _is_done_today_red_for_quit_check(
         except Exception:
             sv_lf = sv_start
         if sv_start > 0.0 and (sv_lf - sv_start) < -0.005:
-            return True
-        sv_arch = sv.get("baseline_archive")
-        if (
-            isinstance(sv_arch, dict)
-            and str(sv_arch.get("session_date") or "") == today_str
-            and float(sv_arch.get("orig_start_equity") or 0.0) > 0.0
-            and sv_lf > 0.0
-            and (sv_lf - float(sv_arch["orig_start_equity"])) < -0.005
-        ):
-            return True
-        led_sv = _get_ledger_day_true_net_pnl(sk, today_str)
-        if led_sv is not None and led_sv < -0.005:
-            return True
-    return False
+            sv_is_red = True
+        if not sv_is_red:
+            sv_arch = sv.get("baseline_archive")
+            if (
+                isinstance(sv_arch, dict)
+                and str(sv_arch.get("session_date") or "") == today_str
+                and float(sv_arch.get("orig_start_equity") or 0.0) > 0.0
+                and sv_lf > 0.0
+                and (sv_lf - float(sv_arch["orig_start_equity"])) < -0.005
+            ):
+                sv_is_red = True
+        if not sv_is_red:
+            led_sv = _get_ledger_day_true_net_pnl(
+                sk, today_str, allow_disk_load=allow_disk_load
+            )
+            if led_sv is not None and led_sv < -0.005:
+                sv_is_red = True
+        if sv_is_red:
+            sv_enf = (
+                bool(sv["done_red_enforced"])
+                if "done_red_enforced" in sv
+                else (not bool(default_alarms_only))
+            )
+            matches.append((str(sk), sv_enf))
+    return matches
+
+
+def _is_done_today_red_for_quit_check(
+    today_str,
+    in_demo_now,
+    act_done,
+    act_sess_date,
+    act_start_eq,
+    act_last_flat_eq,
+    act_s_key,
+    act_b_arch,
+    sess_items,
+    *,
+    allow_disk_load=True,
+):
+    """Returns True when an active or saved real-broker `Done for Today` session
+    on `today_str` is net red (< -$0.005) — checking segment net, pre-Re-Zero
+    `baseline_archive` net, and daily ledger `true_net_pnl` so green/$0.00
+    walk-aways stay prompt-free while red walk-aways get the Quit Check."""
+    return bool(
+        _collect_done_today_red_accounts_for_quit_check(
+            today_str,
+            in_demo_now,
+            act_done,
+            act_sess_date,
+            act_start_eq,
+            act_last_flat_eq,
+            act_s_key,
+            act_b_arch,
+            sess_items,
+            allow_disk_load=allow_disk_load,
+        )
+    )
 
 
 def _is_live_hud_running():
@@ -68110,7 +68548,12 @@ def get_danger_zone_exit_lock_info(
 
 
 def evaluate_hud_danger_zone_quit_check(
-    cfg=None, *, now_et=None, now_ts=None, now_mono=None
+    cfg=None,
+    *,
+    now_et=None,
+    now_ts=None,
+    now_mono=None,
+    read_only_hover=False,
 ):
     """Evaluates Tier 2 of the Hybrid Danger-Zone Exit Lock for live HUD exit
     while flat (`current_is_flat=True`): clickable `'✕'` -> non-bypassable 7s
@@ -68238,6 +68681,7 @@ def evaluate_hud_danger_zone_quit_check(
                 act_s_key,
                 act_b_arch_q,
                 sess_items,
+                allow_disk_load=(not read_only_hover),
             )
         )
         act_done_green_dz = bool(
@@ -68531,7 +68975,9 @@ def evaluate_hud_danger_zone_quit_check(
             direct_wk_hit = False
             wk_dist_val = None
             wk_stop_val = None
-            if bool(c.get("enable_weekly_loss_limit", False)):
+            if bool(c.get("enable_weekly_loss_limit", False)) and not (
+                read_only_hover and _daily_ledger_cache is None
+            ):
                 live_seg_net_q = (
                     _round_cents(float(flat_eq_q) - float(eff_start_q))
                     if (eff_start_q is not None and flat_eq_q is not None)
@@ -68827,10 +69273,14 @@ def evaluate_lockout_quit_check(
     force=False,
     now_et=None,
     now_ts=None,
+    read_only_hover=False,
 ):
-    """Evaluates whether manual app exit should show the 3-second Post-Lockout
-    Quit Check modal, returning a dict with `should_prompt`, `reasons`,
-    `allow_never_ask`, and `badge`."""
+    """Evaluates whether manual app exit should show the Post-Lockout Quit
+    Check modal, returning a dict with `should_prompt`, `reasons`,
+    `allow_never_ask`, `badge`, and monotonic `countdown_sec` (`3.0s` pure
+    Session Pacing, `7.0s` active HUD Stops/Cooldowns/Streaks/Red Walk-Aways,
+    `10.0s` Commit Today/Week). Active Stops, Cooldowns, Tilt Streaks, and Red
+    Walk-Aways always confirm while Enforcement is armed (`Alarms Only` OFF)."""
     empty_res = {
         "should_prompt": False,
         "reasons": (),
@@ -68848,7 +69298,8 @@ def evaluate_lockout_quit_check(
 
     try:
         with _config_io_lock:
-            c = cfg if isinstance(cfg, dict) else config
+            c_ref = cfg if isinstance(cfg, dict) else config
+            c = dict(c_ref)
             dt_et = now_et if now_et is not None else get_eastern_now()
             if not is_quit_check_window_open(dt_et):
                 return empty_res
@@ -68876,8 +69327,6 @@ def evaluate_lockout_quit_check(
                 )
             )
             confirm_pref_on = bool(c.get("confirm_quit_during_lockout", True))
-            if not confirm_pref_on and not real_committed and not real_committed_week:
-                return empty_res
 
             sess_items = [
                 (str(sk), dict(sv))
@@ -68885,20 +69334,30 @@ def evaluate_lockout_quit_check(
                 if isinstance(sv, dict)
                 and not str(sk).upper().startswith("DEMO")
             ]
+            sess_by_key = {sk: sv for sk, sv in sess_items}
             wg_items = [
                 (str(sk), dict(gv))
                 for sk, gv in list((c.get("weekly_guard") or {}).items())
                 if isinstance(gv, dict)
                 and not _is_demo_session_key(sk)
             ]
+            c["weekly_guard"] = {sk: gv for sk, gv in wg_items}
             wk_en_cfg = bool(c.get("enable_weekly_loss_limit", False))
             loss_ts_snap = list(recent_loss_timestamps)
             act_sess_date = active_session_date
             act_locked = bool(is_locked_down)
             act_done = bool(done_for_today)
+            act_breach_enforced = bool(_active_breach_was_enforced)
+            act_done_enforced = bool(_done_red_was_enforced)
             act_start_eq = start_equity
             act_last_flat_eq = last_flat_equity
             act_max_eq = max_equity
+            act_has_rst_open = bool(has_reset_at_open)
+            act_has_rst_close = bool(has_reset_at_close)
+            act_was_flat = bool(
+                current_is_flat
+                and (not first_poll_of_launch or _restored_session_was_flat)
+            )
             act_reanchor = bool(force_reanchor or _manual_reanchor_pending)
             if not in_demo_now:
                 _act_brk_q = str(
@@ -68935,10 +69394,17 @@ def evaluate_lockout_quit_check(
             act_w = int(win_trades or 0)
             act_l = int(loss_trades or 0)
             saved_cd_end = float(c.get("active_cooldown_end_epoch", 0.0) or 0.0)
-            alarms_only_raw, _, _, _, _, _ = apply_commit_week_action_clamps(
-                c, week_start=wk_start_q
+            raw_ao_cfg = bool(c.get("alarms_only_mode", False))
+            cd_enforced_cfg = (
+                bool(c["active_cooldown_enforced"])
+                if "active_cooldown_enforced" in c
+                else (not raw_ao_cfg)
             )
-            alarms_only = bool(alarms_only_raw)
+            act_alarms_only = bool(
+                apply_commit_week_action_clamps(
+                    c, s_key=act_s_key or None, week_start=wk_start_q
+                )[0]
+            )
             tilt_en = bool(c.get("enable_consec_loss_cooldown", False))
             tilt_win_sec = (
                 max(0.5, float(c.get("consec_loss_window_mins", 15.0) or 15.0))
@@ -68950,6 +69416,17 @@ def evaluate_lockout_quit_check(
             )
             pst = get_session_pacing_status(c, now_et=dt_et)
 
+        soft_ok = bool(confirm_pref_on or real_committed or real_committed_week)
+
+        def _acct_hard_ok(sk, enforced_flag=False):
+            if soft_ok or bool(enforced_flag):
+                return True
+            return not bool(
+                apply_commit_week_action_clamps(
+                    c, s_key=sk or None, week_start=wk_start_q
+                )[0]
+            )
+
         reasons = []
 
         # 0. Weekly Loss Limit Breach (including calm WEEKLY_CARRYOVER & real weekly_guard latches)
@@ -68960,17 +69437,34 @@ def evaluate_lockout_quit_check(
             and (act_sess_date is None or act_sess_date == today_str)
             and act_bsrc == "WEEKLY_CARRYOVER"
             and not (act_done and act_bsrc == "DONE_RESTORE")
+            and _acct_hard_ok(act_s_key, enforced_flag=act_breach_enforced)
         ):
             weekly_breach_hit = True
         if not weekly_breach_hit:
             for _sk, gv in wg_items:
-                gv_locked_wk = str(gv.get("locked_week_start") or "")[:10] == wk_start_q
+                gv_locked_wk = (
+                    str(gv.get("locked_week_start") or "")[:10] == wk_start_q
+                )
                 if (
                     str(gv.get("breached_week_start") or "")[:10] == wk_start_q
                     and (wk_en_cfg or gv_locked_wk)
                 ):
-                    weekly_breach_hit = True
-                    break
+                    _sv_w = sess_by_key.get(_sk)
+                    _wg_enf = bool(
+                        (
+                            not in_demo_now
+                            and act_s_key == _sk
+                            and act_breach_enforced
+                        )
+                        or (
+                            isinstance(_sv_w, dict)
+                            and _sv_w.get("breach_date") == today_str
+                            and bool(_sv_w.get("breach_enforced", False))
+                        )
+                    )
+                    if _acct_hard_ok(_sk, enforced_flag=_wg_enf):
+                        weekly_breach_hit = True
+                        break
         if not weekly_breach_hit:
             for _sk, sv in sess_items:
                 if (
@@ -68979,12 +69473,19 @@ def evaluate_lockout_quit_check(
                     and str(sv.get("breach_source") or "").strip().upper()
                     == "WEEKLY_CARRYOVER"
                 ):
-                    weekly_breach_hit = True
-                    break
-        if weekly_breach_hit and (confirm_pref_on or real_committed or real_committed_week):
+                    _sv_enf = (
+                        bool(sv["breach_enforced"])
+                        if "breach_enforced" in sv
+                        else (not raw_ao_cfg)
+                    )
+                    if _acct_hard_ok(_sk, enforced_flag=_sv_enf):
+                        weekly_breach_hit = True
+                        break
+        if weekly_breach_hit:
             reasons.append("weekly_breach")
 
-        # 1. Daily Post-Breach Lockout (excluding voluntary DONE_RESTORE and calm WEEKLY_CARRYOVER)
+        # 1. Daily Post-Breach Lockout (excluding voluntary DONE_RESTORE, calm WEEKLY_CARRYOVER,
+        #    and pending reset_at_925 rulebook-boundary breaches whose incoming floor is now wider)
         breach_hit = False
         if (
             not in_demo_now
@@ -68992,6 +69493,19 @@ def evaluate_lockout_quit_check(
             and (act_sess_date is None or act_sess_date == today_str)
             and act_bsrc != "WEEKLY_CARRYOVER"
             and not (act_done and act_bsrc == "DONE_RESTORE")
+            and _is_latched_daily_breach_active_for_window(
+                c,
+                s_key=act_s_key,
+                start_eq=act_start_eq,
+                last_flat_eq=act_last_flat_eq,
+                max_eq=act_max_eq,
+                has_rst_open=act_has_rst_open,
+                has_rst_close=act_has_rst_close,
+                today_str=today_str,
+                dt_et=dt_et,
+                was_flat=act_was_flat,
+            )
+            and _acct_hard_ok(act_s_key, enforced_flag=act_breach_enforced)
         ):
             breach_hit = True
         if not breach_hit:
@@ -69009,8 +69523,38 @@ def evaluate_lockout_quit_check(
                         sv_bsrc != "WEEKLY_CARRYOVER"
                         and not (sv_done and sv_bsrc == "DONE_RESTORE")
                     ):
-                        breach_hit = True
-                        break
+                        sv_enf = (
+                            bool(sv["breach_enforced"])
+                            if "breach_enforced" in sv
+                            else (not raw_ao_cfg)
+                        )
+                        if (
+                            _is_latched_daily_breach_active_for_window(
+                                c,
+                                s_key=_sk,
+                                start_eq=sv.get("start_equity"),
+                                last_flat_eq=sv.get("last_flat_equity"),
+                                max_eq=sv.get("max_equity"),
+                                has_rst_open=bool(
+                                    sv.get("has_reset_at_open", False)
+                                ),
+                                has_rst_close=bool(
+                                    sv.get("has_reset_at_close", False)
+                                ),
+                                today_str=today_str,
+                                dt_et=dt_et,
+                                saved_pending_peak=sv.get(
+                                    "pending_reconstructed_window_peak"
+                                ),
+                                was_flat=bool(sv.get("was_flat_at_save", True)),
+                            )
+                            and _acct_hard_ok(_sk, enforced_flag=sv_enf)
+                        ):
+                            breach_hit = True
+                            break
+        rth_q = bool(
+            dt_time(9, 30) <= dt_et.time() < get_rth_close_time(dt_et)
+        )
         if (
             not breach_hit
             and not in_demo_now
@@ -69018,9 +69562,6 @@ def evaluate_lockout_quit_check(
             and not act_locked
             and not act_done
         ):
-            rth_q = bool(
-                dt_time(9, 30) <= dt_et.time() < get_rth_close_time(dt_et)
-            )
             eff_quit_hwm = (
                 _get_effective_rulebook_hwm_equity(
                     cfg=c,
@@ -69050,13 +69591,82 @@ def evaluate_lockout_quit_check(
                 breach_source=act_bsrc,
                 done_today=act_done,
                 include_weekly=False,
-            ):
+            ) and _acct_hard_ok(act_s_key, enforced_flag=False):
                 breach_hit = True
-        if breach_hit and (confirm_pref_on or real_committed or real_committed_week):
+        if not breach_hit:
+            win_tag_q = _get_rulebook_window_tag(dt_et)
+            for _sk, sv in sess_items:
+                if sv.get("session_date") != today_str:
+                    continue
+                if bool(sv.get("is_locked_down", False)):
+                    continue
+                sv_done_u = bool(
+                    sv.get("done_for_today", False)
+                    and sv.get("done_for_today_date") == today_str
+                )
+                if sv_done_u:
+                    continue
+                sv_st_u = sv.get("start_equity")
+                sv_lf_u = sv.get("last_flat_equity")
+                sv_mx_u = sv.get("max_equity")
+                if sv_st_u is None:
+                    continue
+                try:
+                    sv_st_f = float(sv_st_u)
+                    sv_lf_f = (
+                        float(sv_lf_u) if sv_lf_u is not None else sv_st_f
+                    )
+                    sv_mx_f = (
+                        float(sv_mx_u) if sv_mx_u is not None else sv_st_f
+                    )
+                except Exception:
+                    continue
+                if sv_st_f <= 0.0:
+                    continue
+                sv_pend_bnd = bool(
+                    bool(c.get("reset_at_925", True))
+                    and (
+                        (win_tag_q == "RTH" and not bool(sv.get("has_reset_at_open", False)))
+                        or (win_tag_q == "AFTER_HOURS" and not bool(sv.get("has_reset_at_close", False)))
+                    )
+                )
+                if sv_pend_bnd:
+                    sv_hwm_u = max(sv_st_f, sv_lf_f)
+                    raw_sp_u = sv.get("pending_reconstructed_window_peak")
+                    if isinstance(raw_sp_u, (list, tuple)) and len(raw_sp_u) == 3:
+                        try:
+                            if (
+                                str(raw_sp_u[0] or "")[:10] == today_str
+                                and str(raw_sp_u[1] or "") == win_tag_q
+                                and float(raw_sp_u[2] or 0.0) > sv_hwm_u
+                            ):
+                                sv_hwm_u = float(raw_sp_u[2])
+                        except Exception:
+                            pass
+                else:
+                    sv_hwm_u = sv_mx_f
+                sv_reanch_u = bool(
+                    act_reanchor and (not in_demo_now) and act_s_key and (_sk == act_s_key)
+                )
+                if _is_unlatched_off_session_daily_breach(
+                    c,
+                    start_eq=sv_st_f,
+                    last_flat_eq=sv_lf_f,
+                    hwm_eq=sv_hwm_u,
+                    s_key=_sk,
+                    rth_mode=rth_q,
+                    reanchor_pending=sv_reanch_u,
+                    breach_source=str(sv.get("breach_source") or ""),
+                    done_today=False,
+                    include_weekly=False,
+                ) and _acct_hard_ok(_sk, enforced_flag=False):
+                    breach_hit = True
+                    break
+        if breach_hit:
             reasons.append("daily_breach")
 
         # 1b. Red Done for Today Walk-Away Lock (green / $0.00 walk-aways stay prompt-free)
-        done_red_hit = _is_done_today_red_for_quit_check(
+        done_red_matches = _collect_done_today_red_accounts_for_quit_check(
             today_str,
             in_demo_now,
             act_done,
@@ -69066,19 +69676,32 @@ def evaluate_lockout_quit_check(
             act_s_key,
             act_b_arch,
             sess_items,
+            act_done_enforced=act_done_enforced,
+            default_alarms_only=raw_ao_cfg,
+            allow_disk_load=(not read_only_hover),
         )
-        if done_red_hit and (confirm_pref_on or real_committed or real_committed_week):
+        if any(
+            _acct_hard_ok(_dsk, enforced_flag=_denf)
+            for _dsk, _denf in done_red_matches
+        ):
             reasons.append("done_red")
 
         # 2. Active Penalty Box / Saved Cooldown Timer
-        if (not in_demo_now and act_cd) or (saved_cd_end > ep_now):
+        cd_hit = bool((not in_demo_now and act_cd) or (saved_cd_end > ep_now))
+        if cd_hit and (
+            _acct_hard_ok(act_s_key, enforced_flag=cd_enforced_cfg)
+            or any(
+                _acct_hard_ok(_sk_c, enforced_flag=cd_enforced_cfg)
+                for _sk_c, _ in sess_items
+            )
+        ):
             reasons.append("cooldown")
 
         # 3. Qualifying Tilt Streak (cur_streak >= 1 inside rolling window)
         max_tilt_streak = 0
-        if not alarms_only and tilt_en:
+        if tilt_en:
             live_s_cnt = 0
-            if not in_demo_now:
+            if not in_demo_now and not act_alarms_only:
                 for ts in loss_ts_snap:
                     if (
                         isinstance(ts, (int, float))
@@ -69089,6 +69712,13 @@ def evaluate_lockout_quit_check(
             saved_s_max = 0
             for _sk, sv in sess_items:
                 if sv.get("session_date") and sv.get("session_date") != today_str:
+                    continue
+                sv_ao_t = bool(
+                    apply_commit_week_action_clamps(
+                        c, s_key=_sk, week_start=wk_start_q
+                    )[0]
+                )
+                if sv_ao_t:
                     continue
                 saved_lts = (
                     sv.get("loss_timestamps")
@@ -69123,7 +69753,7 @@ def evaluate_lockout_quit_check(
         if (
             confirm_pref_on
             and bool(c.get("confirm_quit_on_pacing", True))
-            and not alarms_only
+            and not act_alarms_only
             and pst["enabled"]
         ):
             act_is_done_today = bool(
@@ -69182,6 +69812,7 @@ def evaluate_lockout_quit_check(
         has_non_commit = any(
             r not in ("commit_today", "commit_week") for r in reasons_t
         )
+        has_non_pacing_r = bool(set(reasons_t) - {"session_pacing"})
         allow_never = not bool(set(reasons_t) & _HIDE_NEVER_ASK_QUIT_REASONS)
         if has_commit_t:
             badge_str = (
@@ -69222,7 +69853,11 @@ def evaluate_lockout_quit_check(
             "countdown_sec": (
                 COMMIT_QUIT_COUNTDOWN_SEC
                 if has_commit_r
-                else LOCKOUT_QUIT_COUNTDOWN_SEC
+                else (
+                    BREACH_QUIT_COUNTDOWN_SEC
+                    if has_non_pacing_r
+                    else LOCKOUT_QUIT_COUNTDOWN_SEC
+                )
             ),
             "tilt_streak_count": int(max_tilt_streak),
             "tilt_streak_limit": int(tilt_req_l),
@@ -69240,8 +69875,82 @@ def evaluate_lockout_quit_check(
             "reasons": ("fail_closed",),
             "allow_never_ask": False,
             "badge": "SESSION LOCK ACTIVE",
-            "countdown_sec": LOCKOUT_QUIT_COUNTDOWN_SEC,
+            "countdown_sec": BREACH_QUIT_COUNTDOWN_SEC,
         }
+
+
+def _resolve_hud_quit_prompt(
+    cfg=None,
+    *,
+    read_only_hover=False,
+    now_et=None,
+    now_ts=None,
+    now_mono=None,
+):
+    """Shared live-HUD quit-check resolver combining `evaluate_lockout_quit_check`
+    and Tier 2 `evaluate_hud_danger_zone_quit_check`. Used by both `close_app()`
+    and `_format_hud_close_btn_tooltip(read_only_hover=True)`."""
+    c = cfg if isinstance(cfg, dict) else config
+    q_ev_hud = evaluate_lockout_quit_check(
+        c,
+        from_preflight=False,
+        hud_running=True,
+        force=False,
+        now_et=now_et,
+        now_ts=now_ts,
+        read_only_hover=read_only_hover,
+    )
+    q_dz_t2 = evaluate_hud_danger_zone_quit_check(
+        c,
+        now_et=now_et,
+        now_ts=now_ts,
+        now_mono=now_mono,
+        read_only_hover=read_only_hover,
+    )
+    if q_dz_t2.get("should_prompt"):
+        if q_ev_hud.get("should_prompt"):
+            base_r = list(q_ev_hud.get("reasons") or ())
+            t2_r = list(q_dz_t2.get("reasons") or ())
+            merged_r = tuple(dict.fromkeys(base_r + t2_r))
+            has_cm_t = "commit_today" in merged_r
+            has_cm_w = "commit_week" in merged_r
+            q_merged = dict(q_ev_hud)
+            q_merged["should_prompt"] = True
+            q_merged["reasons"] = merged_r
+            q_merged["allow_never_ask"] = False
+            q_merged["countdown_sec"] = max(
+                float(q_ev_hud.get("countdown_sec", 0.0) or 0.0),
+                float(
+                    q_dz_t2.get(
+                        "countdown_sec", DANGER_ZONE_QUIT_COUNTDOWN_SEC
+                    )
+                    or DANGER_ZONE_QUIT_COUNTDOWN_SEC
+                ),
+            )
+            if has_cm_t:
+                q_merged["badge"] = "COMMITTED · STOP ACTIVE"
+            elif has_cm_w:
+                q_merged["badge"] = "WEEKLY LOCK · STOP ACTIVE"
+            elif not any(
+                r in merged_r
+                for r in (
+                    "weekly_breach",
+                    "daily_breach",
+                    "done_red",
+                    "cooldown",
+                )
+            ):
+                q_merged["badge"] = str(
+                    q_dz_t2.get("badge") or q_ev_hud.get("badge") or ""
+                )
+            if q_dz_t2.get("dz_detail_text"):
+                q_merged["dz_detail_text"] = str(q_dz_t2["dz_detail_text"])
+            if q_dz_t2.get("dz_tooltip"):
+                q_merged["dz_tooltip"] = str(q_dz_t2["dz_tooltip"])
+            q_ev_hud = q_merged
+        else:
+            q_ev_hud = dict(q_dz_t2)
+    return q_ev_hud
 
 
 def should_prompt_lockout_quit_check(
@@ -69288,7 +69997,8 @@ def _evaluate_standalone_preflight_quit_check(cfg=None, *, now_et=None, now_ts=N
         # #8: Snapshot config & account_sessions under `_config_io_lock`, pass `s_key`,
         # and override stale pacing badge when `danger_zone_hold` escalates the modal.
         with _config_io_lock:
-            c = cfg if isinstance(cfg, dict) else config
+            c_ref = cfg if isinstance(cfg, dict) else config
+            c = dict(c_ref)
             ad_cur = active_adapter
             in_demo = bool(
                 is_demo_mode_active(ad_cur)
@@ -69298,6 +70008,7 @@ def _evaluate_standalone_preflight_quit_check(cfg=None, *, now_et=None, now_ts=N
             if not is_quit_check_window_open(dt_et):
                 return q_ev
             today_str = dt_et.strftime("%Y-%m-%d")
+            wk_start_sa = get_week_start_str(today_str)
             ep_now = float(now_ts) if now_ts is not None else time.time()
             act_brk_sa = str(
                 (getattr(ad_cur, "name", "") if ad_cur is not None else "")
@@ -69315,18 +70026,23 @@ def _evaluate_standalone_preflight_quit_check(cfg=None, *, now_et=None, now_ts=N
                 if (not in_demo and act_brk_sa and act_aid_sa)
                 else ""
             )
-            alarms_only_raw, _, _, _, _, _ = apply_commit_week_action_clamps(
-                c,
-                s_key=act_s_key_sa or None,
-                week_start=get_week_start_str(today_str),
+            act_ao_sa = bool(
+                apply_commit_week_action_clamps(
+                    c,
+                    s_key=act_s_key_sa or None,
+                    week_start=wk_start_sa,
+                )[0]
             )
-            if bool(alarms_only_raw):
-                return q_ev
             sess_items_sa = [
                 (str(sk), dict(sv))
                 for sk, sv in list((c.get("account_sessions") or {}).items())
                 if isinstance(sv, dict) and not str(sk).upper().startswith("DEMO")
             ]
+            c["weekly_guard"] = {
+                str(sk): dict(gv)
+                for sk, gv in list((c.get("weekly_guard") or {}).items())
+                if isinstance(gv, dict) and not _is_demo_session_key(sk)
+            }
             tilt_en_sa = bool(c.get("enable_consec_loss_cooldown", False))
             tilt_win_s_sa = (
                 max(0.5, float(c.get("consec_loss_window_mins", 15.0) or 15.0))
@@ -69339,19 +70055,27 @@ def _evaluate_standalone_preflight_quit_check(cfg=None, *, now_et=None, now_ts=N
             loss_ts_sa = list(recent_loss_timestamps)
             dz_hold_active = bool(
                 (not in_demo)
+                and (not act_ao_sa)
                 and float(_danger_zone_sticky_until_epoch or 0.0) > ep_now
             )
 
         # H1 & M2: Always scan real non-DEMO account_sessions for persisted sticky holds
         # and active rolling loss streaks (even if active_broker == DEMO or confirm_quit_during_lockout=False)
         direct_tilt_cnt = 0
-        if tilt_en_sa and not in_demo:
+        if tilt_en_sa and not in_demo and not act_ao_sa:
             for l_ts in loss_ts_sa:
                 if isinstance(l_ts, (int, float)) and not isinstance(l_ts, bool):
                     if 0.0 <= (ep_now - float(l_ts)) < tilt_win_s_sa:
                         direct_tilt_cnt += 1
         for _sk, sv in sess_items_sa:
             if sv.get("session_date") and sv.get("session_date") != today_str:
+                continue
+            sv_ao_sa = bool(
+                apply_commit_week_action_clamps(
+                    c, s_key=_sk, week_start=wk_start_sa
+                )[0]
+            )
+            if sv_ao_sa:
                 continue
             try:
                 if float(sv.get("danger_zone_hold_until_epoch", 0.0) or 0.0) > ep_now:
@@ -69378,7 +70102,8 @@ def _evaluate_standalone_preflight_quit_check(cfg=None, *, now_et=None, now_ts=N
 
         reasons_l = list(q_ev.get("reasons") or ())
         has_tilt = bool(("tilt_streak" in reasons_l) or (direct_tilt_cnt >= 1))
-        if dz_hold_active or has_tilt:
+        has_non_pacing = bool(set(reasons_l) - {"session_pacing"})
+        if dz_hold_active or has_tilt or has_non_pacing:
             if dz_hold_active and "danger_zone_hold" not in reasons_l:
                 reasons_l.insert(0, "danger_zone_hold")
             if has_tilt and "tilt_streak" not in reasons_l:
@@ -69417,6 +70142,21 @@ def _evaluate_standalone_preflight_quit_check(cfg=None, *, now_et=None, now_ts=N
     return q_ev
 
 
+def _is_toplevel_visibly_mapped(win):
+    """Returns True iff `win` is an existing, visibly mapped window (not
+    `withdrawn` or minimized/`iconic`)."""
+    if win is None:
+        return False
+    try:
+        if not win.winfo_exists():
+            return False
+        if str(win.state()).lower() in ("withdrawn", "iconic"):
+            return False
+        return bool(win.winfo_ismapped())
+    except Exception:
+        return False
+
+
 def prompt_lockout_quit_check_dialog(
     parent_win,
     *,
@@ -69425,8 +70165,9 @@ def prompt_lockout_quit_check_dialog(
     countdown_sec=None,
     is_preview=False,
 ):
-    """Displays a calm, topmost 3-second cooling-off confirmation modal before
-    closing PnL Enforcer while a stop or session lock is active today.
+    """Displays a calm, topmost cooling-off confirmation modal (3s pacing,
+    7s HUD stop/breach/danger-zone, or 10s Commit / standalone Pre-Flight)
+    before closing PnL Enforcer while a stop or session lock is active today.
     Returns `'keep'`, `'quit_once'`, or `'never_ask'`."""
     global _lockout_quit_dialog_open, _active_lockout_quit_dlg
     if _lockout_quit_dialog_open and _active_lockout_quit_dlg is not None:
@@ -69509,8 +70250,8 @@ def prompt_lockout_quit_check_dialog(
             COMMIT_QUIT_COUNTDOWN_SEC
             if is_commit_quit
             else (
-                DANGER_ZONE_QUIT_COUNTDOWN_SEC
-                if is_dz_tier2_q
+                BREACH_QUIT_COUNTDOWN_SEC
+                if (is_dz_tier2_q or bool(set(q_reasons) - {"session_pacing"}))
                 else LOCKOUT_QUIT_COUNTDOWN_SEC
             ),
         )
@@ -69523,27 +70264,53 @@ def prompt_lockout_quit_check_dialog(
     host_win = parent_win
     use_transient = True
     center_over_host = True
+    prev_grab_win = None
     if from_hud:
+        cur_grab = None
+        for _g_probe in (parent_win, active_preflight_win):
+            if _g_probe is None:
+                continue
+            try:
+                if _g_probe.winfo_exists():
+                    cur_grab = _g_probe.grab_current()
+                    if cur_grab is not None:
+                        break
+            except Exception:
+                pass
+        cur_grab_top = None
+        if cur_grab is not None:
+            try:
+                cur_grab_top = cur_grab.winfo_toplevel()
+            except Exception:
+                cur_grab_top = None
         if (
-            settings_win_open
-            and active_preflight_win is not None
-            and active_preflight_win.winfo_exists()
+            cur_grab_top is not None
+            and isinstance(cur_grab_top, tk.Toplevel)
+            and _is_toplevel_visibly_mapped(cur_grab_top)
+        ):
+            host_win = cur_grab_top
+            prev_grab_win = cur_grab
+            use_transient = True
+            center_over_host = True
+        elif settings_win_open and _is_toplevel_visibly_mapped(
+            active_preflight_win
         ):
             host_win = active_preflight_win
             use_transient = True
             center_over_host = True
         else:
+            host_win = parent_win
             use_transient = False
             center_over_host = False
 
     if host_win is None or not host_win.winfo_exists():
         return "keep"
 
-    prev_grab_win = None
-    try:
-        prev_grab_win = host_win.grab_current()
-    except Exception:
-        prev_grab_win = None
+    if prev_grab_win is None:
+        try:
+            prev_grab_win = host_win.grab_current()
+        except Exception:
+            prev_grab_win = None
 
     _lockout_quit_dialog_open = True
     decision = {"action": "keep"}
@@ -69633,8 +70400,18 @@ def prompt_lockout_quit_check_dialog(
             if prev_grab_win is not None and prev_grab_win is not dlg:
                 try:
                     if prev_grab_win.winfo_exists():
-                        prev_grab_win.grab_set()
-                        restored_target = prev_grab_win
+                        prev_top = prev_grab_win.winfo_toplevel()
+                        if (
+                            prev_top is not None
+                            and prev_top.winfo_exists()
+                            and (
+                                (not from_hud and prev_top is host_win)
+                                or str(prev_top.state()).lower()
+                                not in ("withdrawn", "iconic")
+                            )
+                        ):
+                            prev_grab_win.grab_set()
+                            restored_target = prev_top
                 except Exception:
                     pass
             lift_target = restored_target if restored_target is not None else host_win
@@ -69942,7 +70719,14 @@ def prompt_lockout_quit_check_dialog(
         else quit_once_base_lbl
     )
     once_res_sec = max(
-        10 if is_commit_quit else (7 if is_dz_tier2_q else 3), init_s
+        10
+        if is_commit_quit
+        else (
+            7
+            if (is_dz_tier2_q or bool(set(q_reasons) - {"session_pacing"}))
+            else 3
+        ),
+        init_s,
     )
     btn_quit_once = make_stadium_button(
         btn_row,
@@ -70121,12 +70905,20 @@ def prompt_lockout_quit_check_dialog(
         "on_keep": _on_keep,
         "on_quit_once": _on_quit_once,
         "on_quit_never": _on_quit_never,
+        "host_win": host_win,
+        "use_transient": bool(use_transient),
     }
 
     try:
         dlg.update_idletasks()
         dw = int(dlg.winfo_reqwidth())
         dh = int(dlg.winfo_reqheight())
+        if prev_grab_win is not None and prev_grab_win is not dlg:
+            try:
+                if prev_grab_win.winfo_exists():
+                    prev_grab_win.grab_release()
+            except Exception:
+                pass
         if center_over_host:
             center_dialog_over_parent(
                 dlg, parent=host_win, width=dw, height=dh, grab=True
@@ -71980,64 +72772,72 @@ def show_preflight_window(
             or is_committed_for_today()
         )
 
-    def _is_quit_confirm_tamper_locked():
-        """Prevents disabling `confirm_quit_during_lockout` (`True -> False`)
-        while in an active trade, Committed for Today, on an active Tilt Streak,
-        or in an active Daily Breach / Cooldown lockout."""
-        if not bool(config.get("confirm_quit_during_lockout", True)):
-            return False
+    def _has_active_real_lockout_for_tamper():
+        """Returns True when ANY real-broker active trade, Commit Today/Week,
+        Tilt Streak (including long-window `> 300s` streaks across saved real
+        sessions), Danger-Zone hold, active/saved Cooldown, active/saved or
+        unlatched off-session Daily/Weekly Breach (excluding voluntary green
+        `DONE_RESTORE` and cleared pending-boundary latches), or red `Done for
+        Today` lock is active across all real `account_sessions` / `weekly_guard`
+        entries regardless of `DEMO` / account dropdown selection."""
         if (
             is_in_trade_tamper_locked()
             or is_tilt_streak_tamper_locked()
             or _is_danger_zone_tamper_locked()
         ):
             return True
-        if (
-            not is_demo_mode_active()
-            and str(var_broker.get() or "").upper() != "DEMO"
-        ):
-            if cooldown_active or (
-                float(config.get("active_cooldown_end_epoch", 0.0) or 0.0)
-                > time.time()
-            ):
-                return True
-            if is_locked_down and not (
-                done_for_today
-                and str(active_breach_source or "").strip().upper()
-                == "DONE_RESTORE"
-            ):
-                return True
         with _config_io_lock:
+            c_snap_t = dict(config)
+            dt_t = get_eastern_now()
+            today_t = dt_t.strftime("%Y-%m-%d")
+            wk_start_t = get_week_start_str(today_t)
+            now_ep_t = time.time()
             q_sess_items = [
                 (str(sk), dict(sv))
-                for sk, sv in list((config.get("account_sessions") or {}).items())
+                for sk, sv in list((c_snap_t.get("account_sessions") or {}).items())
                 if isinstance(sv, dict) and not str(sk).upper().startswith("DEMO")
             ]
-            q_in_demo = bool(
-                is_demo_mode_active()
-                or str(var_broker.get() or "").upper() == "DEMO"
+            q_wg_items = [
+                (str(sk), dict(gv))
+                for sk, gv in list((c_snap_t.get("weekly_guard") or {}).items())
+                if isinstance(gv, dict) and not _is_demo_session_key(sk)
+            ]
+            c_snap_t["weekly_guard"] = {sk: gv for sk, gv in q_wg_items}
+            q_wk_en = bool(c_snap_t.get("enable_weekly_loss_limit", False))
+            q_tilt_en = bool(c_snap_t.get("enable_consec_loss_cooldown", False))
+            q_tilt_win_s = (
+                max(
+                    0.5,
+                    float(
+                        c_snap_t.get("consec_loss_window_mins", 15.0) or 15.0
+                    ),
+                )
+                * 60.0
             )
-            if not q_in_demo:
+            q_loss_ts = list(recent_loss_timestamps)
+            q_dz_hold_ep = float(_danger_zone_sticky_until_epoch or 0.0)
+            q_in_demo_live = bool(is_demo_mode_active())
+            if not q_in_demo_live:
                 _q_brk = str(
                     (
                         getattr(active_adapter, "name", "")
                         if active_adapter is not None
                         else ""
                     )
-                    or config.get("active_broker", "")
+                    or c_snap_t.get("active_broker", "")
                 ).upper()
                 _q_aid = (
                     getattr(active_adapter, "account_id", "")
                     if active_adapter is not None
                     else ""
                 ) or (
-                    config.get("brokers", {})
+                    c_snap_t.get("brokers", {})
                     .get(_q_brk, {})
                     .get("selected_account_id", "")
                 )
                 q_s_key = (
                     get_session_key(_q_brk, _q_aid)
-                    if _q_brk and _q_aid
+                    if (_q_brk and _q_brk != "DEMO" and _q_aid)
                     else ""
                 )
             else:
@@ -72046,14 +72846,239 @@ def show_preflight_window(
             q_sdate = active_session_date
             q_start_eq = start_equity
             q_last_flat_eq = last_flat_equity
+            q_max_eq = max_equity
+            q_has_rst_open = bool(has_reset_at_open)
+            q_has_rst_close = bool(has_reset_at_close)
+            q_was_flat = bool(
+                current_is_flat
+                and (not first_poll_of_launch or _restored_session_was_flat)
+            )
+            q_reanchor = bool(force_reanchor or _manual_reanchor_pending)
+            q_locked = bool(is_locked_down)
+            q_bsrc = str(active_breach_source or "").strip().upper()
+            q_cd = bool(cooldown_active)
+            q_saved_cd_end = float(
+                c_snap_t.get("active_cooldown_end_epoch", 0.0) or 0.0
+            )
             q_b_arch = (
                 dict(_baseline_archive)
                 if isinstance(_baseline_archive, dict)
                 else None
             )
+
+        if is_real_broker_committed_for_today(
+            c_snap_t, today_override=today_t
+        ) or is_real_broker_weekly_committed(
+            c_snap_t, today_override=today_t
+        ):
+            return True
+        if (not q_in_demo_live and q_cd) or (q_saved_cd_end > now_ep_t):
+            return True
+        if not q_in_demo_live and q_dz_hold_ep > now_ep_t:
+            return True
+        if q_tilt_en and not q_in_demo_live:
+            for l_ts in q_loss_ts:
+                if isinstance(l_ts, (int, float)) and not isinstance(
+                    l_ts, bool
+                ):
+                    if 0.0 <= (now_ep_t - float(l_ts)) < q_tilt_win_s:
+                        return True
+        if (
+            not q_in_demo_live
+            and q_locked
+            and not (q_done and q_bsrc == "DONE_RESTORE")
+        ):
+            if q_bsrc == "WEEKLY_CARRYOVER":
+                return True
+            if _is_latched_daily_breach_active_for_window(
+                c_snap_t,
+                s_key=q_s_key,
+                start_eq=q_start_eq,
+                last_flat_eq=q_last_flat_eq,
+                max_eq=q_max_eq,
+                has_rst_open=q_has_rst_open,
+                has_rst_close=q_has_rst_close,
+                today_str=today_t,
+                dt_et=dt_t,
+                was_flat=q_was_flat,
+            ):
+                return True
+        rth_t = bool(
+            dt_time(9, 30) <= dt_t.time() < get_rth_close_time(dt_t)
+        )
+        if (
+            not q_in_demo_live
+            and q_sdate == today_t
+            and not q_locked
+            and not q_done
+        ):
+            eff_t_hwm = (
+                _get_effective_rulebook_hwm_equity(
+                    cfg=c_snap_t,
+                    rth_mode=rth_t,
+                    start_eq=q_start_eq,
+                    hwm_eq=None,
+                    last_flat_eq=q_last_flat_eq,
+                    s_key=q_s_key or None,
+                    now_et=dt_t,
+                )
+                if (
+                    q_start_eq is not None
+                    and _is_pending_rulebook_boundary_reset(
+                        c_snap_t, rth_mode=rth_t, now_et=dt_t
+                    )
+                )
+                else q_max_eq
+            )
+            if _is_unlatched_off_session_daily_breach(
+                c_snap_t,
+                start_eq=q_start_eq,
+                last_flat_eq=q_last_flat_eq,
+                hwm_eq=eff_t_hwm,
+                s_key=q_s_key or None,
+                rth_mode=rth_t,
+                reanchor_pending=q_reanchor,
+                breach_source=q_bsrc,
+                done_today=q_done,
+                include_weekly=False,
+            ):
+                return True
+        for _sk, gv in q_wg_items:
+            gv_lk_wk = str(gv.get("locked_week_start") or "")[:10] == wk_start_t
+            if (
+                str(gv.get("breached_week_start") or "")[:10] == wk_start_t
+                and (q_wk_en or gv_lk_wk)
+            ):
+                return True
+        win_tag_t = _get_rulebook_window_tag(dt_t)
+        for _sk, sv in q_sess_items:
+            sv_sdate = str(sv.get("session_date") or "")[:10]
+            if not sv_sdate or sv_sdate == today_t:
+                try:
+                    if (
+                        float(sv.get("danger_zone_hold_until_epoch", 0.0) or 0.0)
+                        > now_ep_t
+                    ):
+                        return True
+                except Exception:
+                    pass
+                if q_tilt_en:
+                    saved_lts_t = (
+                        sv.get("loss_timestamps")
+                        if "loss_timestamps" in sv
+                        else sv.get("recent_loss_timestamps")
+                    ) or ()
+                    for l_ts in saved_lts_t:
+                        if isinstance(l_ts, bool):
+                            continue
+                        try:
+                            if 0.0 <= (now_ep_t - float(l_ts)) < q_tilt_win_s:
+                                return True
+                        except (TypeError, ValueError):
+                            continue
+            if (
+                bool(sv.get("is_locked_down", False))
+                and sv.get("breach_date") == today_t
+            ):
+                sv_done = bool(
+                    sv.get("done_for_today", False)
+                    and sv.get("done_for_today_date") == today_t
+                )
+                sv_bsrc = str(sv.get("breach_source") or "").strip().upper()
+                if sv_done and sv_bsrc == "DONE_RESTORE":
+                    continue
+                if sv_bsrc == "WEEKLY_CARRYOVER":
+                    return True
+                if _is_latched_daily_breach_active_for_window(
+                    c_snap_t,
+                    s_key=_sk,
+                    start_eq=sv.get("start_equity"),
+                    last_flat_eq=sv.get("last_flat_equity"),
+                    max_eq=sv.get("max_equity"),
+                    has_rst_open=bool(sv.get("has_reset_at_open", False)),
+                    has_rst_close=bool(sv.get("has_reset_at_close", False)),
+                    today_str=today_t,
+                    dt_et=dt_t,
+                    saved_pending_peak=sv.get(
+                        "pending_reconstructed_window_peak"
+                    ),
+                    was_flat=bool(sv.get("was_flat_at_save", True)),
+                ):
+                    return True
+            elif sv_sdate == today_t:
+                sv_done_t = bool(
+                    sv.get("done_for_today", False)
+                    and sv.get("done_for_today_date") == today_t
+                )
+                if not sv_done_t and sv.get("start_equity") is not None:
+                    try:
+                        sv_st_tf = float(sv.get("start_equity"))
+                        sv_lf_raw_t = sv.get("last_flat_equity")
+                        sv_lf_tf = (
+                            float(sv_lf_raw_t)
+                            if sv_lf_raw_t is not None
+                            else sv_st_tf
+                        )
+                        sv_mx_raw_t = sv.get("max_equity")
+                        sv_mx_tf = (
+                            float(sv_mx_raw_t)
+                            if sv_mx_raw_t is not None
+                            else sv_st_tf
+                        )
+                    except Exception:
+                        sv_st_tf = 0.0
+                        sv_lf_tf = 0.0
+                        sv_mx_tf = 0.0
+                    if sv_st_tf > 0.0:
+                        sv_pend_bt = bool(
+                            bool(c_snap_t.get("reset_at_925", True))
+                            and (
+                                (win_tag_t == "RTH" and not bool(sv.get("has_reset_at_open", False)))
+                                or (win_tag_t == "AFTER_HOURS" and not bool(sv.get("has_reset_at_close", False)))
+                            )
+                        )
+                        if sv_pend_bt:
+                            sv_hwm_tf = max(sv_st_tf, sv_lf_tf)
+                            raw_sp_t = sv.get(
+                                "pending_reconstructed_window_peak"
+                            )
+                            if (
+                                isinstance(raw_sp_t, (list, tuple))
+                                and len(raw_sp_t) == 3
+                            ):
+                                try:
+                                    if (
+                                        str(raw_sp_t[0] or "")[:10] == today_t
+                                        and str(raw_sp_t[1] or "") == win_tag_t
+                                        and float(raw_sp_t[2] or 0.0) > sv_hwm_tf
+                                    ):
+                                        sv_hwm_tf = float(raw_sp_t[2])
+                                except Exception:
+                                    pass
+                        else:
+                            sv_hwm_tf = sv_mx_tf
+                        sv_reanch_t = bool(
+                            q_reanchor
+                            and (not q_in_demo_live)
+                            and q_s_key
+                            and (_sk == q_s_key)
+                        )
+                        if _is_unlatched_off_session_daily_breach(
+                            c_snap_t,
+                            start_eq=sv_st_tf,
+                            last_flat_eq=sv_lf_tf,
+                            hwm_eq=sv_hwm_tf,
+                            s_key=_sk,
+                            rth_mode=rth_t,
+                            reanchor_pending=sv_reanch_t,
+                            breach_source=str(sv.get("breach_source") or ""),
+                            done_today=False,
+                            include_weekly=False,
+                        ):
+                            return True
         if _is_done_today_red_for_quit_check(
-            get_today_str(),
-            q_in_demo,
+            today_t,
+            q_in_demo_live,
             q_done,
             q_sdate,
             q_start_eq,
@@ -72064,6 +73089,22 @@ def show_preflight_window(
         ):
             return True
         return False
+
+    def _is_alarms_only_tamper_locked():
+        """Blocks toggling `Alarms Only` (`False -> True`) while Enforcement is
+        armed and any real lockout, breach, streak, cooldown, or hold is active."""
+        return bool(
+            _has_active_real_lockout_for_tamper()
+            and not config.get("alarms_only_mode", False)
+        )
+
+    def _is_quit_confirm_tamper_locked():
+        """Prevents disabling `confirm_quit_during_lockout` (`True -> False`)
+        while in an active trade, Committed for Today, on an active Tilt Streak,
+        or in an active Daily/Weekly Breach, Cooldown, or Red Done Today lockout."""
+        if not bool(config.get("confirm_quit_during_lockout", True)):
+            return False
+        return _has_active_real_lockout_for_tamper()
 
     def _render_card3_telemetry_live(force=False):
         if base_sub_lbl is None:
@@ -78505,7 +79546,10 @@ def show_preflight_window(
         if not isinstance(prof, dict) or not isinstance(ui_prof, dict):
             return False
         open_cd_lk = bool(tamper_lk and config.get("enable_open_cooldown", False))
-        ao_lk = bool(tamper_lk and not config.get("alarms_only_mode", False))
+        ao_lk = bool(
+            (tamper_lk or _has_active_real_lockout_for_tamper())
+            and not config.get("alarms_only_mode", False)
+        )
         _sk_pm, wk_comm_pm, wg_pm, lk_a_pm = _get_pf_commit_week_state()
         for k in PROFILE_RULE_KEYS:
             if tamper_lk and k in (
@@ -78784,7 +79828,7 @@ def show_preflight_window(
         tamper_lk = is_tilt_streak_tamper_locked()
         open_cd_lk = bool(tamper_lk and config.get("enable_open_cooldown", False))
         ao_lk = bool(
-            (tamper_lk or _is_danger_zone_tamper_locked())
+            (tamper_lk or _has_active_real_lockout_for_tamper())
             and not config.get("alarms_only_mode", False)
         )
         prev_ao = bool(var_alarms_only.get())
@@ -79589,7 +80633,7 @@ def show_preflight_window(
         tamper_lk = is_tilt_streak_tamper_locked()
         open_cd_lk = bool(tamper_lk and config.get("enable_open_cooldown", False))
         ao_lk = bool(
-            (tamper_lk or _is_danger_zone_tamper_locked())
+            (tamper_lk or _has_active_real_lockout_for_tamper())
             and not config.get("alarms_only_mode", False)
         )
         quit_chk_lk = _is_quit_confirm_tamper_locked()
@@ -79742,7 +80786,7 @@ def show_preflight_window(
         tamper_lk = is_tilt_streak_tamper_locked()
         open_cd_lk = bool(tamper_lk and config.get("enable_open_cooldown", False))
         ao_lk = bool(
-            (tamper_lk or _is_danger_zone_tamper_locked())
+            (tamper_lk or _has_active_real_lockout_for_tamper())
             and not config.get("alarms_only_mode", False)
         )
         quit_chk_lk = _is_quit_confirm_tamper_locked()
@@ -79893,7 +80937,7 @@ def show_preflight_window(
                 )
             )
             if not (
-                (tamper_lk or _is_danger_zone_tamper_locked())
+                (tamper_lk or _has_active_real_lockout_for_tamper())
                 and not config.get("alarms_only_mode", False)
             ):
                 var_alarms_only.set(
@@ -79964,6 +81008,8 @@ def show_preflight_window(
                 var_ignore_preexisting.set(target_ig_prepos)
         finally:
             _ignore_prepos_guard["suppress"] = False
+        prev_q_lk = bool(var_confirm_quit_lockout.get())
+        prev_q_pc = bool(var_confirm_quit_on_pacing.get())
         if not _is_quit_confirm_tamper_locked():
             var_confirm_quit_lockout.set(
                 bool(
@@ -79981,6 +81027,15 @@ def show_preflight_window(
                 )
             )
         )
+        now_q_lk = bool(var_confirm_quit_lockout.get())
+        now_q_pc = bool(var_confirm_quit_on_pacing.get())
+        if now_q_lk != prev_q_lk or now_q_pc != prev_q_pc:
+            log_event(
+                "CONFIG",
+                "Reset to Defaults updated Quit Check toggles: "
+                f"confirm_quit_during_lockout {prev_q_lk}->{now_q_lk}, "
+                f"confirm_quit_on_pacing {prev_q_pc}->{now_q_pc}.",
+            )
         rebuild_logs_dropdown()
         _prefs_trace_state["suppress_user_toggle"] = True
         try:
@@ -80238,7 +81293,7 @@ def show_preflight_window(
 
     def save_and_launch():
         global settings_win_open, triggered_alarms, first_poll_of_launch
-        global force_reanchor, _manual_reanchor_pending, is_locked_down, active_breach_source
+        global force_reanchor, _manual_reanchor_pending, is_locked_down, active_breach_source, _active_breach_was_enforced
         global _pending_reanchor_curve_seed, pending_baseline_revert, pending_baseline_revert_done_today
         global last_breach_trigger_net_pnl, _breach_pin_rt_pending, _breach_pin_retired, _lock_from_presync_save
         global _presync_rearm_token
@@ -80756,9 +81811,7 @@ def show_preflight_window(
                 _apply_preexisting_selection(set(), mark_reviewed=True)
 
             new_cfg["alarms_only_mode"] = bool(var_alarms_only.get())
-            if _is_danger_zone_tamper_locked() and not config.get(
-                "alarms_only_mode", False
-            ):
+            if _is_alarms_only_tamper_locked():
                 new_cfg["alarms_only_mode"] = False
             new_cfg["privacy_mode"] = bool(var_privacy_mode.get())
             new_cfg["enable_open_flatten"] = bool(var_open_flat.get())
@@ -80856,6 +81909,9 @@ def show_preflight_window(
             )
             new_cfg["quit_confirm_pacing_healed_v1"] = bool(
                 config.get("quit_confirm_pacing_healed_v1", False)
+            )
+            new_cfg["quit_confirm_user_defaults_healed_v1"] = bool(
+                config.get("quit_confirm_user_defaults_healed_v1", False)
             )
             new_cfg["auto_share_sanitized_logs"] = bool(
                 var_auto_share_logs.get()
@@ -81040,6 +82096,7 @@ def show_preflight_window(
                         ):
                             is_locked_down = False
                             active_breach_source = ""
+                            _active_breach_was_enforced = False
                             _clear_daily_breach_alarm_latches()
                         log_event(
                             "GUARDRAIL",
@@ -81287,6 +82344,15 @@ def show_preflight_window(
                             active_breach_source = "WEEKLY_CARRYOVER"
                         elif not active_breach_source:
                             active_breach_source = "OFF_SESSION"
+                        if active_breach_source != "DONE_RESTORE":
+                            _active_breach_was_enforced = bool(
+                                _active_breach_was_enforced
+                                or not bool(
+                                    apply_commit_week_action_clamps(
+                                        new_cfg, s_key=s_key_sl or None
+                                    )[0]
+                                )
+                            )
                         daily_breach_settings_prompted = True
                 else:
                     _launch_flatten_now_pending = None
@@ -81332,6 +82398,11 @@ def show_preflight_window(
                     pending_weekly_carry_entry = s_key_sl
                     is_locked_down = True
                     active_breach_source = "WEEKLY_CARRYOVER"
+                    _active_breach_was_enforced = not bool(
+                        apply_commit_week_action_clamps(
+                            new_cfg, s_key=s_key_sl or None
+                        )[0]
+                    )
                     daily_breach_settings_prompted = True
                     log_event(
                         "GUARDRAIL",
@@ -81551,6 +82622,14 @@ def show_preflight_window(
                 is_locked_down = bool(wk_still_latched_rz)
                 active_breach_source = (
                     "WEEKLY_CARRYOVER" if wk_still_latched_rz else ""
+                )
+                _active_breach_was_enforced = bool(
+                    wk_still_latched_rz
+                    and not bool(
+                        apply_commit_week_action_clamps(
+                            new_cfg, s_key=s_key or None
+                        )[0]
+                    )
                 )
                 if wk_still_latched_rz and s_key:
                     pending_weekly_carry_entry = s_key
@@ -81789,6 +82868,17 @@ def show_preflight_window(
                             if wk_latched_sl
                             else ("OFF_SESSION" if parent is None else "LIVE")
                         )
+                    if active_breach_source != "DONE_RESTORE":
+                        _active_breach_was_enforced = bool(
+                            (was_ld and _active_breach_was_enforced)
+                            or not bool(
+                                apply_commit_week_action_clamps(
+                                    new_cfg, s_key=s_key or None
+                                )[0]
+                            )
+                        )
+                    else:
+                        _active_breach_was_enforced = False
                     if (
                         (not was_ld)
                         and (not presync_save)
@@ -81870,6 +82960,7 @@ def show_preflight_window(
                 else:
                     is_locked_down = False
                     active_breach_source = ""
+                    _active_breach_was_enforced = False
                     last_breach_trigger_net_pnl = None
                     _breach_pin_rt_pending = False
                     _breach_pin_retired = False
@@ -81903,6 +82994,12 @@ def show_preflight_window(
                     s_entry["breach_source"] = (
                         (active_breach_source or "LIVE") if is_locked_down else ""
                     )
+                    s_entry["breach_enforced"] = bool(
+                        _active_breach_was_enforced
+                        and is_locked_down
+                        and str(active_breach_source or "").strip().upper()
+                        != "DONE_RESTORE"
+                    )
                     s_entry["breach_trigger_net_pnl"] = (
                         round(float(last_breach_trigger_net_pnl), 2)
                         if (is_locked_down and last_breach_trigger_net_pnl is not None)
@@ -81924,6 +83021,9 @@ def show_preflight_window(
                     s_entry["done_for_today"] = bool(done_for_today)
                     s_entry["done_for_today_date"] = (
                         get_today_str() if done_for_today else ""
+                    )
+                    s_entry["done_red_enforced"] = bool(
+                        _done_red_was_enforced and done_for_today
                     )
                     s_entry["committed_for_today"] = bool(committed_for_today)
                     s_entry["committed_date"] = (
@@ -85697,7 +86797,7 @@ def show_preflight_window(
             )
 
         def _on_click_commit_week():
-            global is_locked_down, active_breach_source
+            global is_locked_down, active_breach_source, _active_breach_was_enforced
             global daily_breach_settings_prompted, pending_weekly_carry_entry
             if is_locked or wk_comm_box["committed"] or not s_k_dlg:
                 return
@@ -85846,6 +86946,12 @@ def show_preflight_window(
                 active_breach_source = (
                     "DONE_RESTORE" if done_for_today else "WEEKLY_CARRYOVER"
                 )
+                if active_breach_source != "DONE_RESTORE":
+                    _active_breach_was_enforced = bool(
+                        _active_breach_was_enforced
+                        or (not bool(lk_actions_payload.get("alarms_only_allowed", True)))
+                        or (not bool(config.get("alarms_only_mode", False)))
+                    )
                 daily_breach_settings_prompted = True
 
             if is_demo_cw:
@@ -89131,7 +90237,7 @@ def show_preflight_window(
                 "reasons": ("tilt_streak",),
                 "allow_never_ask": False,
                 "badge": f"LOSS STREAK (1/{req_l_prev})",
-                "countdown_sec": LOCKOUT_QUIT_COUNTDOWN_SEC,
+                "countdown_sec": BREACH_QUIT_COUNTDOWN_SEC,
                 "tilt_streak_count": 1,
                 "tilt_streak_limit": req_l_prev,
             }
@@ -89304,7 +90410,7 @@ def show_preflight_window(
         cb_confirm_quit_lockout.pack(fill="x", pady=(2, 0))
         lbl_qchk_hint = tk.Label(
             sec1,
-            text="└─ Calm 3-second check before closing Enforcer while a stop, streak, pacing gate, or Commit lock is active.",
+            text="└─ Armed Stops/Streaks (7s HUD / 10s Pre-Flight) & Commit (10s) always confirm; toggle governs Alarms Only & 3s Pacing.",
             font=("Arial", 8),
             fg="#8b9bb0",
             bg="#131922",
@@ -89313,14 +90419,16 @@ def show_preflight_window(
         lbl_qchk_hint.pack(fill="x", padx=(22, 0), pady=(0, 2))
         qchk_tip = (
             "Post-Lockout Quit Check (Recommended — Default ON):\n"
-            "• Why It Exists: Gives you a calm 3-second pause if you click '✕' to quit PnL Enforcer during\n"
-            "  market hours (4:00 AM – 8:00 PM ET) while a Daily Breach Lockout, Tilt Streak, Session Pacing\n"
-            "  cutoff/cap, or '🔒 Commit Today' rulebook lock is active.\n"
+            "• Always Armed Under Enforcement: While Enforcement is armed (Alarms Only OFF), active Daily/Weekly\n"
+            "  Stops, Cooldowns, Red 'Done for Today' locks, and Tilt Streaks ALWAYS confirm on exit (7s on the\n"
+            "  live HUD / 10s on Standalone Pre-Flight), and '🔒 Commit Today' / 'Commit Week' ALWAYS confirm (10s).\n"
+            "• What This Toggle Controls: Governs post-lockout exit prompts while in passive Alarms Only mode\n"
+            "  and enables the optional 3-second Session Pacing exit check below.\n"
             "• Zero Evening or Green Walk-Away Nagging: Never prompts after 8:00 PM ET (5:00 PM early closes),\n"
             "  on weekends/holidays, in pure Demo Simulator play, when closing '⚙ SETTINGS' with the HUD open,\n"
             "  or on voluntary green 'Done for Today' walk-aways (unless Commit Today is also armed).\n"
             "• Locked Against Mid-Tilt Disabling: Cannot be unchecked while Commit Today, an active Tilt Streak,\n"
-            "  or a Daily Breach / Penalty Box lockout is active."
+            "  or a Daily/Weekly Breach / Cooldown / Red Done-for-Today lockout is active."
         )
         attach_tooltip(cb_confirm_quit_lockout, qchk_tip)
         attach_tooltip(lbl_qchk_hint, qchk_tip)
@@ -89341,8 +90449,8 @@ def show_preflight_window(
             "• Controls ONLY the 3-second exit check for Session Pacing gates\n"
             "  (Trading Window cutoffs and Daily Trade Caps).\n"
             "• Unchecking this (or clicking 'Exit & Mute Pacing Check') keeps your\n"
-            "  Daily/Weekly Stop, Tilt Streak, Cooldown, Red Done-for-Today, and\n"
-            "  Commit Today exit confirmations 100% active."
+            "  Daily/Weekly Stop, Tilt Streak, Cooldown, Red Done-for-Today (7s HUD /\n"
+            "  10s Pre-Flight), and Commit Today/Week (10s) exit checks 100% active."
         )
         attach_tooltip(cb_confirm_quit_on_pacing, qchk_pace_tip)
         _prefs_modal_refs["cb_confirm_quit_on_pacing"] = (
@@ -90501,7 +91609,7 @@ def show_preflight_window(
         _prefs_modal_refs["btn_preview_quit_popup"] = btn_preview_quit_popup
         attach_tooltip(
             btn_preview_quit_popup,
-            "Safely preview the 3-second 'Close PnL Enforcer?' confirmation popup without closing the app or changing any settings.",
+            "Safely preview the 'Close PnL Enforcer?' confirmation popup (7s for active stops/streaks, 10s for Commit locks, 3s for pacing) without closing the app or changing any settings.",
         )
 
         # Compact mobile push row tucked quietly inside Audio & Alerts
@@ -95103,15 +96211,12 @@ def show_preflight_window(
             _wk_comm_ao and not bool(_lk_a_ao.get("alarms_only_allowed", True))
         )
         ao_on_btn = bool(var_alarms_only.get())
-        dz_blocks_ao = bool(
-            _is_danger_zone_tamper_locked()
-            and not config.get("alarms_only_mode", False)
-        )
+        ao_tamper_blocks = _is_alarms_only_tamper_locked()
         ao_locked_btn = (
             in_trade_locked
             or (tamper_locked and not ao_on_btn)
             or (_wk_blocks_ao and not ao_on_btn)
-            or (dz_blocks_ao and not ao_on_btn)
+            or (ao_tamper_blocks and not ao_on_btn)
         )
         if ao_on_btn:
             btn_alarms_only.config(
@@ -95539,11 +96644,7 @@ def show_preflight_window(
                         var_reanchor.set(False)
                 if _is_rezero_blocked_by_danger_zone() and var_reanchor.get():
                     var_reanchor.set(False)
-                if (
-                    _is_danger_zone_tamper_locked()
-                    and not config.get("alarms_only_mode", False)
-                    and var_alarms_only.get()
-                ):
+                if _is_alarms_only_tamper_locked() and var_alarms_only.get():
                     var_alarms_only.set(False)
                 _enforce_commit_week_ui_clamps()
             finally:
@@ -96753,13 +97854,7 @@ def show_preflight_window(
     def _on_toggle_alarms_only():
         if is_in_trade_tamper_locked():
             return
-        if is_tilt_streak_tamper_locked() and not config.get(
-            "alarms_only_mode", False
-        ):
-            return
-        if _is_danger_zone_tamper_locked() and not config.get(
-            "alarms_only_mode", False
-        ):
+        if _is_alarms_only_tamper_locked():
             return
         _, _wk_comm_t, _, _lk_a_t = _get_pf_commit_week_state()
         if _wk_comm_t and not bool(_lk_a_t.get("alarms_only_allowed", True)):
@@ -101452,7 +102547,8 @@ def _seed_hud_columns_from_known_state():
 def _format_hud_close_btn_tooltip():
     """Returns dynamic tooltip text for the live HUD top-right close button,
     explaining any active Cooldown, In-Position hard block, Tier 1 Hot Exit Lock,
-    or Tier 2 7s Safety Check and always pointing to the adjacent '—' Minimize button."""
+    or active Safety Check (Tier 2 proximity, Stop breach, Cooldown, Streak,
+    Commit, or Pacing) and always pointing to the adjacent '—' Minimize button."""
     hb_r = _get_close_hard_block_reason(from_hud=True)
     if hb_r == "cooldown":
         return (
@@ -101469,16 +102565,70 @@ def _format_hud_close_btn_tooltip():
     dz_info = get_danger_zone_exit_lock_info(config, from_hud=True)
     if dz_info.get("locked") and dz_info.get("tooltip"):
         return str(dz_info["tooltip"])
-    dz_t2 = evaluate_hud_danger_zone_quit_check(config)
-    if dz_t2.get("should_prompt"):
-        t2_line = (
-            str(dz_t2.get("dz_tooltip") or "").strip()
-            or "Active flat Danger-Zone safety check."
+    q_hud = _resolve_hud_quit_prompt(config, read_only_hover=True)
+    if q_hud.get("should_prompt"):
+        q_rs = tuple(q_hud.get("reasons") or ())
+        q_rs_set = set(q_rs)
+        _dz_only_keys = {"dz_daily", "dz_weekly", "dz_pacing", "dz_long_streak"}
+        if q_rs_set and q_rs_set <= _dz_only_keys:
+            t2_line = (
+                str(q_hud.get("dz_tooltip") or "").strip()
+                or "Active flat Danger-Zone safety check."
+            )
+            return (
+                f"Close PnL Enforcer — 7s Safety Check ({q_hud.get('badge') or 'DANGER ZONE'}):\n"
+                f"• {t2_line}\n"
+                "• Clicking '✕' opens a 7-second confirmation check before closing.\n"
+                f"• {_DZ_MINIMIZE_TIP_LINE}"
+            )
+        cd_s = max(
+            1,
+            int(
+                round(
+                    float(
+                        q_hud.get("countdown_sec", BREACH_QUIT_COUNTDOWN_SEC)
+                        or BREACH_QUIT_COUNTDOWN_SEC
+                    )
+                )
+            ),
         )
+        badge_s = str(q_hud.get("badge") or "SAFETY CHECK")
+        if "commit_today" in q_rs_set:
+            rsn_line = (
+                "Your rulebook is committed until Midnight ET and a stop/lock is active."
+                if (q_rs_set - {"commit_today", "commit_week"})
+                else "Your rulebook is committed until Midnight ET."
+            )
+        elif "commit_week" in q_rs_set:
+            rsn_line = (
+                "Your Weekly Loss Limit is locked until Monday 12:00 AM ET and a stop/lock is active."
+                if (q_rs_set - {"commit_today", "commit_week"})
+                else "Your Weekly Loss Limit is locked until Monday 12:00 AM ET."
+            )
+        elif "weekly_breach" in q_rs_set:
+            rsn_line = "Your Weekly Loss Limit has been hit for this week."
+        elif "daily_breach" in q_rs_set:
+            rsn_line = "Your Daily Stop has been hit today."
+        elif "done_red" in q_rs_set:
+            rsn_line = "You locked in 'Done for Today' on a red session."
+        elif "cooldown" in q_rs_set:
+            rsn_line = "A Penalty Box cooldown lock is active."
+        elif "tilt_streak" in q_rs_set:
+            rsn_line = "An active Tilt Streak is on the rolling clock."
+        elif "dz_daily" in q_rs_set:
+            rsn_line = "You are approaching your active Daily Stop."
+        elif "dz_weekly" in q_rs_set:
+            rsn_line = "You are approaching your Weekly Loss Limit."
+        elif "dz_long_streak" in q_rs_set:
+            rsn_line = "An active rolling loss streak is on the clock."
+        elif "session_pacing" in q_rs_set:
+            rsn_line = "Your Session Pacing gate is active."
+        else:
+            rsn_line = "An active session safeguard check is armed."
         return (
-            f"Close PnL Enforcer — 7s Safety Check ({dz_t2.get('badge') or 'DANGER ZONE'}):\n"
-            f"• {t2_line}\n"
-            "• Clicking '✕' opens a 7-second confirmation check before closing.\n"
+            f"Close PnL Enforcer — {cd_s}s Safety Check ({badge_s}):\n"
+            f"• {rsn_line}\n"
+            f"• Clicking '✕' opens a {cd_s}-second confirmation check before closing.\n"
             f"• {_DZ_MINIMIZE_TIP_LINE}"
         )
     clean_line = (
@@ -102199,9 +103349,9 @@ def reset_demo_sandbox_state(on_done=None):
     global start_equity, last_flat_equity, prev_flat_realized_pnl
     global _last_round_trip_close_ts, _pending_subpoll_consec_reason, _last_flat_rt_score_ctx
     global settled_realized_pnl, max_equity, daily_max_equity, daily_min_equity
-    global win_trades, loss_trades, is_locked_down, active_breach_source
+    global win_trades, loss_trades, is_locked_down, active_breach_source, _active_breach_was_enforced
     global last_breach_trigger_net_pnl, _breach_pin_rt_pending, _breach_pin_retired, _lock_from_presync_save
-    global done_for_today
+    global done_for_today, _done_red_was_enforced
     global committed_for_today, cooldown_active, cooldown_end_time
     global dry_run_lock_active, penalty_box_until, pending_halt_breach
     global active_non_breach_halted_syms, _notified_non_breach_halt_syms
@@ -102274,11 +103424,13 @@ def reset_demo_sandbox_state(on_done=None):
         _deferred_alarms.clear()
         is_locked_down = False
         active_breach_source = ""
+        _active_breach_was_enforced = False
         last_breach_trigger_net_pnl = None
         _breach_pin_rt_pending = False
         _breach_pin_retired = False
         _lock_from_presync_save = False
         done_for_today = False
+        _done_red_was_enforced = False
         daily_breach_settings_prompted = False
         cooldown_active = False
         cooldown_end_time = 0.0
@@ -103061,7 +104213,7 @@ def open_demo_simulator_pad(parent_win=None, from_user_click=False):
         Demo Simulator Pad can be clicked repeatedly in any order."""
         global start_equity, last_flat_equity, prev_flat_realized_pnl
         global settled_realized_pnl, max_equity, daily_max_equity, daily_min_equity
-        global is_locked_down, done_for_today, daily_breach_settings_prompted
+        global is_locked_down, _active_breach_was_enforced, done_for_today, _done_red_was_enforced, daily_breach_settings_prompted
         global cooldown_active, cooldown_end_time, dry_run_lock_active, penalty_box_until
         global pending_halt_breach, active_non_breach_halted_syms, _notified_non_breach_halt_syms
         global alarm_active, last_alarm_reason, breach_visual_sim_active
@@ -103090,7 +104242,9 @@ def open_demo_simulator_pad(parent_win=None, from_user_click=False):
             dry_run_lock_active = False
             penalty_box_until = 0.0
             is_locked_down = False
+            _active_breach_was_enforced = False
             done_for_today = False
+            _done_red_was_enforced = False
             daily_breach_settings_prompted = False
             pending_halt_breach = None
             active_non_breach_halted_syms.clear()
@@ -103916,51 +105070,7 @@ def start_gui():
                 )
                 return "break"
         if not force:
-            q_ev_hud = evaluate_lockout_quit_check(
-                config,
-                from_preflight=False,
-                hud_running=True,
-                force=False,
-            )
-            q_dz_t2 = evaluate_hud_danger_zone_quit_check(config)
-            if q_dz_t2.get("should_prompt"):
-                if q_ev_hud.get("should_prompt"):
-                    base_r = list(q_ev_hud.get("reasons") or ())
-                    t2_r = list(q_dz_t2.get("reasons") or ())
-                    merged_r = tuple(dict.fromkeys(base_r + t2_r))
-                    has_cm_t = "commit_today" in merged_r
-                    has_cm_w = "commit_week" in merged_r
-                    q_merged = dict(q_ev_hud)
-                    q_merged["should_prompt"] = True
-                    q_merged["reasons"] = merged_r
-                    q_merged["allow_never_ask"] = False
-                    q_merged["countdown_sec"] = max(
-                        float(q_ev_hud.get("countdown_sec", 0.0) or 0.0),
-                        float(
-                            q_dz_t2.get(
-                                "countdown_sec", DANGER_ZONE_QUIT_COUNTDOWN_SEC
-                            )
-                            or DANGER_ZONE_QUIT_COUNTDOWN_SEC
-                        ),
-                    )
-                    if has_cm_t:
-                        q_merged["badge"] = "COMMITTED · STOP ACTIVE"
-                    elif has_cm_w:
-                        q_merged["badge"] = "WEEKLY LOCK · STOP ACTIVE"
-                    elif not any(
-                        r in merged_r
-                        for r in ("weekly_breach", "daily_breach", "done_red", "cooldown")
-                    ):
-                        q_merged["badge"] = str(
-                            q_dz_t2.get("badge") or q_ev_hud.get("badge") or ""
-                        )
-                    if q_dz_t2.get("dz_detail_text"):
-                        q_merged["dz_detail_text"] = str(
-                            q_dz_t2["dz_detail_text"]
-                        )
-                    q_ev_hud = q_merged
-                else:
-                    q_ev_hud = dict(q_dz_t2)
+            q_ev_hud = _resolve_hud_quit_prompt(config)
             if q_ev_hud["should_prompt"]:
                 q_act_hud = prompt_lockout_quit_check_dialog(
                     root,
@@ -104465,6 +105575,7 @@ def start_gui():
         elif saved_cd_end > 0.0:
             config["active_cooldown_end_epoch"] = 0.0
             config["active_cooldown_label"] = ""
+            config["active_cooldown_enforced"] = False
             save_config(config)
     except Exception:
         pass
@@ -109734,7 +110845,7 @@ if __name__ == "__main__":
                     "reasons": ("tilt_streak",),
                     "allow_never_ask": False,
                     "badge": "LOSS STREAK (1/3)",
-                    "countdown_sec": LOCKOUT_QUIT_COUNTDOWN_SEC,
+                    "countdown_sec": BREACH_QUIT_COUNTDOWN_SEC,
                     "tilt_streak_count": 1,
                     "tilt_streak_limit": 3,
                 },
