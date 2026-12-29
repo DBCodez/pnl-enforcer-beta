@@ -5,7 +5,7 @@ Not financial advice; no guarantee of loss prevention; not affiliated with Schwa
 See LICENSE.txt for full terms, limitation of liability, and indemnification.
 """
 
-APP_VERSION = "0.9.118"
+APP_VERSION = "0.9.119"
 
 import os
 import io
@@ -6302,6 +6302,23 @@ _daily_ledger_cache = None
 _weekly_tamper_logged_keys = set()
 current_is_flat = True
 first_poll_of_launch = True
+_last_emitted_poll1_key = None
+
+
+def _reset_poll1_emit_latch():
+    """Clears Poll #1 live-sync / armed check-in dedup state so the next genuine
+    anchor, baseline revert, or GUI launch emits once."""
+    global _last_emitted_poll1_key
+    _last_emitted_poll1_key = None
+    try:
+        with _mobile_push_lock:
+            for _dk in [
+                k for k in _mobile_push_dedup_ts.keys()
+                if str(k).startswith("armed_")
+            ]:
+                _mobile_push_dedup_ts.pop(_dk, None)
+    except Exception:
+        pass
 _launch_grace_pending = False
 _launch_grace_syms = {}
 _launch_grace_ref_opnl = {}
@@ -14001,6 +14018,8 @@ def sync_active_session_to_ledger(
         or float(start_equity or 0.0) <= 0.0
     ):
         return None
+    if (not _is_demo_session_key(eff_s_key)) and _is_unanchored_prelaunch_preview():
+        return None
     eff_today = str(today_str or active_session_date or get_today_str())[:10]
     eff_flat = (
         bool(current_is_flat)
@@ -14079,9 +14098,12 @@ def _flush_session_and_ledger_on_exit():
         pass
     try:
         skip_unlaunched_led = bool(
-            _cold_session_reconstructed
-            and _cold_recon_unlaunched
-            and not _is_live_hud_running()
+            (
+                _cold_session_reconstructed
+                and _cold_recon_unlaunched
+                and not _is_live_hud_running()
+            )
+            or _is_unanchored_prelaunch_preview()
         )
         if (
             not skip_unlaunched_led
@@ -16677,6 +16699,7 @@ def restore_account_session(
     _restored_open_positions_at_save.clear()
     _restored_has_open_pos_snapshot = True
     _reconciled_through_epoch = 0.0
+    baseline_anchor_epoch = 0.0
     _reconciled_order_qty.clear()
     _reset_flat_transfer_runtime_state(clear_watermarks=True)
     _off_session_peak_reconstructed = False
@@ -16749,7 +16772,51 @@ def restore_account_session(
             _cold_recon_disk_fallback[s_key] = json.loads(json.dumps(s_data))
             skip_legacy_fallback = True
         elif (
-            s_data.get("session_date") == today_str
+            isinstance(s_data, dict)
+            and str(broker_name).upper() != "DEMO"
+            and s_data.get("session_date") == today_str
+            and s_start is not None
+            and float(s_start or 0.0) > 0.0
+            and not bool(s_data.get("cold_recon_unlaunched", False))
+            and s_data.get("max_equity") is None
+            and s_data.get("last_flat_equity") is None
+            and float(s_data.get("baseline_anchor_epoch") or 0.0) <= 0.0
+            and not (
+                bool(s_data.get("is_locked_down", False))
+                and s_data.get("breach_date") == today_str
+            )
+            and not (
+                bool(s_data.get("done_for_today", False))
+                and s_data.get("done_for_today_date") == today_str
+            )
+            and float(s_data.get("danger_zone_hold_until_epoch") or 0.0)
+            <= time.time()
+            and int(s_data.get("win_trades", 0) or 0) == 0
+            and int(s_data.get("loss_trades", 0) or 0) == 0
+            and not s_data.get("pnl_curve")
+            and not isinstance(s_data.get("baseline_archive"), dict)
+        ):
+            s_data["start_equity"] = None
+            s_start = None
+            skip_legacy_fallback = True
+            if (
+                config.get("session_date") == today_str
+                and str(config.get("saved_account_id") or "")
+                == str(account_id or "")
+                and config.get("saved_max_equity") is None
+                and config.get("saved_last_flat_equity") is None
+            ):
+                config["saved_start_equity"] = None
+            if log_restore:
+                log_event(
+                    "CONFIG",
+                    f"Self-healed unanchored pre-launch preview session for "
+                    f"{broker_name}{_format_session_acct_suffix(broker_name, account_id)} "
+                    f"(cleared stale start_equity; cold reconstruction / Poll #1 will anchor fresh).",
+                )
+        elif (
+            isinstance(s_data, dict)
+            and s_data.get("session_date") == today_str
             and s_start is not None
             and float(s_start) > 0.0
         ):
@@ -17095,6 +17162,10 @@ def restore_account_session(
         and config.get("session_date") == today_str
         and saved_start is not None
         and float(saved_start) > 0.0
+        and not (
+            config.get("saved_max_equity") is None
+            and config.get("saved_last_flat_equity") is None
+        )
         and config.get("saved_account_id") == account_id
         and account_id != ""
     ):
@@ -17194,6 +17265,88 @@ def restore_account_session(
         and str(config.get("committed_broker", "") or "").upper()
         in ("SCHWAB", "WEBULL", "")
     )
+    if (
+        str(broker_name).upper() != "DEMO"
+        and s_key
+        and isinstance(acct_sessions, dict)
+    ):
+        s_stub = acct_sessions.get(s_key)
+        if (
+            isinstance(s_stub, dict)
+            and s_stub.get("session_date") == today_str
+            and not bool(s_stub.get("cold_recon_unlaunched", False))
+        ):
+            done_for_today = bool(
+                s_stub.get("done_for_today", False)
+                and s_stub.get("done_for_today_date") == today_str
+            )
+            if done_for_today:
+                if "done_red_enforced" in s_stub:
+                    _done_red_was_enforced = bool(
+                        s_stub.get("done_red_enforced", False)
+                    )
+                else:
+                    _done_red_was_enforced = not bool(
+                        config.get("alarms_only_mode", False)
+                    )
+            else:
+                _done_red_was_enforced = False
+            is_locked_down = bool(
+                s_stub.get("is_locked_down", False)
+                and s_stub.get("breach_date") == today_str
+            )
+            daily_breach_settings_prompted = bool(is_locked_down)
+            if is_locked_down:
+                raw_bsrc_st = str(s_stub.get("breach_source") or "").strip().upper()
+                active_breach_source = (
+                    raw_bsrc_st
+                    if raw_bsrc_st
+                    in ("LIVE", "OFF_SESSION", "DONE_RESTORE", "WEEKLY_CARRYOVER")
+                    else "LIVE"
+                )
+                raw_btrig_st = s_stub.get("breach_trigger_net_pnl")
+                if raw_btrig_st is not None:
+                    try:
+                        last_breach_trigger_net_pnl = round(float(raw_btrig_st), 2)
+                    except Exception:
+                        last_breach_trigger_net_pnl = None
+                _breach_pin_rt_pending = (
+                    bool(s_stub.get("breach_pin_rt_pending", False))
+                    if last_breach_trigger_net_pnl is not None
+                    else False
+                )
+                _breach_pin_retired = (
+                    bool(s_stub.get("breach_pin_retired", False))
+                    if last_breach_trigger_net_pnl is None
+                    else False
+                )
+                _lock_from_presync_save = bool(
+                    s_stub.get("lock_from_presync_save", False)
+                )
+                if active_breach_source == "DONE_RESTORE":
+                    _active_breach_was_enforced = False
+                elif "breach_enforced" in s_stub:
+                    _active_breach_was_enforced = bool(
+                        s_stub.get("breach_enforced", False)
+                    )
+                else:
+                    _active_breach_was_enforced = not bool(
+                        config.get("alarms_only_mode", False)
+                    )
+            else:
+                active_breach_source = ""
+                _active_breach_was_enforced = False
+                last_breach_trigger_net_pnl = None
+                _breach_pin_rt_pending = False
+                _breach_pin_retired = False
+                _lock_from_presync_save = False
+            committed_for_today = bool(
+                committed_for_today
+                or (
+                    bool(s_stub.get("committed_for_today", False))
+                    and s_stub.get("committed_date") == today_str
+                )
+            )
     win_trades = 0
     loss_trades = 0
     prev_flat_realized_pnl = 0.0
@@ -17977,6 +18130,78 @@ def _set_broker_reauth_required(broker_name, required_bool):
     return True
 
 
+_GUARDRAIL_RESEED_SIG_KEYS = (
+    "alarms_only_mode",
+    "enable_auto_flatten",
+    "pm_max_loss",
+    "enable_pm_warn_1",
+    "pm_warn_1",
+    "enable_pm_warn_2",
+    "pm_warn_2",
+    "enable_pm_lock",
+    "pm_lock_trigger",
+    "pm_trail_cushion",
+    "t1_max_loss",
+    "enable_t1_warn_1",
+    "t1_warn_1",
+    "enable_t1_warn_2",
+    "t1_warn_2",
+    "enable_t2",
+    "t2_trigger",
+    "t2_max_loss",
+    "enable_t3",
+    "t3_trigger",
+    "t3_max_loss",
+    "enable_t4",
+    "t4_trigger",
+    "t4_trail",
+    "reset_at_925",
+    "enable_weekly_loss_limit",
+    "weekly_loss_mode",
+    "weekly_max_loss",
+    "enable_weekly_warn",
+    "weekly_warn_loss",
+    "enable_open_flatten",
+    "open_max_loss",
+)
+
+
+def _guardrail_reseed_signature(cfg_d):
+    """Canonical allowlisted signature of rulebook floor, warning, weekly, and
+    open-stop parameters used to decide whether mid-session Settings Save must
+    re-arm `first_poll_of_launch` while flat."""
+    src = cfg_d if isinstance(cfg_d, dict) else {}
+    sig = []
+    for k in _GUARDRAIL_RESEED_SIG_KEYS:
+        dflt = DEFAULT_CONFIG.get(k)
+        val = src.get(k, dflt)
+        if isinstance(dflt, bool):
+            sig.append(bool(val))
+        elif isinstance(dflt, (int, float)):
+            try:
+                sig.append(round(float(val), 2))
+            except Exception:
+                sig.append(val)
+        else:
+            sig.append(str(val or "").strip().lower())
+    return tuple(sig)
+
+
+def _is_unanchored_prelaunch_preview():
+    """Pure state-based predicate returning True when current in-memory session
+    state is an unanchored Pre-Flight/pre-Poll-#1 preview rather than a live-
+    anchored or cold-reconstructed session."""
+    if start_equity is None or float(start_equity or 0.0) <= 0.0:
+        return True
+    return bool(
+        force_reanchor
+        and not _manual_reanchor_pending
+        and not _cold_session_reconstructed
+        and max_equity is None
+        and last_flat_equity is None
+    )
+
+
 def save_session_state(
     expected_epoch=None, adapter_override=None, force_epoch_stamp=False
 ):
@@ -18001,8 +18226,160 @@ def save_session_state(
             else config.get("brokers", {}).get(active_b, {}).get("selected_account_id", "")
         )
         s_key = get_session_key(active_b, sel_acct)
-
         now_ep = round(time.time(), 2)
+
+        if str(active_b).upper() != "DEMO" and _is_unanchored_prelaunch_preview():
+            cf_unwrap_flushed = False
+            if ad_ref is not None and not is_demo_mode_active(ad_ref):
+                try:
+                    cf_unwrap_flushed = bool(
+                        flush_adapter_cf_unwrap_to_config(
+                            ad_ref,
+                            cfg=config,
+                            save_disk=False,
+                            include_clean_refresh=True,
+                        )
+                    )
+                except Exception:
+                    cf_unwrap_flushed = False
+            if "account_sessions" not in config or not isinstance(
+                config["account_sessions"], dict
+            ):
+                config["account_sessions"] = {}
+            old_entry = config["account_sessions"].get(s_key) if s_key else None
+            if (
+                s_key
+                and not _is_demo_session_key(s_key)
+                and isinstance(old_entry, dict)
+                and old_entry.get("session_date")
+                and str(old_entry.get("session_date") or "")[:10] < today_str
+            ):
+                try:
+                    finalize_prior_session_to_ledger(
+                        s_key, old_entry, flush_disk=True
+                    )
+                except Exception:
+                    pass
+            latch_fields = {
+                "is_locked_down": bool(is_locked_down),
+                "breach_date": today_str if is_locked_down else "",
+                "breach_source": (
+                    (active_breach_source or "LIVE") if is_locked_down else ""
+                ),
+                "breach_enforced": bool(
+                    _active_breach_was_enforced
+                    and is_locked_down
+                    and str(active_breach_source or "").strip().upper()
+                    != "DONE_RESTORE"
+                ),
+                "breach_trigger_net_pnl": (
+                    round(float(last_breach_trigger_net_pnl), 2)
+                    if (
+                        is_locked_down
+                        and last_breach_trigger_net_pnl is not None
+                    )
+                    else None
+                ),
+                "breach_pin_rt_pending": bool(
+                    _breach_pin_rt_pending
+                    and is_locked_down
+                    and last_breach_trigger_net_pnl is not None
+                ),
+                "breach_pin_retired": bool(
+                    _breach_pin_retired
+                    and is_locked_down
+                    and last_breach_trigger_net_pnl is None
+                ),
+                "lock_from_presync_save": bool(
+                    _lock_from_presync_save and is_locked_down
+                ),
+                "done_for_today": bool(done_for_today),
+                "done_for_today_date": today_str if done_for_today else "",
+                "done_red_enforced": bool(
+                    _done_red_was_enforced and done_for_today
+                ),
+                "committed_for_today": bool(committed_for_today),
+                "committed_date": today_str if committed_for_today else "",
+            }
+            if (
+                s_key
+                and isinstance(old_entry, dict)
+                and old_entry.get("session_date") == today_str
+                and old_entry.get("start_equity") is not None
+                and float(old_entry.get("start_equity") or 0.0) > 0.0
+            ):
+                latch_changed = any(
+                    (k not in old_entry) or (old_entry.get(k) != v)
+                    for k, v in latch_fields.items()
+                )
+                if (
+                    latch_changed
+                    or force_epoch_stamp
+                    or _config_save_retry_pending
+                    or cf_unwrap_flushed
+                ):
+                    old_entry.update(latch_fields)
+                    old_entry["last_saved_epoch"] = now_ep
+                    save_config(config)
+                return
+            if s_key and (
+                done_for_today
+                or is_locked_down
+                or committed_for_today
+                or (
+                    isinstance(old_entry, dict)
+                    and old_entry.get("session_date") == today_str
+                    and bool(
+                        old_entry.get("done_for_today")
+                        or old_entry.get("is_locked_down")
+                        or old_entry.get("committed_for_today")
+                    )
+                )
+            ):
+                stub_entry = {
+                    "session_date": today_str,
+                    "start_equity": None,
+                    "max_equity": None,
+                    "daily_max_equity": None,
+                    "daily_min_equity": None,
+                    "last_flat_equity": None,
+                    **latch_fields,
+                    "cold_recon_unlaunched": False,
+                    "last_saved_epoch": now_ep,
+                }
+                _stub_ephemeral = {
+                    "last_saved_epoch",
+                    "snapshot_epoch",
+                    "reconciled_through_epoch",
+                    "last_settled_flat_epoch",
+                }
+                old_stub_cmp = (
+                    {
+                        k: v
+                        for k, v in old_entry.items()
+                        if k not in _stub_ephemeral
+                    }
+                    if isinstance(old_entry, dict)
+                    else None
+                )
+                new_stub_cmp = {
+                    k: v
+                    for k, v in stub_entry.items()
+                    if k not in _stub_ephemeral
+                }
+                if (
+                    old_stub_cmp != new_stub_cmp
+                    or force_epoch_stamp
+                    or _config_save_retry_pending
+                    or cf_unwrap_flushed
+                ):
+                    config["account_sessions"][s_key] = stub_entry
+                    save_config(config)
+                return
+            if _config_save_retry_pending or cf_unwrap_flushed:
+                save_config(config)
+            return
+
         snap_ep = 0.0
         if ad_ref is not None and hasattr(ad_ref, "get_last_snapshot_epoch"):
             try:
@@ -62867,6 +63244,7 @@ def _apply_pending_baseline_revert(
     _pending_subpoll_consec_reason = None
     _last_flat_rt_score_ctx = None
     first_poll_of_launch = True
+    _reset_poll1_emit_latch()
     _reset_open_wave_state(cold_launch=True)
     _reset_verbal_warnings_runtime_state(
         arm_seed=True, clear_sticky=False, clear_episodes=True
@@ -63657,7 +64035,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
     global pending_baseline_revert, pending_baseline_revert_done_today
     global done_for_today, committed_for_today, breach_visual_sim_active
     global triggered_alarms, prev_pos_snapshot, current_is_flat
-    global active_adapter, first_poll_of_launch, _launch_grace_pending, _launch_grace_syms
+    global active_adapter, first_poll_of_launch, _last_emitted_poll1_key, _launch_grace_pending, _launch_grace_syms
     global current_upside_tier, last_rth_mode
     global win_trades, loss_trades, prev_flat_realized_pnl
     global _last_round_trip_close_ts, _pending_subpoll_consec_reason, _last_flat_rt_score_ctx
@@ -64006,6 +64384,8 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     prev_pos_snapshot = {}
                     _reset_open_wave_state(cold_launch=True)
                     first_poll_of_launch = True
+                    was_poll_1_launch = True
+                    _reset_poll1_emit_latch()
                     _launch_grace_pending = False
                     _reset_session_pacing_runtime_state(arm_launch_seed=False)
                     _reset_verbal_warnings_runtime_state(
@@ -64456,6 +64836,8 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     prev_pos_snapshot = {}
                     _reset_open_wave_state(cold_launch=True)
                     first_poll_of_launch = True
+                    was_poll_1_launch = True
+                    _reset_poll1_emit_latch()
                     _launch_grace_pending = False
                     _reset_session_pacing_runtime_state(arm_launch_seed=False)
                     _reset_verbal_warnings_runtime_state(
@@ -64570,6 +64952,8 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             mute_btn,
                         )
                     )
+                    if _reverted_ok:
+                        was_poll_1_launch = True
 
                 if (
                     pending_weekly_carry_entry
@@ -66787,7 +67171,17 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             "epoch": poll_epoch,
                             "stop_pnl": round(float(terminate_pnl_level), 2),
                         }
-                    if was_poll_1_launch and not first_poll_of_launch:
+                    _p1_emit_key = (
+                        get_session_key(poll_broker, poll_acct),
+                        today_now,
+                        str(active_seg_id or ""),
+                    )
+                    if (
+                        was_poll_1_launch
+                        and not first_poll_of_launch
+                        and _p1_emit_key != _last_emitted_poll1_key
+                    ):
+                        _last_emitted_poll1_key = _p1_emit_key
                         total_p1_ms = (time.monotonic() - poll_iter_t0) * 1000.0
                         log_event(
                             "PERF",
@@ -71337,6 +71731,15 @@ def show_preflight_window(
         getattr(active_adapter, "name", "")
         or str(config.get("active_broker", "SCHWAB")).upper()
     )
+    _pf_opened_account_id = str(
+        getattr(active_adapter, "account_id", "")
+        or config.get("brokers", {})
+        .get(_pf_opened_broker_name, {})
+        .get("selected_account_id", "")
+        or ""
+    )
+    _pf_opened_ig_keys = frozenset((ignored_positions or {}).keys())
+    _pf_ig_mutated_live = {"changed": False}
 
     def _resync_live_hud_after_preflight_switch(keep_pf_on_top=True):
         if parent is None:
@@ -71486,13 +71889,29 @@ def show_preflight_window(
                         "User confirmed app exit during active session lock (this time).",
                     )
         try:
-            if parent is None or current_is_flat:
-                first_poll_of_launch = True
             cur_b_now = (
                 getattr(active_adapter, "name", "")
                 or str(config.get("active_broker", "SCHWAB")).upper()
             )
-            if parent is not None and cur_b_now != _pf_opened_broker_name:
+            cur_a_now = str(
+                getattr(active_adapter, "account_id", "")
+                or config.get("brokers", {})
+                .get(cur_b_now, {})
+                .get("selected_account_id", "")
+                or ""
+            )
+            acct_or_brk_switched_pf = (
+                (cur_b_now, cur_a_now)
+                != (_pf_opened_broker_name, _pf_opened_account_id)
+            )
+            if (
+                parent is None
+                or _pf_ig_mutated_live["changed"]
+                or frozenset((ignored_positions or {}).keys()) != _pf_opened_ig_keys
+                or acct_or_brk_switched_pf
+            ):
+                first_poll_of_launch = True
+            if parent is not None and acct_or_brk_switched_pf:
                 save_config(config)
                 _resync_live_hud_after_preflight_switch(keep_pf_on_top=False)
         except Exception as close_err:
@@ -73401,7 +73820,7 @@ def show_preflight_window(
 
     def _apply_preexisting_selection(chosen_ignored_tags, mark_reviewed=True):
         global start_equity, last_flat_equity, max_equity, daily_max_equity, daily_min_equity
-        global force_reanchor, current_is_flat, _open_wave_cursor
+        global force_reanchor, current_is_flat, _open_wave_cursor, first_poll_of_launch
         prev_ig_keys = set((ignored_positions or {}).keys())
         raw_pos = (
             active_adapter.get_last_raw_pos_details()
@@ -73444,6 +73863,10 @@ def show_preflight_window(
                     ),
                     2,
                 )
+                if not _preexisting_state.get("had_saved", False):
+                    force_reanchor = True
+                    max_equity = None
+                    last_flat_equity = None
                 start_equity = _round_cents(raw_eq_now - tracked_opnl)
                 _card3_base_cache["eq_str"] = f"${start_equity:,.2f} (Live)"
         else:
@@ -73717,6 +74140,9 @@ def show_preflight_window(
         )
         if set((ignored_positions or {}).keys()) != prev_ig_keys:
             _open_wave_cursor = None
+            _pf_ig_mutated_live["changed"] = True
+            if parent is not None:
+                first_poll_of_launch = True
         if mark_reviewed:
             _preexisting_state["reviewed"] = True
             _preexisting_state["reanchor_reviewed"] = bool(var_reanchor.get())
@@ -74062,6 +74488,9 @@ def show_preflight_window(
                 live_opnl = 0.0
                 current_is_flat = True
             if eq_now is not None and float(eq_now) > 0.0:
+                force_reanchor = True
+                max_equity = None
+                last_flat_equity = None
                 start_equity = round(float(eq_now) - float(live_opnl), 2)
                 if hasattr(ad_ref, "reset_cash_flow_unwrap"):
                     try:
@@ -74069,7 +74498,6 @@ def show_preflight_window(
                     except Exception:
                         pass
                 anchor_cash_flow = ad_ref.get_last_intraday_cash_flow()
-                force_reanchor = True
                 _card3_base_cache["eq_str"] = f"${start_equity:,.2f} (Live)"
             else:
                 _card3_base_cache["eq_str"] = "Will anchor on first API poll"
@@ -74877,7 +75305,7 @@ def show_preflight_window(
     def refresh_baseline_preview(force_restore=False):
         """Updates the Active Baseline multi-color telemetry strip in Card 3 to
         match the currently selected Broker + Account."""
-        global start_equity, last_flat_equity, prev_flat_realized_pnl
+        global start_equity, max_equity, last_flat_equity, prev_flat_realized_pnl
         global settled_realized_pnl, anchor_cash_flow, force_reanchor
         global _initial_positions_verified, current_is_flat, _pre_rezero_seg_snap
         global _cold_recon_sync_in_flight
@@ -75311,6 +75739,9 @@ def show_preflight_window(
                     live_opnl = 0.0
                     current_is_flat = True
                 if eq is not None and eq > 0:
+                    force_reanchor = True
+                    max_equity = None
+                    last_flat_equity = None
                     start_equity = round(eq - live_opnl, 2)
                     if hasattr(active_adapter, "reset_cash_flow_unwrap"):
                         try:
@@ -75326,7 +75757,6 @@ def show_preflight_window(
                         )
                     except Exception:
                         pass
-                    force_reanchor = True
                     eq_str = f"${start_equity:,.2f} (Live)"
                 else:
                     eq_str = "Will anchor on first API poll"
@@ -76575,7 +77005,18 @@ def show_preflight_window(
                 broker_reconfig_in_progress = True
                 try:
                     with _in_flight_poll_lock:
-                        if start_equity is not None and active_adapter.account_id:
+                        if active_adapter.account_id and (
+                            (
+                                start_equity is not None
+                                and (
+                                    parent is not None
+                                    or _preexisting_state.get("had_saved", False)
+                                )
+                            )
+                            or done_for_today
+                            or is_locked_down
+                            or committed_for_today
+                        ):
                             save_session_state(adapter_override=active_adapter)
                         _bump_adapter_epoch()
                         _deferred_alarms.clear()
@@ -76671,11 +77112,22 @@ def show_preflight_window(
             if (
                 outgoing_ad is not None
                 and outgoing_ad.name in ("SCHWAB", "WEBULL")
-                and start_equity is not None
-                and start_equity > 0
-                and (parent is not None or _preexisting_state.get("had_saved", False))
+                and getattr(outgoing_ad, "account_id", "")
+                and (
+                    (
+                        start_equity is not None
+                        and start_equity > 0
+                        and (
+                            parent is not None
+                            or _preexisting_state.get("had_saved", False)
+                        )
+                    )
+                    or done_for_today
+                    or is_locked_down
+                    or committed_for_today
+                )
             ):
-                save_session_state()
+                save_session_state(adapter_override=outgoing_ad)
             hide_all_tooltips()
             _stop_control_pulse()
             broker_reconfig_in_progress = True
@@ -76783,11 +77235,19 @@ def show_preflight_window(
                     if (
                         outgoing_edit_ad is not None
                         and outgoing_edit_ad.name in ("SCHWAB", "WEBULL")
-                        and start_equity is not None
-                        and start_equity > 0
+                        and getattr(outgoing_edit_ad, "account_id", "")
                         and (
-                            parent is not None
-                            or _preexisting_state.get("had_saved", False)
+                            (
+                                start_equity is not None
+                                and start_equity > 0
+                                and (
+                                    parent is not None
+                                    or _preexisting_state.get("had_saved", False)
+                                )
+                            )
+                            or done_for_today
+                            or is_locked_down
+                            or committed_for_today
                         )
                         and (
                             outgoing_edit_ad.name,
@@ -81428,6 +81888,26 @@ def show_preflight_window(
                     new_cfg["preflight_x"] = config["preflight_x"]
                 if config.get("preflight_y") is not None:
                     new_cfg["preflight_y"] = config["preflight_y"]
+                _lk_b_now = (
+                    getattr(active_adapter, "name", "")
+                    or str(config.get("active_broker", "SCHWAB")).upper()
+                )
+                _lk_a_now = str(
+                    getattr(active_adapter, "account_id", "")
+                    or config.get("brokers", {})
+                    .get(_lk_b_now, {})
+                    .get("selected_account_id", "")
+                    or ""
+                )
+                if (
+                    parent is None
+                    or _pf_ig_mutated_live["changed"]
+                    or frozenset((ignored_positions or {}).keys())
+                    != _pf_opened_ig_keys
+                    or (_lk_b_now, _lk_a_now)
+                    != (_pf_opened_broker_name, _pf_opened_account_id)
+                ):
+                    first_poll_of_launch = True
                 save_config(new_cfg)
                 if bool(new_cfg.get("enable_lockout_sting", False)):
                     ensure_lockout_sting_clips_async()
@@ -81757,7 +82237,9 @@ def show_preflight_window(
                     break
 
             had_saved = bool(_preexisting_state.get("had_saved", False))
-            if not had_saved:
+            if not had_saved and (
+                parent is None or _is_unanchored_prelaunch_preview()
+            ):
                 force_reanchor = True
 
             if var_flatten_options.get() and not is_options_waiver_verified(config):
@@ -82412,7 +82894,38 @@ def show_preflight_window(
                         f"Stop={format_dollar(post_wk_snap.get('stop_wtd_pnl', 0.0))}; zero OS lock).",
                     )
 
-            first_poll_of_launch = True
+            _sl_cur_acct = str(getattr(active_adapter, "account_id", "") or "")
+            _sl_reanchor_accepted = bool(
+                var_reanchor.get()
+                and not _is_rezero_blocked_by_tilt_streak()
+                and not _is_rezero_blocked_by_danger_zone()
+            )
+            if (
+                parent is None
+                or _sl_reanchor_accepted
+                or bool(force_reanchor)
+                or _pf_ig_mutated_live["changed"]
+                or frozenset((ignored_positions or {}).keys()) != _pf_opened_ig_keys
+                or (chosen_b, _sl_cur_acct)
+                != (_pf_opened_broker_name, _pf_opened_account_id)
+                or (
+                    current_is_flat
+                    and _guardrail_reseed_signature(config)
+                    != _guardrail_reseed_signature(new_cfg)
+                )
+            ):
+                first_poll_of_launch = True
+            if bool(force_reanchor):
+                _reset_poll1_emit_latch()
+            if (
+                parent is not None
+                and start_equity is not None
+                and max_equity is not None
+                and not _sl_reanchor_accepted
+            ):
+                current_upside_tier = compute_upside_tier(
+                    is_rth(), round(max_equity - start_equity, 2), new_cfg
+                )
             if parent is None:
                 _launch_fee_drift_checked = False
                 _launch_live_sync_deferred = False
@@ -82610,6 +83123,7 @@ def show_preflight_window(
                     )
                 force_reanchor = True
                 _manual_reanchor_pending = True
+                _reset_poll1_emit_latch()
                 pending_baseline_revert = None
                 pending_baseline_revert_done_today = False
                 wk_still_latched_rz = bool(
@@ -82723,11 +83237,19 @@ def show_preflight_window(
                             json.dumps(config["account_sessions"][s_key])
                         )
                         new_cfg["account_sessions"][s_key]["cold_recon_unlaunched"] = False
-                if (
-                    s_key
+                _sl_today_str = get_today_str()
+                _sl_can_write_base = bool(
+                    not _is_unanchored_prelaunch_preview()
+                    and s_key
                     and isinstance(new_cfg.get("account_sessions"), dict)
-                    and s_key in new_cfg["account_sessions"]
-                ):
+                    and isinstance(new_cfg["account_sessions"].get(s_key), dict)
+                    and str(
+                        new_cfg["account_sessions"][s_key].get("session_date")
+                        or ""
+                    )[:10]
+                    == _sl_today_str
+                )
+                if _sl_can_write_base:
                     s_entry = new_cfg["account_sessions"][s_key]
                     s_entry["cold_recon_unlaunched"] = False
                     s_entry["start_equity"] = start_equity
@@ -82792,11 +83314,11 @@ def show_preflight_window(
                     )
                     s_entry["pending_reconstructed_window_peak"] = (
                         _serialize_stashed_reconstructed_window_peak(
-                            s_key, get_today_str()
+                            s_key, _sl_today_str
                         )
                     )
-                new_cfg["saved_win_trades"] = win_trades
-                new_cfg["saved_loss_trades"] = loss_trades
+                    new_cfg["saved_win_trades"] = win_trades
+                    new_cfg["saved_loss_trades"] = loss_trades
                 ref_eq = (
                     last_flat_equity
                     if last_flat_equity is not None
@@ -82986,49 +83508,89 @@ def show_preflight_window(
                 if s_key:
                     if not isinstance(new_cfg.get("account_sessions"), dict):
                         new_cfg["account_sessions"] = {}
-                    s_entry = new_cfg["account_sessions"].setdefault(s_key, {})
-                    s_entry["is_locked_down"] = bool(is_locked_down)
-                    s_entry["breach_date"] = (
-                        get_today_str() if is_locked_down else ""
-                    )
-                    s_entry["breach_source"] = (
-                        (active_breach_source or "LIVE") if is_locked_down else ""
-                    )
-                    s_entry["breach_enforced"] = bool(
-                        _active_breach_was_enforced
-                        and is_locked_down
-                        and str(active_breach_source or "").strip().upper()
-                        != "DONE_RESTORE"
-                    )
-                    s_entry["breach_trigger_net_pnl"] = (
-                        round(float(last_breach_trigger_net_pnl), 2)
-                        if (is_locked_down and last_breach_trigger_net_pnl is not None)
-                        else None
-                    )
-                    s_entry["breach_pin_rt_pending"] = bool(
-                        _breach_pin_rt_pending
-                        and is_locked_down
-                        and last_breach_trigger_net_pnl is not None
-                    )
-                    s_entry["breach_pin_retired"] = bool(
-                        _breach_pin_retired
-                        and is_locked_down
-                        and last_breach_trigger_net_pnl is None
-                    )
-                    s_entry["lock_from_presync_save"] = bool(
-                        _lock_from_presync_save and is_locked_down
-                    )
-                    s_entry["done_for_today"] = bool(done_for_today)
-                    s_entry["done_for_today_date"] = (
-                        get_today_str() if done_for_today else ""
-                    )
-                    s_entry["done_red_enforced"] = bool(
-                        _done_red_was_enforced and done_for_today
-                    )
-                    s_entry["committed_for_today"] = bool(committed_for_today)
-                    s_entry["committed_date"] = (
-                        get_today_str() if committed_for_today else ""
-                    )
+                    _sl_today_latch = get_today_str()
+                    existing_s = new_cfg["account_sessions"].get(s_key)
+                    if (
+                        isinstance(existing_s, dict)
+                        and existing_s.get("session_date")
+                        and str(existing_s.get("session_date"))[:10]
+                        < _sl_today_latch
+                    ):
+                        if not _is_demo_session_key(s_key):
+                            try:
+                                finalize_prior_session_to_ledger(
+                                    s_key, existing_s, flush_disk=True
+                                )
+                            except Exception:
+                                pass
+                        new_cfg["account_sessions"].pop(s_key, None)
+                        existing_s = None
+                    _sl_latch_fields = {
+                        "is_locked_down": bool(is_locked_down),
+                        "breach_date": _sl_today_latch if is_locked_down else "",
+                        "breach_source": (
+                            (active_breach_source or "LIVE")
+                            if is_locked_down
+                            else ""
+                        ),
+                        "breach_enforced": bool(
+                            _active_breach_was_enforced
+                            and is_locked_down
+                            and str(active_breach_source or "").strip().upper()
+                            != "DONE_RESTORE"
+                        ),
+                        "breach_trigger_net_pnl": (
+                            round(float(last_breach_trigger_net_pnl), 2)
+                            if (
+                                is_locked_down
+                                and last_breach_trigger_net_pnl is not None
+                            )
+                            else None
+                        ),
+                        "breach_pin_rt_pending": bool(
+                            _breach_pin_rt_pending
+                            and is_locked_down
+                            and last_breach_trigger_net_pnl is not None
+                        ),
+                        "breach_pin_retired": bool(
+                            _breach_pin_retired
+                            and is_locked_down
+                            and last_breach_trigger_net_pnl is None
+                        ),
+                        "lock_from_presync_save": bool(
+                            _lock_from_presync_save and is_locked_down
+                        ),
+                        "done_for_today": bool(done_for_today),
+                        "done_for_today_date": (
+                            _sl_today_latch if done_for_today else ""
+                        ),
+                        "done_red_enforced": bool(
+                            _done_red_was_enforced and done_for_today
+                        ),
+                        "committed_for_today": bool(committed_for_today),
+                        "committed_date": (
+                            _sl_today_latch if committed_for_today else ""
+                        ),
+                    }
+                    if (
+                        isinstance(existing_s, dict)
+                        and existing_s.get("session_date") == _sl_today_latch
+                    ):
+                        existing_s.update(_sl_latch_fields)
+                    elif chosen_b != "DEMO" and (
+                        is_locked_down or done_for_today or committed_for_today
+                    ):
+                        new_cfg["account_sessions"][s_key] = {
+                            "session_date": _sl_today_latch,
+                            "start_equity": None,
+                            "max_equity": None,
+                            "daily_max_equity": None,
+                            "daily_min_equity": None,
+                            "last_flat_equity": None,
+                            **_sl_latch_fields,
+                            "cold_recon_unlaunched": False,
+                            "last_saved_epoch": round(time.time(), 2),
+                        }
                 if committed_for_today and chosen_b != "DEMO":
                     new_cfg["committed_session_date"] = get_today_str()
                     new_cfg["committed_broker"] = config.get(
@@ -89096,7 +89658,8 @@ def show_preflight_window(
         _restore_pf_modal_focus(dlg)
         return decision["ok"]
 
-    def _on_click_commit_today_pill():
+    def _on_click_commit_today_pill(*, _skip_confirm_for_test=False):
+        global first_poll_of_launch, current_upside_tier
         hide_all_tooltips()
         if is_committed_for_today():
             _prompt_commit_today_confirm_dialog(already_committed=True)
@@ -89157,7 +89720,10 @@ def show_preflight_window(
         ):
             if not show_preexisting_positions_dialog(from_launch=True):
                 return
-        if not _prompt_commit_today_confirm_dialog(already_committed=False):
+        if (
+            not _skip_confirm_for_test
+            and not _prompt_commit_today_confirm_dialog(already_committed=False)
+        ):
             return
         if not is_only_in_trade_locked():
             staged_commit_updates = {}
@@ -89375,6 +89941,23 @@ def show_preflight_window(
                 staged_commit_updates["enable_kill_webull"] = bool(c_kw)
                 staged_commit_updates["enable_lock_os"] = bool(c_lo)
                 staged_commit_updates["daily_lock_mins"] = float(c_lm)
+            post_cm_cfg = dict(config)
+            post_cm_cfg.update(staged_commit_updates)
+            if (
+                parent is not None
+                and current_is_flat
+                and _guardrail_reseed_signature(config)
+                != _guardrail_reseed_signature(post_cm_cfg)
+            ):
+                first_poll_of_launch = True
+            if (
+                parent is not None
+                and start_equity is not None
+                and max_equity is not None
+            ):
+                current_upside_tier = compute_upside_tier(
+                    is_rth(), round(max_equity - start_equity, 2), post_cm_cfg
+                )
             config.update(staged_commit_updates)
             save_config(config)
         activate_commit_for_today()
@@ -100118,7 +100701,7 @@ def show_preflight_window(
                     return
 
                 def _finish_bg_sync_on_ui():
-                    global start_equity, last_flat_equity, prev_flat_realized_pnl
+                    global start_equity, max_equity, last_flat_equity, prev_flat_realized_pnl
                     global settled_realized_pnl, anchor_cash_flow, force_reanchor
                     global _initial_positions_verified, current_is_flat
                     global _cold_recon_sync_in_flight
@@ -100289,6 +100872,9 @@ def show_preflight_window(
                             live_opnl = 0.0
                             current_is_flat = True
                         if eq_now is not None and eq_now > 0:
+                            force_reanchor = True
+                            max_equity = None
+                            last_flat_equity = None
                             start_equity = round(eq_now - live_opnl, 2)
                             if hasattr(ad, "reset_cash_flow_unwrap"):
                                 try:
@@ -100296,7 +100882,6 @@ def show_preflight_window(
                                 except Exception:
                                     pass
                             anchor_cash_flow = ad.get_last_intraday_cash_flow()
-                            force_reanchor = True
                             _card3_base_cache["eq_str"] = (
                                 f"${start_equity:,.2f} (Live)"
                             )
@@ -100519,15 +101104,18 @@ def show_preflight_window(
         "unverified_modal": _prompt_cold_recon_unverified_modal,
         "breach_modal": _prompt_cold_recon_breach_modal,
         "save_and_launch": save_and_launch,
+        "on_click_commit_today": _on_click_commit_today_pill,
         "reanchor_click": _on_click_reanchor_pill,
         "is_rezero_blocked": _is_rezero_blocked_by_tilt_streak,
         "refresh_banner": _refresh_cold_recon_notice_banner,
         "refresh_baseline": refresh_baseline_preview,
         "apply_preexisting": _apply_preexisting_selection,
         "var_reanchor": var_reanchor,
+        "var_revert_baseline": var_revert_baseline,
         "var_ignore_preexisting": var_ignore_preexisting,
         "var_reset925": var_reset925,
         "var_alarms_only": var_alarms_only,
+        "dollar_vars": dollar_vars,
         "card3_cache": _card3_base_cache,
     }
     if parent is None and is_running_in_downloads_folder(SCRIPT_DIR):
@@ -103401,6 +103989,7 @@ def reset_demo_sandbox_state(on_done=None):
         in_trade_desync_streak = 0
         pending_scale_out_tol = 0.0
         first_poll_of_launch = False
+        _reset_poll1_emit_latch()
         _launch_live_sync_deferred = False
         _launch_grace_pending = False
         _reset_session_pacing_runtime_state(arm_launch_seed=False)
@@ -104945,6 +105534,7 @@ def start_gui():
     global hud_settings_btn, hud_minimize_btn, hud_close_btn, hud_mute_btn
     global hud_panic_flatten_btn, hud_panic_hold_ctrl, hud_demo_pad_btn
     global hud_demo_top_bar, hud_demo_top_lbl
+    _reset_poll1_emit_latch()
     root = tk.Tk()
     hud_root = root
     root.withdraw()
@@ -110896,7 +111486,13 @@ if __name__ == "__main__":
             )
             start_gui()
         else:
-            if start_equity is not None and float(start_equity or 0.0) > 0.0:
+            if (
+                (not _is_unanchored_prelaunch_preview())
+                or done_for_today
+                or is_locked_down
+                or committed_for_today
+                or _config_save_retry_pending
+            ):
                 _flush_session_and_ledger_on_exit()
             log_event("SESSION", "Pre-Flight closed without launching. Exiting.")
             sys.exit(0)
