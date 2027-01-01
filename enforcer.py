@@ -5,7 +5,7 @@ Not financial advice; no guarantee of loss prevention; not affiliated with Schwa
 See LICENSE.txt for full terms, limitation of liability, and indemnification.
 """
 
-APP_VERSION = "0.9.119"
+APP_VERSION = "0.9.120"
 
 import os
 import io
@@ -7969,6 +7969,42 @@ def _is_webull_pending_cancel(code_val=None, exc=None, order_dict=None):
     )
 
 
+def _evict_race_fill_position_cache(adapter):
+    """Narrow position-snapshot eviction on cancel-race fills: increments
+    `adapter._snapshot_gen` and evicts only `account_id` from `_last_open_eq`,
+    `_last_open_opt`, and `_last_good_snapshot` under `adapter._cache_lock`
+    WITHOUT resetting Webull `_pos_pace_lock` rate-limit slots or clearing
+    order-history cache dicts (bumping `_snapshot_gen` also ensures subsequent
+    order-window lookups observe fresh post-race-fill state)."""
+    if adapter is None:
+        return
+    acct_id = getattr(adapter, "account_id", None)
+    lock_obj = getattr(adapter, "_cache_lock", None)
+
+    def _do_evict():
+        if hasattr(adapter, "_snapshot_gen"):
+            try:
+                adapter._snapshot_gen = (
+                    int(getattr(adapter, "_snapshot_gen", 0) or 0) + 1
+                )
+            except Exception:
+                pass
+        for attr_nm in (
+            "_last_open_eq",
+            "_last_open_opt",
+            "_last_good_snapshot",
+        ):
+            d_map = getattr(adapter, attr_nm, None)
+            if isinstance(d_map, dict) and acct_id in d_map:
+                d_map.pop(acct_id, None)
+
+    if lock_obj is not None:
+        with lock_obj:
+            _do_evict()
+    else:
+        _do_evict()
+
+
 def is_demo_mode_active(adapter=None):
     """Returns True ONLY when the interactive Demo Simulator adapter is active.
     Fails closed when a real broker adapter (SchwabAdapter / WebullAdapter) is
@@ -15306,6 +15342,8 @@ def _parse_single_daily_log_for_backfill(
     ambiguous_multi_acct = False
     rezero_gap_warn = False
     disc = _default_ledger_discipline_dict()
+    legacy_cd_open = 0
+    legacy_cd_tilt = 0
     first_ts_et = ""
     last_ts_et = ""
 
@@ -15850,13 +15888,42 @@ def _parse_single_daily_log_for_backfill(
                 disc["done_for_today"] = True
             if cat == "LOCKDOWN" and "WEEKLY" not in b_up_txt and "DONE FOR TODAY" not in b_up_txt:
                 disc["daily_stop_breached"] = True
-            if cat == "COOLDOWN":
-                if "OPEN PNL" in b_up_txt:
+            if cat == "GUARDRAIL":
+                if b_up_txt.startswith(
+                    (
+                        "OPEN PNL AUTO-FLATTEN ",
+                        "OPEN PNL STOP BREACHED WITH OPTIONS OPEN",
+                        "OPEN PNL CLOSED-TRADE COOLDOWN TRIGGERED:",
+                        "CLOSED-TRADE OPEN PNL COOLDOWN TRIGGERED WHILE OPTIONS REMAIN OPEN",
+                        "CLOSED SINGLE-TRADE OPEN PNL STOP REACHED (",
+                    )
+                ):
                     disc["open_stop_triggered_count"] += 1
-                elif "CONSECUTIVE" in b_up_txt or "TILT" in b_up_txt:
+                elif b_up_txt.startswith(
+                    (
+                        "CONSECUTIVE LOSS COOLDOWN TRIGGERED",
+                        "CONSECUTIVE LOSS STOP REACHED (",
+                    )
+                ):
                     disc["tilt_cooldown_triggered_count"] += 1
-                elif "PACING" in b_up_txt:
+                elif b_up_txt.startswith(
+                    (
+                        "SESSION PACING AUTO-FLATTEN (",
+                        "SESSION PACING OPTIONS ALERT (",
+                    )
+                ):
                     disc["pacing_gate_triggered_count"] += 1
+            elif cat == "COOLDOWN" and " STARTED FOR " in b_up_txt:
+                if "OPEN PNL" in b_up_txt:
+                    legacy_cd_open += 1
+                elif "CONSECUTIVE" in b_up_txt or "TILT" in b_up_txt:
+                    legacy_cd_tilt += 1
+
+    # Apply legacy [COOLDOWN] "STARTED FOR" fallback strictly when [GUARDRAIL] count is 0
+    if disc["open_stop_triggered_count"] == 0 and legacy_cd_open > 0:
+        disc["open_stop_triggered_count"] = legacy_cd_open
+    if disc["tilt_cooldown_triggered_count"] == 0 and legacy_cd_tilt > 0:
+        disc["tilt_cooldown_triggered_count"] = legacy_cd_tilt
 
     # Pre-Flight-only log (no HUD anchor or restore) stays empty ('—')
     if cur_seg is None and not closed_segs:
@@ -22424,6 +22491,9 @@ class SchwabAdapter:
         self.last_pending_cancel_syms = set()
         self.last_pending_cancel_qty = {}
         self._last_pending_cancel_cids = set()
+        self.last_race_filled_close_qty = {}
+        self.last_race_filled_order_deltas = {}
+        self.last_race_filled_any = False
         self._market_data_unsubscribed_until = 0.0
         self._preferred_wb_history_ep = None
         self.last_coverage_lookup_failed = False
@@ -23373,9 +23443,12 @@ class SchwabAdapter:
                     out_items.extend(_flat_cov_orders(children_c, next_gid))
             return out_items
 
+        pc_cids = getattr(self, "_last_pending_cancel_cids", None) or set()
         for o, sc_oco_gid in _flat_cov_orders(orders, None):
             st = str(o.get("status") or "").upper()
             oid_str = str(o.get("orderId") or "").strip()
+            is_pc_oid = bool(oid_str and oid_str in pc_cids)
+            is_active_cov = (st in active_statuses) and (not is_pc_oid)
             legs = o.get("orderLegCollection") or []
             if len(legs) != 1 or not isinstance(legs[0], dict):
                 continue
@@ -23485,9 +23558,9 @@ class SchwabAdapter:
                 b["init_max"] = max(
                     b["init_max"],
                     leg_orig_q,
-                    f_q + (rem_q if st in active_statuses else 0.0),
+                    f_q + (rem_q if is_active_cov else 0.0),
                 )
-                if st in active_statuses and rem_q > 0:
+                if is_active_cov and rem_q > 0:
                     b["work_max"] = max(b["work_max"], rem_q)
                 if f_q > 0:
                     if has_fill_ts:
@@ -23496,7 +23569,7 @@ class SchwabAdapter:
                     else:
                         b["all_fills_timed"] = False
             else:
-                if st in active_statuses and rem_q > 0:
+                if is_active_cov and rem_q > 0:
                     working_qty += rem_q
                 if f_q > 0:
                     if has_fill_ts:
@@ -23680,6 +23753,10 @@ class SchwabAdapter:
         self.last_cancel_failed_syms = set()
         self.last_pending_cancel_syms = set()
         self.last_pending_cancel_qty = {}
+        self._last_pending_cancel_cids = set()
+        self.last_race_filled_close_qty = {}
+        self.last_race_filled_order_deltas = {}
+        self.last_race_filled_any = False
         self.last_cancel_sweep_incomplete = False
         cl = self.client
         acct_id = self.account_id
@@ -23890,27 +23967,184 @@ class SchwabAdapter:
         terminal_cascade_statuses = {
             "CANCELED",
             "CANCELLED",
-            "PENDING_CANCEL",
             "FILLED",
             "EXPIRED",
             "REJECTED",
         }
 
+        def _parse_nonneg_finite(val):
+            if val is None or isinstance(val, bool):
+                return None
+            try:
+                fv = float(val)
+                if math.isfinite(fv) and fv >= 0.0:
+                    return fv
+            except Exception:
+                pass
+            return None
+
+        def _is_schwab_closing_dir(l_sym, l_instr):
+            if not l_sym or l_sym not in preserve_map:
+                return False
+            open_q = float(preserve_map[l_sym])
+            if open_q > 0 and l_instr in ("SELL", "SELL_TO_CLOSE"):
+                return True
+            if open_q < 0 and l_instr in ("BUY", "BUY_TO_COVER", "BUY_TO_CLOSE"):
+                return True
+            return False
+
+        def _parse_schwab_order_qty(ord_d, s_leg, l_sym):
+            rem_raw = _parse_nonneg_finite(ord_d.get("remainingQuantity"))
+            ord_q_raw = (
+                s_leg.get("quantity")
+                if (s_leg and s_leg.get("quantity") is not None)
+                else ord_d.get("quantity")
+            )
+            ord_qty = _parse_nonneg_finite(ord_q_raw)
+            snap_fq = _parse_nonneg_finite(ord_d.get("filledQuantity"))
+            derived_rem = (
+                max(0.0, ord_qty - snap_fq)
+                if (
+                    ord_qty is not None
+                    and ord_qty > 0.0
+                    and snap_fq is not None
+                )
+                else None
+            )
+            if rem_raw is not None and (
+                rem_raw > 0.0 or derived_rem is None or derived_rem <= 0.0
+            ):
+                rem_q = (
+                    min(rem_raw, derived_rem)
+                    if derived_rem is not None
+                    else rem_raw
+                )
+                has_explicit_qty = True
+            elif derived_rem is not None:
+                rem_q = derived_rem
+                has_explicit_qty = True
+            elif ord_qty is not None:
+                rem_q = ord_qty
+                has_explicit_qty = bool(ord_qty > 0.0 or snap_fq is not None)
+            else:
+                rem_q = 0.0
+                has_explicit_qty = False
+            eff_q = (
+                rem_q
+                if has_explicit_qty
+                else (
+                    abs(float(preserve_map[l_sym]))
+                    if (l_sym and l_sym in preserve_map)
+                    else 0.0
+                )
+            )
+            return rem_q, has_explicit_qty, snap_fq, eff_q, derived_rem
+
         candidates = []
         seen_active_oids = set()
+        seen_pending_cancel_oids = set()
         seen_ptrs = set()
 
-        def _collect_cancel_candidates(ord_list, oco_gid=None):
+        def _collect_cancel_candidates(
+            ord_list, oco_gid=None, from_filled_parent=False
+        ):
             for item_o in ord_list or []:
                 if not isinstance(item_o, dict):
                     continue
                 oid_s = str(item_o.get("orderId") or "").strip()
-                st_s = str(item_o.get("status") or "").upper()
-                strat_s = str(item_o.get("orderStrategyType") or "").upper()
+                st_s = str(item_o.get("status") or "").strip().upper()
+                strat_s = str(item_o.get("orderStrategyType") or "").strip().upper()
                 children = item_o.get("childOrderStrategies")
                 repl_children = item_o.get("replacingOrderCollection")
                 has_children = isinstance(children, list) and bool(children)
                 has_repl = isinstance(repl_children, list) and bool(repl_children)
+                item_legs = [
+                    lg
+                    for lg in (item_o.get("orderLegCollection") or [])
+                    if isinstance(lg, dict)
+                ]
+                if st_s == "PENDING_CANCEL":
+                    pc_key = oid_s or id(item_o)
+                    if pc_key not in seen_pending_cancel_oids:
+                        seen_pending_cancel_oids.add(pc_key)
+                        pc_kept_legs = []
+                        for lg in item_legs:
+                            lg_inst = lg.get("instrument") or {}
+                            lg_sym = str(lg_inst.get("symbol", "") or "").strip()
+                            lg_is_opt = (
+                                str(lg_inst.get("assetType", "") or "").upper()
+                                == "OPTION"
+                            )
+                            if not lg_sym:
+                                continue
+                            if is_position_ignored(lg_sym, is_opt=lg_is_opt) or (
+                                not _manual_flatten_in_flight
+                                and is_launch_grace_position(
+                                    lg_sym, is_opt=lg_is_opt
+                                )
+                            ):
+                                continue
+                            pc_kept_legs.append(lg)
+                            self.last_pending_cancel_syms.add(lg_sym)
+                        if oid_s and (pc_kept_legs or not item_legs):
+                            self._last_pending_cancel_cids.add(oid_s)
+                        if len(item_legs) == 1 and len(pc_kept_legs) == 1:
+                            pc_sl = pc_kept_legs[0]
+                            pc_sym = str(
+                                (pc_sl.get("instrument") or {}).get("symbol", "")
+                                or ""
+                            ).strip()
+                            pc_instr = str(
+                                pc_sl.get("instruction") or ""
+                            ).strip().upper()
+                            if _is_schwab_closing_dir(pc_sym, pc_instr):
+                                _, _, _, pc_eff_q, _ = _parse_schwab_order_qty(
+                                    item_o, pc_sl, pc_sym
+                                )
+                                if pc_eff_q > 1e-6:
+                                    self.last_pending_cancel_qty[pc_sym] = (
+                                        self.last_pending_cancel_qty.get(
+                                            pc_sym, 0.0
+                                        )
+                                        + pc_eff_q
+                                    )
+                    if has_children:
+                        next_gid = (
+                            f"SC_OCO_{oid_s or id(item_o)}"
+                            if (
+                                strat_s == "OCO"
+                                or len(children) > 1
+                                or bool(oid_s)
+                            )
+                            else oco_gid
+                        )
+                        _collect_cancel_candidates(
+                            children,
+                            next_gid,
+                            from_filled_parent=from_filled_parent,
+                        )
+                    if has_repl:
+                        _collect_cancel_candidates(
+                            repl_children,
+                            oco_gid,
+                            from_filled_parent=from_filled_parent,
+                        )
+                    continue
+                if (
+                    from_filled_parent
+                    and strat_s == "OCO"
+                    and has_children
+                    and not item_legs
+                ):
+                    ptr_i = id(item_o)
+                    if ptr_i not in seen_ptrs:
+                        seen_ptrs.add(ptr_i)
+                        _collect_cancel_candidates(
+                            children,
+                            f"SC_OCO_{oid_s or ptr_i}",
+                            from_filled_parent=True,
+                        )
+                    continue
                 if st_s in active_statuses and oid_s:
                     if oid_s in seen_active_oids:
                         continue
@@ -23934,9 +24168,17 @@ class SchwabAdapter:
                             if (strat_s == "OCO" or len(children) > 1 or bool(oid_s))
                             else oco_gid
                         )
-                        _collect_cancel_candidates(children, next_gid)
+                        _collect_cancel_candidates(
+                            children,
+                            next_gid,
+                            from_filled_parent=from_filled_parent,
+                        )
                     if has_repl:
-                        _collect_cancel_candidates(repl_children, oco_gid)
+                        _collect_cancel_candidates(
+                            repl_children,
+                            oco_gid,
+                            from_filled_parent=from_filled_parent,
+                        )
 
         def _collect_active_schwab_leaf_legs(ord_node, _seen=None):
             if not isinstance(ord_node, dict):
@@ -23965,15 +24207,44 @@ class SchwabAdapter:
                             )
             return out_legs
 
+        MAX_SCHWAB_CANCEL_GET_ORDER_PROBES = 4
         cancelled_any = False
         preserved_any = False
         attempted_any = False
         cancelled_oco_groups = set()
+        filled_parent_oco_groups = set()
+        newly_activated_child_batches = []
+        get_order_probes = 0
         last_cancel_ok_mono = 0.0
+
+        def _schwab_cand_priority(cand_pair):
+            ord_c = cand_pair[0]
+            if isinstance(ord_c.get("childOrderStrategies"), list) and ord_c.get(
+                "childOrderStrategies"
+            ):
+                return 0
+            c_legs = [
+                lg
+                for lg in (ord_c.get("orderLegCollection") or [])
+                if isinstance(lg, dict)
+            ]
+            if len(c_legs) == 1:
+                c_sl = c_legs[0]
+                c_sym = str(
+                    (c_sl.get("instrument") or {}).get("symbol", "") or ""
+                ).strip()
+                c_instr = str(c_sl.get("instruction") or "").strip().upper()
+                if _is_schwab_closing_dir(c_sym, c_instr):
+                    return 0
+            return 1
 
         def _cancel_new_candidates_from(start_idx):
             nonlocal cancelled_any, preserved_any, attempted_any, last_cancel_ok_mono
-            for order, oco_gid in candidates[start_idx:]:
+            nonlocal get_order_probes
+            ordered_slice = sorted(
+                candidates[start_idx:], key=_schwab_cand_priority
+            )
+            for order, oco_gid in ordered_slice:
                 status = str(order.get("status") or "").upper()
                 if status not in active_statuses:
                     continue
@@ -24060,40 +24331,10 @@ class SchwabAdapter:
                     if single_leg
                     else ""
                 )
-                try:
-                    rem_q = float(
-                        order.get("remainingQuantity")
-                        or (single_leg or {}).get("quantity")
-                        or order.get("quantity")
-                        or 0.0
-                    )
-                except Exception:
-                    rem_q = 0.0
-
-                is_closing_dir = False
-                if leg_sym and leg_sym in preserve_map:
-                    open_q = float(preserve_map[leg_sym])
-                    if open_q > 0 and leg_instr in (
-                        "SELL",
-                        "SELL_TO_CLOSE",
-                    ):
-                        is_closing_dir = True
-                    elif open_q < 0 and leg_instr in (
-                        "BUY",
-                        "BUY_TO_COVER",
-                        "BUY_TO_CLOSE",
-                    ):
-                        is_closing_dir = True
-
-                eff_q = (
-                    rem_q
-                    if rem_q > 0
-                    else (
-                        abs(float(preserve_map[leg_sym]))
-                        if (leg_sym and leg_sym in preserve_map)
-                        else 0.0
-                    )
+                rem_q, has_explicit_qty, snap_fq, eff_q, derived_rem = (
+                    _parse_schwab_order_qty(order, single_leg, leg_sym)
                 )
+                is_closing_dir = _is_schwab_closing_dir(leg_sym, leg_instr)
 
                 if (
                     is_closing_dir
@@ -24150,7 +24391,9 @@ class SchwabAdapter:
                     f"Canceling Schwab order ID: {masked_oid} ({', '.join(detail_items)})",
                 )
                 cancel_ok = False
+                handled_pending_cancel = False
                 c_code = None
+                g_st = ""
                 try:
                     self._note_schwab_api_call()
                     c_resp = cl.cancel_order(order_id, acct_id)
@@ -24170,39 +24413,256 @@ class SchwabAdapter:
                         in_cancelled_grp = bool(
                             oco_gid and oco_gid in cancelled_oco_groups
                         )
-                        cascade_confirmed = False
-                        if callable(get_ord_fn) and (in_cancelled_grp or cancelled_any):
+                        if (
+                            callable(get_ord_fn)
+                            and get_order_probes < MAX_SCHWAB_CANCEL_GET_ORDER_PROBES
+                        ):
+                            get_order_probes += 1
                             try:
                                 self._note_schwab_api_call()
                                 g_resp = get_ord_fn(order_id, acct_id)
-                                if getattr(g_resp, "status_code", None) == 200:
-                                    g_st = str(
-                                        (g_resp.json() or {}).get("status") or ""
-                                    ).upper()
-                                    cascade_confirmed = g_st in (
-                                        terminal_cascade_statuses
-                                        if in_cancelled_grp
-                                        else {
+                                g_code = getattr(g_resp, "status_code", None)
+                                if g_code == 429:
+                                    self._record_schwab_429_backoff()
+                                elif g_code == 200:
+                                    g_json = g_resp.json()
+                                    if isinstance(g_json, dict):
+                                        g_st = str(
+                                            g_json.get("status") or ""
+                                        ).strip().upper()
+                                        fq_parse_err = False
+                                        g_fq = None
+                                        if (
+                                            "filledQuantity" in g_json
+                                            and g_json.get("filledQuantity")
+                                            is not None
+                                        ):
+                                            raw_gfq = g_json.get(
+                                                "filledQuantity"
+                                            )
+                                            if isinstance(raw_gfq, bool):
+                                                fq_parse_err = True
+                                            else:
+                                                try:
+                                                    fv_g = float(raw_gfq)
+                                                    if (
+                                                        math.isfinite(fv_g)
+                                                        and fv_g >= 0.0
+                                                    ):
+                                                        g_fq = fv_g
+                                                    else:
+                                                        fq_parse_err = True
+                                                except Exception:
+                                                    fq_parse_err = True
+
+                                        def _compute_race_delta(
+                                            require_explicit_for_filled,
+                                        ):
+                                            if fq_parse_err or (
+                                                require_explicit_for_filled
+                                                and g_fq is None
+                                            ):
+                                                return False, 0.0
+                                            if g_fq is None:
+                                                return True, 0.0
+                                            if snap_fq is not None:
+                                                cap_q = (
+                                                    derived_rem
+                                                    if derived_rem is not None
+                                                    else (
+                                                        eff_q
+                                                        if has_explicit_qty
+                                                        else g_fq
+                                                    )
+                                                )
+                                                return True, min(
+                                                    cap_q,
+                                                    max(0.0, g_fq - snap_fq),
+                                                )
+                                            return True, (
+                                                min(eff_q, g_fq)
+                                                if (
+                                                    has_explicit_qty
+                                                    or eff_q > 0.0
+                                                )
+                                                else g_fq
+                                            )
+
+                                        if (
+                                            g_st
+                                            in _SCHWAB_REPLACE_HAZARD_STATUSES
+                                            or self._order_tree_has_replace_status(
+                                                g_json
+                                            )
+                                        ):
+                                            self.last_cancel_sweep_incomplete = True
+                                        elif g_st in {
                                             "CANCELED",
                                             "CANCELLED",
                                             "EXPIRED",
                                             "REJECTED",
-                                        }
-                                    )
+                                        }:
+                                            ok_d, delta_fq = (
+                                                _compute_race_delta(
+                                                    require_explicit_for_filled=False
+                                                )
+                                            )
+                                            if ok_d:
+                                                if delta_fq > 1e-6:
+                                                    self.last_race_filled_any = True
+                                                    if (
+                                                        is_closing_dir
+                                                        and leg_sym
+                                                    ):
+                                                        self.last_race_filled_close_qty[
+                                                            leg_sym
+                                                        ] = (
+                                                            self.last_race_filled_close_qty.get(
+                                                                leg_sym,
+                                                                0.0,
+                                                            )
+                                                            + delta_fq
+                                                        )
+                                                        self.last_race_filled_order_deltas[
+                                                            f"SC:{order_id}"
+                                                        ] = (
+                                                            leg_sym,
+                                                            delta_fq,
+                                                        )
+                                                    else:
+                                                        self._fast_flatten_resweep_pending = True
+                                                cancel_ok = True
+                                                cancelled_any = True
+                                                last_cancel_ok_mono = (
+                                                    time.monotonic()
+                                                )
+                                                if oco_gid:
+                                                    cancelled_oco_groups.add(
+                                                        oco_gid
+                                                    )
+                                                log_event(
+                                                    "FLATTEN",
+                                                    f"Schwab order {masked_oid} already cascade-canceled via OCO sibling."
+                                                    if in_cancelled_grp
+                                                    else f"Schwab order {masked_oid} already terminal ({g_st}) prior to cancel.",
+                                                )
+                                        elif g_st == "FILLED":
+                                            self.last_race_filled_any = True
+                                            if isinstance(
+                                                g_json.get(
+                                                    "childOrderStrategies"
+                                                ),
+                                                list,
+                                            ) and g_json[
+                                                "childOrderStrategies"
+                                            ]:
+                                                newly_activated_child_batches.append(
+                                                    (
+                                                        g_json[
+                                                            "childOrderStrategies"
+                                                        ],
+                                                        f"SC_OCO_{order_id}",
+                                                    )
+                                                )
+                                            if oco_gid:
+                                                filled_parent_oco_groups.add(
+                                                    oco_gid
+                                                )
+                                            ok_d, delta_fq = (
+                                                _compute_race_delta(
+                                                    require_explicit_for_filled=True
+                                                )
+                                            )
+                                            if not is_closing_dir or not ok_d:
+                                                self._fast_flatten_resweep_pending = True
+                                            if ok_d:
+                                                if (
+                                                    is_closing_dir
+                                                    and leg_sym
+                                                    and delta_fq > 1e-6
+                                                ):
+                                                    self.last_race_filled_close_qty[
+                                                        leg_sym
+                                                    ] = (
+                                                        self.last_race_filled_close_qty.get(
+                                                            leg_sym,
+                                                            0.0,
+                                                        )
+                                                        + delta_fq
+                                                    )
+                                                    self.last_race_filled_order_deltas[
+                                                        f"SC:{order_id}"
+                                                    ] = (
+                                                        leg_sym,
+                                                        delta_fq,
+                                                    )
+                                                cancel_ok = True
+                                                cancelled_any = True
+                                                last_cancel_ok_mono = (
+                                                    time.monotonic()
+                                                )
+                                                log_event(
+                                                    "FLATTEN",
+                                                    f"Schwab order {masked_oid} already FILLED prior to cancel.",
+                                                )
+                                        elif g_st == "PENDING_CANCEL":
+                                            handled_pending_cancel = True
+                                            oid_pc_s = str(
+                                                order_id or ""
+                                            ).strip()
+                                            if oid_pc_s:
+                                                self._last_pending_cancel_cids.add(
+                                                    oid_pc_s
+                                                )
+                                            for lg_pc in legs:
+                                                s_pc = str(
+                                                    (
+                                                        lg_pc.get(
+                                                            "instrument"
+                                                        )
+                                                        or {}
+                                                    ).get("symbol", "")
+                                                ).strip()
+                                                if s_pc:
+                                                    self.last_pending_cancel_syms.add(
+                                                        s_pc
+                                                    )
+                                            if (
+                                                is_closing_dir
+                                                and leg_sym
+                                                and eff_q > 1e-6
+                                            ):
+                                                self.last_pending_cancel_qty[
+                                                    leg_sym
+                                                ] = (
+                                                    self.last_pending_cancel_qty.get(
+                                                        leg_sym, 0.0
+                                                    )
+                                                    + eff_q
+                                                )
+                                            log_event(
+                                                "WARN",
+                                                f"Schwab order {masked_oid} is in PENDING_CANCEL state at broker — "
+                                                f"tracking pending-cancel shares without treating as active exit coverage.",
+                                            )
                             except Exception:
-                                cascade_confirmed = False
-                        elif in_cancelled_grp:
-                            cascade_confirmed = True
-                        if cascade_confirmed:
+                                pass
+                        elif (
+                            in_cancelled_grp
+                            and oco_gid not in filled_parent_oco_groups
+                        ):
                             cancel_ok = True
+                            cancelled_any = True
+                            last_cancel_ok_mono = time.monotonic()
                             log_event(
                                 "FLATTEN",
                                 f"Schwab order {masked_oid} already cascade-canceled via OCO sibling.",
                             )
-                    if not cancel_ok:
+                    if not cancel_ok and not handled_pending_cancel:
                         log_event(
                             "WARN",
-                            f"Schwab cancel_order {masked_oid} returned non-2xx (HTTP {c_code}, status={status}); "
+                            f"Schwab cancel_order {masked_oid} returned non-2xx (HTTP {c_code}, status={status}, "
+                            f"live_status={g_st or 'unverified'}); "
                             f"order may still be working or already filled.",
                         )
                 except Exception as ce:
@@ -24210,7 +24670,7 @@ class SchwabAdapter:
                         "ERROR",
                         f"Schwab cancel_order {masked_oid} exception: {ce}",
                     )
-                if not cancel_ok:
+                if not cancel_ok and not handled_pending_cancel:
                     for lg in legs:
                         s_nm = str(
                             (lg.get("instrument") or {}).get(
@@ -24219,12 +24679,7 @@ class SchwabAdapter:
                         ).strip()
                         if s_nm:
                             self.last_cancel_failed_syms.add(s_nm)
-                    if is_closing_dir and leg_sym:
-                        eff_q = (
-                            rem_q
-                            if rem_q > 0
-                            else abs(float(preserve_map[leg_sym]))
-                        )
+                    if is_closing_dir and leg_sym and eff_q > 1e-6:
                         self.last_preserved_close_qty[leg_sym] = (
                             self.last_preserved_close_qty.get(leg_sym, 0.0)
                             + eff_q
@@ -24352,6 +24807,19 @@ class SchwabAdapter:
         if len(candidates) > prev_len:
             _cancel_new_candidates_from(prev_len)
 
+        _child_hop = 0
+        while newly_activated_child_batches and _child_hop < 2:
+            _child_hop += 1
+            _cur_child_batches = list(newly_activated_child_batches)
+            newly_activated_child_batches.clear()
+            _prev_c_len = len(candidates)
+            for _ch_list, _ch_gid in _cur_child_batches:
+                _collect_cancel_candidates(
+                    _ch_list, _ch_gid, from_filled_parent=True
+                )
+            if len(candidates) > _prev_c_len:
+                _cancel_new_candidates_from(_prev_c_len)
+
         if cancelled_any:
             settle_rem = (
                 max(0.0, 0.2 - (time.monotonic() - last_cancel_ok_mono))
@@ -24362,6 +24830,8 @@ class SchwabAdapter:
                 time.sleep(settle_rem)
         elif not preserved_any and not attempted_any:
             log_event("FLATTEN", "No working orders found to cancel.")
+        if self.last_race_filled_any:
+            _evict_race_fill_position_cache(self)
         return cancelled_any
 
     @staticmethod
@@ -29091,6 +29561,9 @@ class WebullAdapter:
         self._fast_auth_deferred = False
         self._token_hard_expired = False
         self.last_cancel_sweep_incomplete = False
+        self.last_race_filled_close_qty = {}
+        self.last_race_filled_order_deltas = {}
+        self.last_race_filled_any = False
         self._fast_flatten_resweep_pending = False
         self._trade_perm_lock = threading.Lock()
         self._trade_perm_cache = {}
@@ -31527,6 +32000,9 @@ class WebullAdapter:
         self.last_pending_cancel_syms = set()
         self.last_pending_cancel_qty = {}
         self._last_pending_cancel_cids = set()
+        self.last_race_filled_close_qty = {}
+        self.last_race_filled_order_deltas = {}
+        self.last_race_filled_any = False
         self.last_cancel_sweep_incomplete = False
         snap_gen_at_start = getattr(self, "_snapshot_gen", 0)
         wb_401_retry_budget = 1
@@ -31673,10 +32149,31 @@ class WebullAdapter:
                 preserved_any = False
                 attempted_any = False
                 wb_cancelled_oco_groups = set()
-                wb_cascade_candidates = []
+                wb_recheck_candidates = []
                 verified_200_closing = []
                 pending_cancel_groups = {}
                 failed_close_groups = {}
+
+                def _wb_parse_nonneg(val):
+                    if val is None or isinstance(val, bool):
+                        return None
+                    try:
+                        fv = float(val)
+                        if math.isfinite(fv) and fv >= 0.0:
+                            return fv
+                    except Exception:
+                        pass
+                    return None
+
+                def _wb_first_nonneg(d_obj, keys):
+                    if not isinstance(d_obj, dict):
+                        return None
+                    for k_nm in keys:
+                        if k_nm in d_obj and d_obj.get(k_nm) is not None:
+                            pv = _wb_parse_nonneg(d_obj.get(k_nm))
+                            if pv is not None:
+                                return pv
+                    return None
                 ordered_orders = (
                     sorted(orders, key=_wb_cancel_order_sort_key)
                     if not cancel_options
@@ -31745,25 +32242,78 @@ class WebullAdapter:
                             or wb_f["side"]
                             or ""
                         ).strip().upper()
-                        try:
-                            o_qty = float(
-                                o.get("remain_quantity")
-                                or o.get("unfilled_quantity")
-                                or o.get("quantity")
-                                or o.get("total_quantity")
-                                or 0.0
+                        o_lg0 = o_legs[0] if len(o_legs) == 1 else {}
+                        rem_raw = (
+                            _wb_parse_nonneg(wb_f["rem_raw"])
+                            if wb_f["rem_raw"] is not None
+                            else _wb_first_nonneg(
+                                o,
+                                ("remain_quantity", "unfilled_quantity", "remain_qty"),
                             )
-                        except Exception:
+                        )
+                        ord_qty = _wb_first_nonneg(
+                            o, ("quantity", "total_quantity", "qty")
+                        )
+                        if ord_qty is None:
+                            ord_qty = _wb_first_nonneg(
+                                o_lg0, ("quantity", "total_quantity", "qty")
+                            )
+                        if (
+                            ord_qty is None
+                            and wb_f["orig_q"] is not None
+                            and float(wb_f["orig_q"]) > 0.0
+                        ):
+                            ord_qty = _wb_parse_nonneg(wb_f["orig_q"])
+                        snap_fq = _wb_first_nonneg(
+                            o,
+                            (
+                                "filled_quantity",
+                                "filled_qty",
+                                "total_filled_quantity",
+                                "filledQuantity",
+                            ),
+                        )
+                        if snap_fq is None:
+                            snap_fq = _wb_first_nonneg(
+                                o_lg0,
+                                (
+                                    "filled_quantity",
+                                    "filled_qty",
+                                    "total_filled_quantity",
+                                    "filledQuantity",
+                                ),
+                            )
+                        derived_rem = (
+                            max(0.0, ord_qty - snap_fq)
+                            if (
+                                ord_qty is not None
+                                and ord_qty > 0.0
+                                and snap_fq is not None
+                            )
+                            else None
+                        )
+                        if rem_raw is not None and (
+                            rem_raw > 0.0
+                            or derived_rem is None
+                            or derived_rem <= 0.0
+                        ):
+                            o_qty = (
+                                min(rem_raw, derived_rem)
+                                if derived_rem is not None
+                                else rem_raw
+                            )
+                            has_explicit_wb_qty = True
+                        elif derived_rem is not None:
+                            o_qty = derived_rem
+                            has_explicit_wb_qty = True
+                        elif ord_qty is not None:
+                            o_qty = ord_qty
+                            has_explicit_wb_qty = bool(
+                                ord_qty > 0.0 or snap_fq is not None
+                            )
+                        else:
                             o_qty = 0.0
-                        if o_qty <= 0.0:
-                            o_qty = float(
-                                wb_f["rem_raw"]
-                                if (
-                                    wb_f["rem_raw"] is not None
-                                    and float(wb_f["rem_raw"]) > 0.0
-                                )
-                                else (wb_f["orig_q"] or 0.0)
-                            )
+                            has_explicit_wb_qty = False
                         wb_gid = o.get("_wb_oco_gid")
                         grp_key = str(wb_gid or f"SOLO_{cid_str}")
 
@@ -31959,7 +32509,7 @@ class WebullAdapter:
 
                         eff_q = (
                             o_qty
-                            if o_qty > 0
+                            if has_explicit_wb_qty
                             else (
                                 abs(float(preserve_map[o_sym]))
                                 if (o_sym and o_sym in preserve_map)
@@ -32003,6 +32553,8 @@ class WebullAdapter:
                         deferred_cascade = False
                         cancel_code = None
                         cancel_exc = None
+                        cancel_dto_code = ""
+                        cancel_dto_msg = ""
                         c_res = None
                         for _c_try in range(2):
                             cancel_code = None
@@ -32057,6 +32609,26 @@ class WebullAdapter:
                                     "ERROR",
                                     f"Webull cancel_order {masked_cid} exception: {cancel_exc}",
                                 )
+                                if not _is_wb_429(
+                                    code_v=cancel_code, exc_v=cancel_exc
+                                ) and not _is_wb_401(
+                                    code_v=cancel_code, exc_v=cancel_exc
+                                ):
+                                    deferred_cascade = True
+                                    wb_recheck_candidates.append(
+                                        (
+                                            cid_str,
+                                            masked_cid,
+                                            o_sym,
+                                            is_closing_dir,
+                                            eff_q,
+                                            has_explicit_wb_qty,
+                                            snap_fq,
+                                            derived_rem,
+                                            grp_key,
+                                            wb_gid,
+                                        )
+                                    )
                         else:
                             log_event(
                                 "FLATTEN",
@@ -32083,6 +32655,25 @@ class WebullAdapter:
                                     f"Webull cancel_order {masked_cid} rejected via HTTP 200 error DTO "
                                     f"({cancel_dto_code}): {_clip_log_detail(cancel_dto_msg, 140)}",
                                 )
+                                if not _is_webull_pending_cancel(
+                                    code_val=f"{cancel_dto_code} {cancel_dto_msg}",
+                                    order_dict=o,
+                                ):
+                                    deferred_cascade = True
+                                    wb_recheck_candidates.append(
+                                        (
+                                            cid_str,
+                                            masked_cid,
+                                            o_sym,
+                                            is_closing_dir,
+                                            eff_q,
+                                            has_explicit_wb_qty,
+                                            snap_fq,
+                                            derived_rem,
+                                            grp_key,
+                                            wb_gid,
+                                        )
+                                    )
                             elif cancel_code in (200, 201, 202, 204, "OK"):
                                 cancelled_any = True
                                 cancel_ok = True
@@ -32095,28 +32686,37 @@ class WebullAdapter:
                                             masked_cid,
                                             o_sym,
                                             eff_q,
+                                            has_explicit_wb_qty,
+                                            snap_fq,
+                                            derived_rem,
                                             grp_key,
+                                            wb_gid,
                                         )
                                     )
-                            elif (
-                                cancel_code in (400, 404, 409, 422)
-                                and wb_gid
-                                and wb_gid in wb_cancelled_oco_groups
-                            ):
+                            elif cancel_code in (400, 404, 409, 422):
                                 deferred_cascade = True
-                                wb_cascade_candidates.append(
+                                wb_recheck_candidates.append(
                                     (
                                         cid_str,
                                         masked_cid,
                                         o_sym,
                                         is_closing_dir,
-                                        o_qty,
+                                        eff_q,
+                                        has_explicit_wb_qty,
+                                        snap_fq,
+                                        derived_rem,
                                         grp_key,
+                                        wb_gid,
                                     )
                                 )
                         if not cancel_ok and not deferred_cascade:
+                            c_res_txt = (
+                                str(getattr(c_res, "text", "") or "")[:200]
+                                if c_res is not None
+                                else ""
+                            )
                             if _is_webull_pending_cancel(
-                                code_val=cancel_code,
+                                code_val=f"{cancel_code or ''} {cancel_dto_code} {cancel_dto_msg} {c_res_txt}",
                                 exc=cancel_exc,
                                 order_dict=o,
                             ):
@@ -32130,7 +32730,7 @@ class WebullAdapter:
                                     self._last_pending_cancel_cids.add(cid_str)
                                 if o_sym:
                                     self.last_pending_cancel_syms.add(o_sym)
-                                if is_closing_dir and o_sym:
+                                if is_closing_dir and o_sym and eff_q > 1e-6:
                                     g_p = pending_cancel_groups.setdefault(
                                         o_sym, {}
                                     )
@@ -32140,115 +32740,615 @@ class WebullAdapter:
                             else:
                                 if o_sym:
                                     self.last_cancel_failed_syms.add(o_sym)
-                                if is_closing_dir and o_sym:
+                                if is_closing_dir and o_sym and eff_q > 1e-6:
                                     g_f = failed_close_groups.setdefault(
                                         o_sym, {}
                                     )
                                     g_f[grp_key] = max(
                                         g_f.get(grp_key, 0.0), eff_q
                                     )
-                if wb_cascade_candidates:
-                    recheck_open = None
-                    try:
-                        recheck_open = self._fetch_all_open_orders_webull()
-                    except Exception:
-                        recheck_open = None
-                    still_open_cids = {
-                        str(
-                            ro.get("client_order_id")
-                            or ro.get("order_id")
-                            or ""
-                        ).strip()
-                        for ro in (recheck_open or [])
-                        if isinstance(ro, dict)
-                    }
-                    for (
-                        c_cid,
-                        c_masked,
-                        c_sym,
-                        c_is_cl,
-                        c_qty,
-                        c_grp_key,
-                    ) in wb_cascade_candidates:
-                        if (
-                            recheck_open is not None
-                            and c_cid
-                            and c_cid not in still_open_cids
-                        ):
-                            cancelled_any = True
-                            log_event(
-                                "FLATTEN",
-                                f"Webull order {c_masked} confirmed cascade-canceled via OCO sibling.",
+
+                def _wb_extract_detail_fq(obj_d):
+                    if not isinstance(obj_d, dict):
+                        return None
+                    fq_keys = (
+                        "filled_quantity",
+                        "filled_qty",
+                        "total_filled_quantity",
+                        "filledQuantity",
+                    )
+                    fq_v = _wb_first_nonneg(obj_d, fq_keys)
+                    if fq_v is None:
+                        d_legs = [
+                            lg
+                            for lg in (obj_d.get("legs") or [])
+                            if isinstance(lg, dict)
+                        ]
+                        if len(d_legs) == 1:
+                            fq_v = _wb_first_nonneg(d_legs[0], fq_keys)
+                    return fq_v
+
+                def _wb_compute_race_delta(
+                    term_st,
+                    det_fq,
+                    c_eff_q,
+                    c_has_exp,
+                    c_snap_fq,
+                    c_derived_rem=None,
+                ):
+                    if det_fq is not None:
+                        if c_snap_fq is not None:
+                            cap_q = (
+                                c_derived_rem
+                                if c_derived_rem is not None
+                                else (c_eff_q if c_has_exp else det_fq)
                             )
+                            return min(cap_q, max(0.0, det_fq - c_snap_fq))
+                        if det_fq > 1e-6:
+                            return (
+                                min(c_eff_q, det_fq)
+                                if (c_has_exp or c_eff_q > 0.0)
+                                else det_fq
+                            )
+                        return 0.0
+                    if term_st == "FILLED":
+                        return c_eff_q
+                    return 0.0
+
+                def _wb_record_terminal_recheck(
+                    c_cid,
+                    c_masked,
+                    c_sym,
+                    c_is_cl,
+                    c_eff_q,
+                    c_has_exp,
+                    c_snap_fq,
+                    c_wb_gid,
+                    term_st,
+                    det_fq,
+                    via_cascade_hint=False,
+                    c_derived_rem=None,
+                ):
+                    nonlocal cancelled_any
+                    cancelled_any = True
+                    if c_wb_gid and term_st != "FILLED":
+                        wb_cancelled_oco_groups.add(c_wb_gid)
+                    delta_fq = _wb_compute_race_delta(
+                        term_st,
+                        det_fq,
+                        c_eff_q,
+                        c_has_exp,
+                        c_snap_fq,
+                        c_derived_rem=c_derived_rem,
+                    )
+                    if term_st == "FILLED" or delta_fq > 1e-6:
+                        self.last_race_filled_any = True
+                        if c_is_cl and c_sym:
+                            if delta_fq > 1e-6:
+                                self.last_race_filled_close_qty[c_sym] = (
+                                    self.last_race_filled_close_qty.get(
+                                        c_sym, 0.0
+                                    )
+                                    + delta_fq
+                                )
+                                self.last_race_filled_order_deltas[
+                                    f"WB:{c_cid}"
+                                ] = (c_sym, delta_fq)
                         else:
-                            log_event(
-                                "WARN",
-                                f"Webull OCO sibling {c_masked} returned HTTP 400/404 and remains open/unverified — marking cancel failed!",
-                            )
-                            if c_sym:
-                                self.last_cancel_failed_syms.add(c_sym)
-                            if c_is_cl and c_sym:
-                                eff_cq = (
-                                    c_qty
-                                    if c_qty > 0
-                                    else abs(float(preserve_map.get(c_sym, 0.0)))
-                                )
-                                g_cf = failed_close_groups.setdefault(c_sym, {})
-                                g_cf[c_grp_key] = max(
-                                    g_cf.get(c_grp_key, 0.0), eff_cq
-                                )
-                if cancelled_any:
+                            self._fast_flatten_resweep_pending = True
+                    if term_st == "FILLED":
+                        log_event(
+                            "FLATTEN",
+                            f"Webull order {c_masked} already FILLED prior to cancel.",
+                        )
+                    elif via_cascade_hint:
+                        log_event(
+                            "FLATTEN",
+                            f"Webull order {c_masked} confirmed cascade-canceled via OCO sibling.",
+                        )
+                    else:
+                        log_event(
+                            "FLATTEN",
+                            f"Webull order {c_masked} already terminal ({term_st}) prior to cancel.",
+                        )
+
+                if cancelled_any or wb_recheck_candidates:
                     time.sleep(0.2)
-                    if verified_200_closing:
+                    recheck_open = None
+                    recheck_complete = False
+                    recheck_map = {}
+                    if wb_recheck_candidates or verified_200_closing:
                         try:
-                            post_open = self._fetch_all_open_orders_webull()
+                            recheck_open = self._fetch_all_open_orders_webull()
                         except Exception:
-                            post_open = None
-                        if isinstance(post_open, list):
-                            post_map = {
+                            recheck_open = None
+                        recheck_complete = bool(
+                            isinstance(recheck_open, list)
+                            and not bool(
+                                getattr(
+                                    self,
+                                    "_last_wb_open_orders_incomplete",
+                                    False,
+                                )
+                            )
+                        )
+                        if isinstance(recheck_open, list):
+                            recheck_map = {
                                 str(
                                     ro.get("client_order_id")
                                     or ro.get("order_id")
                                     or ""
                                 ).strip(): ro
-                                for ro in post_open
+                                for ro in recheck_open
                                 if isinstance(ro, dict)
                             }
+
+                    if wb_recheck_candidates:
+                        if not recheck_complete:
+                            self.last_cancel_sweep_incomplete = True
                             for (
-                                v_cid,
-                                v_masked,
-                                v_sym,
-                                v_eff_q,
-                                v_grp,
-                            ) in verified_200_closing:
-                                ro_hit = post_map.get(v_cid)
-                                if ro_hit is None:
-                                    continue
-                                ro_st = str(
-                                    ro_hit.get("status")
-                                    or ro_hit.get("order_status")
-                                    or ""
-                                ).upper()
-                                if ro_st in (
-                                    "FILLED",
-                                    "CANCELED",
-                                    "CANCELLED",
-                                    "REJECTED",
-                                    "EXPIRED",
-                                ):
-                                    continue
-                                self._last_pending_cancel_cids.add(v_cid)
-                                self.last_pending_cancel_syms.add(v_sym)
+                                c_cid,
+                                c_masked,
+                                c_sym,
+                                c_is_cl,
+                                c_eff_q,
+                                _c_has_exp,
+                                _c_snap_fq,
+                                _c_derived_rem,
+                                c_grp_key,
+                                _c_wb_gid,
+                            ) in wb_recheck_candidates:
+                                log_event(
+                                    "WARN",
+                                    f"Webull order {c_masked} cancel recheck incomplete/unverified — marking cancel failed!",
+                                )
+                                if c_sym:
+                                    self.last_cancel_failed_syms.add(c_sym)
+                                if c_is_cl and c_sym and c_eff_q > 1e-6:
+                                    g_cf = failed_close_groups.setdefault(
+                                        c_sym, {}
+                                    )
+                                    g_cf[c_grp_key] = max(
+                                        g_cf.get(c_grp_key, 0.0), c_eff_q
+                                    )
+                        else:
+                            MAX_WB_CANCEL_DETAIL_PROBES = 3
+                            wb_detail_probes = 0
+                            ordered_recheck = sorted(
+                                wb_recheck_candidates,
+                                key=lambda it: 0 if it[3] else 1,
+                            )
+                            for (
+                                c_cid,
+                                c_masked,
+                                c_sym,
+                                c_is_cl,
+                                c_eff_q,
+                                c_has_exp,
+                                c_snap_fq,
+                                c_derived_rem,
+                                c_grp_key,
+                                c_wb_gid,
+                            ) in ordered_recheck:
+                                in_wb_cancel_grp = bool(
+                                    c_wb_gid
+                                    and c_wb_gid in wb_cancelled_oco_groups
+                                )
+                                if c_cid and c_cid in recheck_map:
+                                    ro_hit = recheck_map[c_cid]
+                                    ro_st = str(
+                                        ro_hit.get("status")
+                                        or ro_hit.get("order_status")
+                                        or self._extract_wb_single_leg_fields(
+                                            ro_hit
+                                        ).get("status")
+                                        or ""
+                                    ).strip().upper()
+                                    if ro_st in (
+                                        "CANCELED",
+                                        "CANCELLED",
+                                        "REJECTED",
+                                        "EXPIRED",
+                                        "FAILED",
+                                        "FILLED",
+                                    ):
+                                        _wb_record_terminal_recheck(
+                                            c_cid,
+                                            c_masked,
+                                            c_sym,
+                                            c_is_cl,
+                                            c_eff_q,
+                                            c_has_exp,
+                                            c_snap_fq,
+                                            c_wb_gid,
+                                            ro_st,
+                                            _wb_extract_detail_fq(ro_hit),
+                                            via_cascade_hint=in_wb_cancel_grp,
+                                            c_derived_rem=c_derived_rem,
+                                        )
+                                    elif _is_webull_pending_cancel(
+                                        order_dict=ro_hit
+                                    ):
+                                        self._last_pending_cancel_cids.add(
+                                            c_cid
+                                        )
+                                        if c_sym:
+                                            self.last_pending_cancel_syms.add(
+                                                c_sym
+                                            )
+                                        if c_is_cl and c_sym and c_eff_q > 1e-6:
+                                            g_p = pending_cancel_groups.setdefault(
+                                                c_sym, {}
+                                            )
+                                            g_p[c_grp_key] = max(
+                                                g_p.get(c_grp_key, 0.0),
+                                                c_eff_q,
+                                            )
+                                        log_event(
+                                            "WARN",
+                                            f"Webull order {c_masked} is in PENDING_CANCEL state at broker — "
+                                            f"tracking pending-cancel shares without treating as active exit coverage.",
+                                        )
+                                    else:
+                                        log_event(
+                                            "WARN",
+                                            f"Webull order {c_masked} remains open ({ro_st or 'ACTIVE'}) after cancel — marking cancel failed!",
+                                        )
+                                        if c_sym:
+                                            self.last_cancel_failed_syms.add(
+                                                c_sym
+                                            )
+                                        if c_is_cl and c_sym and c_eff_q > 1e-6:
+                                            g_cf = failed_close_groups.setdefault(
+                                                c_sym, {}
+                                            )
+                                            g_cf[c_grp_key] = max(
+                                                g_cf.get(c_grp_key, 0.0),
+                                                c_eff_q,
+                                            )
+                                elif c_cid:
+                                    detail_resolved = False
+                                    has_v3_det = hasattr(
+                                        self.trade_client, "order_v3"
+                                    ) and hasattr(
+                                        self.trade_client.order_v3,
+                                        "get_order_detail",
+                                    )
+                                    has_v1_det = hasattr(
+                                        self.trade_client, "order"
+                                    ) and hasattr(
+                                        self.trade_client.order,
+                                        "query_order_detail",
+                                    )
+                                    if (
+                                        wb_detail_probes
+                                        < MAX_WB_CANCEL_DETAIL_PROBES
+                                        and (has_v3_det or has_v1_det)
+                                    ):
+                                        wb_detail_probes += 1
+                                        d_obj = None
+                                        try:
+                                            d_res = None
+                                            for _d_try in range(2):
+                                                d_res = None
+                                                d_exc = None
+                                                try:
+                                                    self._last_ord_call_ts = (
+                                                        time.time()
+                                                    )
+                                                    try:
+                                                        if has_v3_det:
+                                                            d_res = self.trade_client.order_v3.get_order_detail(
+                                                                self.account_id,
+                                                                c_cid,
+                                                            )
+                                                        else:
+                                                            d_res = self.trade_client.order.query_order_detail(
+                                                                self.account_id,
+                                                                c_cid,
+                                                            )
+                                                    finally:
+                                                        self._last_ord_call_ts = (
+                                                            time.time()
+                                                        )
+                                                except Exception as _de:
+                                                    d_exc = _de
+                                                d_st_code = (
+                                                    getattr(
+                                                        d_res,
+                                                        "status_code",
+                                                        None,
+                                                    )
+                                                    if d_res is not None
+                                                    else None
+                                                )
+                                                if (
+                                                    d_exc is None
+                                                    and d_st_code == 200
+                                                ):
+                                                    break
+                                                if (
+                                                    _d_try == 0
+                                                    and wb_401_retry_budget > 0
+                                                    and _is_wb_401(
+                                                        code_v=d_st_code,
+                                                        exc_v=d_exc,
+                                                    )
+                                                ):
+                                                    wb_401_retry_budget = 0
+                                                    log_event(
+                                                        "WARN",
+                                                        f"Webull get_order_detail ({c_masked}) HTTP 401 — retrying once after 0.15s.",
+                                                    )
+                                                    _touch_data_loop_heartbeat()
+                                                    time.sleep(0.15)
+                                                    _touch_data_loop_heartbeat()
+                                                    continue
+                                                break
+                                            if (
+                                                d_res is not None
+                                                and getattr(
+                                                    d_res, "status_code", None
+                                                )
+                                                == 200
+                                            ):
+                                                d_json = d_res.json()
+                                                (
+                                                    d_dto_err,
+                                                    d_dto_code,
+                                                    d_dto_msg,
+                                                ) = _extract_webull_business_error(
+                                                    d_json
+                                                )
+                                                cand = (
+                                                    d_json.get("data", d_json)
+                                                    if isinstance(d_json, dict)
+                                                    else None
+                                                )
+                                                if d_dto_err or not isinstance(
+                                                    cand, dict
+                                                ):
+                                                    _record_webull_diag_event(
+                                                        stage="order_detail",
+                                                        http_status=200,
+                                                        error_code=d_dto_code
+                                                        or "EMPTY_NULL_DATA",
+                                                        reason="dto_error",
+                                                    )
+                                                else:
+                                                    d_obj = cand
+                                        except Exception:
+                                            d_obj = None
+                                        if isinstance(d_obj, dict):
+                                            d_sub = d_obj
+                                            det_items = (
+                                                self._iter_wb_detail_orders(
+                                                    d_obj
+                                                )
+                                                if hasattr(
+                                                    self,
+                                                    "_iter_wb_detail_orders",
+                                                )
+                                                else [d_obj]
+                                            )
+                                            if det_items:
+                                                matched_sub = None
+                                                for _sub_it in det_items:
+                                                    if not isinstance(
+                                                        _sub_it, dict
+                                                    ):
+                                                        continue
+                                                    _sub_cid = str(
+                                                        _sub_it.get(
+                                                            "client_order_id"
+                                                        )
+                                                        or _sub_it.get(
+                                                            "order_id"
+                                                        )
+                                                        or ""
+                                                    ).strip()
+                                                    if (
+                                                        _sub_cid
+                                                        and _sub_cid == c_cid
+                                                    ):
+                                                        matched_sub = _sub_it
+                                                        break
+                                                if matched_sub is not None:
+                                                    d_sub = matched_sub
+                                                elif len(det_items) == 1 and isinstance(
+                                                    det_items[0], dict
+                                                ):
+                                                    d_sub = det_items[0]
+                                            d_st = str(
+                                                d_sub.get("status")
+                                                or d_sub.get("order_status")
+                                                or self._extract_wb_single_leg_fields(
+                                                    d_sub
+                                                ).get("status")
+                                                or ""
+                                            ).strip().upper()
+                                            if d_st in (
+                                                "CANCELED",
+                                                "CANCELLED",
+                                                "REJECTED",
+                                                "EXPIRED",
+                                                "FAILED",
+                                                "FILLED",
+                                            ):
+                                                _wb_record_terminal_recheck(
+                                                    c_cid,
+                                                    c_masked,
+                                                    c_sym,
+                                                    c_is_cl,
+                                                    c_eff_q,
+                                                    c_has_exp,
+                                                    c_snap_fq,
+                                                    c_wb_gid,
+                                                    d_st,
+                                                    _wb_extract_detail_fq(
+                                                        d_sub
+                                                    ),
+                                                    via_cascade_hint=in_wb_cancel_grp,
+                                                    c_derived_rem=c_derived_rem,
+                                                )
+                                                detail_resolved = True
+                                            elif _is_webull_pending_cancel(
+                                                order_dict=d_sub
+                                            ):
+                                                self._last_pending_cancel_cids.add(
+                                                    c_cid
+                                                )
+                                                if c_sym:
+                                                    self.last_pending_cancel_syms.add(
+                                                        c_sym
+                                                    )
+                                                if (
+                                                    c_is_cl
+                                                    and c_sym
+                                                    and c_eff_q > 1e-6
+                                                ):
+                                                    g_p = pending_cancel_groups.setdefault(
+                                                        c_sym, {}
+                                                    )
+                                                    g_p[c_grp_key] = max(
+                                                        g_p.get(c_grp_key, 0.0),
+                                                        c_eff_q,
+                                                    )
+                                                log_event(
+                                                    "WARN",
+                                                    f"Webull order {c_masked} detail reports PENDING_CANCEL — "
+                                                    f"tracking pending-cancel shares without treating as active exit coverage.",
+                                                )
+                                                detail_resolved = True
+                                            elif d_st:
+                                                log_event(
+                                                    "WARN",
+                                                    f"Webull order {c_masked} detail reports active status ({d_st}) — marking cancel failed!",
+                                                )
+                                                if c_sym:
+                                                    self.last_cancel_failed_syms.add(
+                                                        c_sym
+                                                    )
+                                                if (
+                                                    c_is_cl
+                                                    and c_sym
+                                                    and c_eff_q > 1e-6
+                                                ):
+                                                    g_cf = failed_close_groups.setdefault(
+                                                        c_sym, {}
+                                                    )
+                                                    g_cf[c_grp_key] = max(
+                                                        g_cf.get(
+                                                            c_grp_key, 0.0
+                                                        ),
+                                                        c_eff_q,
+                                                    )
+                                                detail_resolved = True
+                                    if not detail_resolved:
+                                        cancelled_any = True
+                                        self.last_race_filled_any = True
+                                        if c_is_cl and c_sym:
+                                            if c_eff_q > 1e-6:
+                                                self.last_race_filled_close_qty[
+                                                    c_sym
+                                                ] = (
+                                                    self.last_race_filled_close_qty.get(
+                                                        c_sym, 0.0
+                                                    )
+                                                    + c_eff_q
+                                                )
+                                                self.last_race_filled_order_deltas[
+                                                    f"WB:{c_cid}"
+                                                ] = (c_sym, c_eff_q)
+                                        else:
+                                            self._fast_flatten_resweep_pending = True
+                                        log_event(
+                                            "FLATTEN",
+                                            f"Webull order {c_masked} confirmed absent from open orders after OCO sibling cancel "
+                                            f"(detail unverified; conservatively guarding against race fill)."
+                                            if in_wb_cancel_grp
+                                            else f"Webull order {c_masked} confirmed absent from open orders after non-2xx cancel "
+                                            f"(detail unverified; conservatively guarding against race fill).",
+                                        )
+                                else:
+                                    if c_sym:
+                                        self.last_cancel_failed_syms.add(c_sym)
+                                    if c_is_cl and c_sym and c_eff_q > 1e-6:
+                                        g_cf = failed_close_groups.setdefault(
+                                            c_sym, {}
+                                        )
+                                        g_cf[c_grp_key] = max(
+                                            g_cf.get(c_grp_key, 0.0), c_eff_q
+                                        )
+
+                    if verified_200_closing and isinstance(recheck_open, list):
+                        for (
+                            v_cid,
+                            v_masked,
+                            v_sym,
+                            v_eff_q,
+                            v_has_exp,
+                            v_snap_fq,
+                            v_derived_rem,
+                            v_grp,
+                            v_wb_gid,
+                        ) in verified_200_closing:
+                            ro_hit = recheck_map.get(v_cid)
+                            if ro_hit is None:
+                                continue
+                            ro_st = str(
+                                ro_hit.get("status")
+                                or ro_hit.get("order_status")
+                                or self._extract_wb_single_leg_fields(
+                                    ro_hit
+                                ).get("status")
+                                or ""
+                            ).strip().upper()
+                            if ro_st in (
+                                "FILLED",
+                                "CANCELED",
+                                "CANCELLED",
+                                "REJECTED",
+                                "EXPIRED",
+                                "FAILED",
+                            ):
+                                ro_fq = _wb_extract_detail_fq(ro_hit)
+                                v_delta = _wb_compute_race_delta(
+                                    ro_st,
+                                    ro_fq,
+                                    v_eff_q,
+                                    v_has_exp,
+                                    v_snap_fq,
+                                    c_derived_rem=v_derived_rem,
+                                )
+                                if ro_st == "FILLED" or v_delta > 1e-6:
+                                    _wb_record_terminal_recheck(
+                                        v_cid,
+                                        v_masked,
+                                        v_sym,
+                                        True,
+                                        v_eff_q,
+                                        v_has_exp,
+                                        v_snap_fq,
+                                        v_wb_gid,
+                                        ro_st,
+                                        ro_fq,
+                                        c_derived_rem=v_derived_rem,
+                                    )
+                                continue
+                            self._last_pending_cancel_cids.add(v_cid)
+                            self.last_pending_cancel_syms.add(v_sym)
+                            if v_eff_q > 1e-6:
                                 g_vp = pending_cancel_groups.setdefault(
                                     v_sym, {}
                                 )
                                 g_vp[v_grp] = max(
                                     g_vp.get(v_grp, 0.0), v_eff_q
                                 )
-                                log_event(
-                                    "WARN",
-                                    f"Webull closing order {v_masked} ({v_sym}) returned HTTP 200 on cancel but remains pending cancel at exchange.",
-                                )
+                            log_event(
+                                "WARN",
+                                f"Webull closing order {v_masked} ({v_sym}) returned HTTP 200 on cancel but remains pending cancel at exchange.",
+                            )
                 elif not preserved_any and not attempted_any:
                     log_event("FLATTEN", "No working Webull orders to cancel.")
                 for s_f, gm_f in failed_close_groups.items():
@@ -32262,6 +33362,8 @@ class WebullAdapter:
                     for s_p, gm_p in pending_cancel_groups.items()
                     if sum(gm_p.values()) > 0
                 }
+                if self.last_race_filled_any:
+                    _evict_race_fill_position_cache(self)
                 return cancelled_any
         except Exception as e:
             self.last_cancel_sweep_incomplete = True
@@ -39017,6 +40119,10 @@ class DemoBrokerAdapter:
         self.last_cancel_failed_syms = set()
         self.last_pending_cancel_syms = set()
         self.last_pending_cancel_qty = {}
+        self._last_pending_cancel_cids = set()
+        self.last_race_filled_close_qty = {}
+        self.last_race_filled_order_deltas = {}
+        self.last_race_filled_any = False
         self.last_coverage_lookup_failed = False
         self._last_cov_saw_dead_pend = False
         self.last_positions_fetch_ok = True
@@ -39345,6 +40451,10 @@ class DemoBrokerAdapter:
             self.last_cancel_failed_syms = set()
             self.last_pending_cancel_syms = set()
             self.last_pending_cancel_qty = {}
+            self._last_pending_cancel_cids = set()
+            self.last_race_filled_close_qty = {}
+            self.last_race_filled_order_deltas = {}
+            self.last_race_filled_any = False
             self.last_cancel_sweep_incomplete = False
             preserve_map = preserve_market_close_map or {}
             kept = []
@@ -48516,8 +49626,65 @@ def flatten_equities(
             confirmed_closed_eq = set()
             ever_seen_opt = set()
             confirmed_closed_opt = set()
+            active_race_fill_ref_abs_map = {}
+            acc_race_filled_by_oid = {}
             _is_demo_ad = isinstance(adapter, DemoBrokerAdapter)
             _triple_sleep_s = 0.03 if _is_demo_ad else 0.4
+
+            def _absorb_adapter_race_fills():
+                raw_deltas = getattr(
+                    adapter, "last_race_filled_order_deltas", None
+                )
+                has_deltas = isinstance(raw_deltas, dict) and bool(raw_deltas)
+                if has_deltas:
+                    for _oid_k, _val in raw_deltas.items():
+                        if not isinstance(_val, (tuple, list)) or len(_val) < 2:
+                            continue
+                        _rsym = str(_val[0] or "").strip()
+                        try:
+                            _rq = float(_val[1] or 0.0)
+                        except Exception:
+                            _rq = 0.0
+                        if not _rsym or not math.isfinite(_rq) or _rq <= 1e-6:
+                            continue
+                        _prev = acc_race_filled_by_oid.get(_oid_k)
+                        _prev_q = (
+                            float(_prev[1])
+                            if (_prev and _prev[0] == _rsym)
+                            else 0.0
+                        )
+                        acc_race_filled_by_oid[_oid_k] = (
+                            _rsym,
+                            max(_prev_q, _rq),
+                        )
+                else:
+                    raw_sym_q = getattr(
+                        adapter, "last_race_filled_close_qty", None
+                    )
+                    if isinstance(raw_sym_q, dict) and raw_sym_q:
+                        for _rsym_raw, _rq_raw in raw_sym_q.items():
+                            _rsym = str(_rsym_raw or "").strip()
+                            try:
+                                _rq = float(_rq_raw or 0.0)
+                            except Exception:
+                                _rq = 0.0
+                            if (
+                                not _rsym
+                                or not math.isfinite(_rq)
+                                or _rq <= 1e-6
+                            ):
+                                continue
+                            _fb_k = f"SYM:{_rsym}"
+                            _prev = acc_race_filled_by_oid.get(_fb_k)
+                            _prev_q = float(_prev[1]) if _prev else 0.0
+                            acc_race_filled_by_oid[_fb_k] = (
+                                _rsym,
+                                max(_prev_q, _rq),
+                            )
+                if acc_race_filled_by_oid or bool(
+                    getattr(adapter, "last_race_filled_any", False)
+                ):
+                    _evict_race_fill_position_cache(adapter)
 
             def _note_live_flatten_seen(pos_list, is_opt=False):
                 if not pos_list:
@@ -48872,6 +50039,56 @@ def flatten_equities(
                                 f"— submitting uncovered remainder ({rem_signed_q:+g}).",
                             )
                             cand_item = (sym, rem_signed_q) + tuple(item[2:])
+                    race_fill_q = sum(
+                        float(_rq)
+                        for _rsym, _rq in acc_race_filled_by_oid.values()
+                        if _rsym == sym
+                    )
+                    if race_fill_q > 1e-6:
+                        ref_pre_q = max(
+                            abs_q,
+                            float(
+                                active_race_fill_ref_abs_map.get(sym, init_q)
+                                or 0.0
+                            ),
+                        )
+                        already_deducted_rf = max(0.0, ref_pre_q - abs_q)
+                        unreflected_rf = max(
+                            0.0, race_fill_q - already_deducted_rf
+                        )
+                        if unreflected_rf > 1e-6:
+                            try:
+                                adapter._fast_flatten_resweep_pending = True
+                            except Exception:
+                                pass
+                            _evict_race_fill_position_cache(adapter)
+                            cand_abs = abs(float(cand_item[1]))
+                            rem_after_rf = max(0.0, cand_abs - unreflected_rf)
+                            if rem_after_rf <= 1e-6:
+                                if is_opt_flag and qty < 0:
+                                    _mark_held_short_opt(sym, item_meta)
+                                log_event(
+                                    "FLATTEN",
+                                    f"Holding duplicate exit on {sym} ({qty:+g}) — "
+                                    f"{race_fill_q:g} share(s) just FILLED during cancel race and may not yet reflect "
+                                    f"in position snapshot; verifying on fast re-sweep.",
+                                )
+                                continue
+                            if rem_after_rf < (cand_abs - 1e-6):
+                                if is_opt_flag and qty < 0:
+                                    _mark_held_short_opt(sym, item_meta)
+                                rf_signed = (
+                                    rem_after_rf if qty > 0 else -rem_after_rf
+                                )
+                                if float(rf_signed).is_integer():
+                                    rf_signed = int(round(rf_signed))
+                                log_event(
+                                    "FLATTEN",
+                                    f"Partial cancel-race fill on {sym} (open={abs_q:g}, race_filled={race_fill_q:g}, "
+                                    f"unreflected={unreflected_rf:g}) — submitting remaining {rf_signed:+g} immediately "
+                                    f"and verifying on fast re-sweep.",
+                                )
+                                cand_item = (sym, rf_signed) + tuple(item[2:])
                     blocked_q = float(pend_cancel_qty_map.get(sym, 0.0) or 0.0)
                     if blocked_q > 1e-6:
                         cand_abs = abs(float(cand_item[1]))
@@ -49077,12 +50294,22 @@ def flatten_equities(
                         initial_abs_opt.setdefault(item[0], abs(float(item[1])))
 
                 _t_cn0 = time.monotonic()
+                active_race_fill_ref_abs_map.clear()
+                if not used_extended_cache:
+                    active_race_fill_ref_abs_map.update(
+                        {
+                            k: abs(float(v))
+                            for k, v in init_preserve_map.items()
+                        }
+                    )
+                acc_race_filled_by_oid.clear()
                 cancelled_any = bool(
                     adapter.cancel_all_working_orders(
                         preserve_market_close_map=init_preserve_map,
                         cancel_options=include_options,
                     )
                 )
+                _absorb_adapter_race_fills()
                 cancel_ms = (time.monotonic() - _t_cn0) * 1000.0
                 _notify_status(
                     "✓  1. Working Orders: Open working orders canceled & cleared",
@@ -49096,6 +50323,8 @@ def flatten_equities(
                     getattr(adapter, "last_pending_cancel_syms", None)
                     or getattr(adapter, "last_cancel_failed_syms", None)
                     or getattr(adapter, "last_preserved_close_qty", None)
+                    or acc_race_filled_by_oid
+                    or bool(getattr(adapter, "last_race_filled_any", False))
                 )
                 need_live_post_cancel_refetch = bool(
                     used_extended_cache
@@ -49253,6 +50482,55 @@ def flatten_equities(
                             f"Stale preserved close order(s) detected after live refetch "
                             f"[{stale_desc}] — running targeted cancel re-sweep with live positions!",
                         )
+                        _prior_rf_by_sym = {}
+                        for _rk_rf, (_rs_rf, _rq_rf) in list(
+                            acc_race_filled_by_oid.items()
+                        ):
+                            _prior_rf_by_sym.setdefault(_rs_rf, []).append(
+                                (_rk_rf, float(_rq_rf))
+                            )
+                        for _lm_s, _lm_v in live_map.items():
+                            _lm_abs = abs(float(_lm_v))
+                            if _lm_s not in _prior_rf_by_sym:
+                                active_race_fill_ref_abs_map[_lm_s] = _lm_abs
+                            else:
+                                _prior_ref = max(
+                                    _lm_abs,
+                                    float(
+                                        active_race_fill_ref_abs_map.get(
+                                            _lm_s, _lm_abs
+                                        )
+                                        or 0.0
+                                    ),
+                                )
+                                _deducted_pre = max(0.0, _prior_ref - _lm_abs)
+                                if _deducted_pre > 1e-6:
+                                    _rem_to_deduct = _deducted_pre
+                                    for _rk_rf, _rq_rf in _prior_rf_by_sym[
+                                        _lm_s
+                                    ]:
+                                        if _rem_to_deduct <= 1e-6:
+                                            break
+                                        _take = min(_rq_rf, _rem_to_deduct)
+                                        _new_rq = max(0.0, _rq_rf - _take)
+                                        _rem_to_deduct = max(
+                                            0.0, _rem_to_deduct - _take
+                                        )
+                                        if _new_rq <= 1e-6:
+                                            acc_race_filled_by_oid.pop(
+                                                _rk_rf, None
+                                            )
+                                        else:
+                                            acc_race_filled_by_oid[_rk_rf] = (
+                                                _lm_s,
+                                                _new_rq,
+                                            )
+                                active_race_fill_ref_abs_map[_lm_s] = _lm_abs
+                        for _rs_rf in list(_prior_rf_by_sym.keys()):
+                            if _rs_rf not in live_map:
+                                for _rk_rf, _ in _prior_rf_by_sym[_rs_rf]:
+                                    acc_race_filled_by_oid.pop(_rk_rf, None)
+                                active_race_fill_ref_abs_map[_rs_rf] = 0.0
                         def _run_resweep_once():
                             rc_any = bool(
                                 adapter.cancel_all_working_orders(
@@ -49260,6 +50538,7 @@ def flatten_equities(
                                     cancel_options=include_options,
                                 )
                             )
+                            _absorb_adapter_race_fills()
                             return (
                                 rc_any,
                                 set(
@@ -49397,6 +50676,7 @@ def flatten_equities(
                             or bool(new_pend_syms & stale_sym_set)
                             or bool(new_fail_syms & stale_sym_set)
                             or new_sweep_inc
+                            or bool(getattr(adapter, "last_race_filled_any", False))
                             or any(
                                 abs(_lq) > 1e-6
                                 for _, _, _, _lq in stale_pres_syms
@@ -49817,6 +51097,8 @@ def flatten_equities(
                 prev_verify_query_none = False
                 last_data_loop_heartbeat = time.time()
                 polls += 1
+                if fast_resweep_now or acc_race_filled_by_oid:
+                    _evict_race_fill_position_cache(adapter)
                 rem_pos = _clean_pos(
                     _call_adapter_open_eq(
                         adapter, allow_stale_cache=False, pace_for_verify=True
@@ -49959,10 +51241,16 @@ def flatten_equities(
                         strag_map = {x[0]: x[1] for x in (rem_confirm or [])}
                         for x in (opt_confirm or []):
                             strag_map[x[0]] = x[1]
+                        acc_race_filled_by_oid.clear()
+                        active_race_fill_ref_abs_map.clear()
+                        active_race_fill_ref_abs_map.update(
+                            {k: abs(float(v)) for k, v in strag_map.items()}
+                        )
                         adapter.cancel_all_working_orders(
                             preserve_market_close_map=strag_map,
                             cancel_options=include_options,
                         )
+                        _absorb_adapter_race_fills()
                         _sync_intra_flatten_preserved_working()
                         to_s_eq = _filter_uncovered_positions(
                             rem_confirm, submitted_close_eq, is_opt_flag=False
@@ -50049,10 +51337,19 @@ def flatten_equities(
                     curr_preserve_map = {x[0]: x[1] for x in (rem_pos or [])}
                     for x in (rem_opt or []):
                         curr_preserve_map[x[0]] = x[1]
+                    acc_race_filled_by_oid.clear()
+                    active_race_fill_ref_abs_map.clear()
+                    active_race_fill_ref_abs_map.update(
+                        {
+                            k: abs(float(v))
+                            for k, v in curr_preserve_map.items()
+                        }
+                    )
                     adapter.cancel_all_working_orders(
                         preserve_market_close_map=curr_preserve_map,
                         cancel_options=include_options,
                     )
+                    _absorb_adapter_race_fills()
                     _sync_intra_flatten_preserved_working()
                     rem_pos = _clean_pos(
                         _call_adapter_open_eq(
@@ -53369,6 +54666,10 @@ def trigger_open_loss_cooldown(
     )
     if _is_breach_epoch_superseded(adapter, eff_epoch):
         return
+    ao_open, _, _, _, _, _ = apply_commit_week_action_clamps(config)
+    cd_on = bool(config.get("enable_open_cooldown", False))
+    if not ao_open and not cd_on:
+        return
     cancel_active_verbal_warning_audio()
     _close_active_settings_window_on_breach(ui_button)
     _promote_hud_for_urgent_alert(restore_if_minimized=True)
@@ -53377,7 +54678,6 @@ def trigger_open_loss_cooldown(
         discipline_updates={"open_stop_triggered_count": 1},
         flush_disk=True,
     )
-    ao_open, _, _, _, _, _ = apply_commit_week_action_clamps(config)
     if ao_open:
         trigger_alarm(reason, ui_button, context_str, force_repeat=True)
         log_event(
@@ -53385,10 +54685,6 @@ def trigger_open_loss_cooldown(
             f"Closed single-trade Open PnL Stop reached ({reason}), but Alarms Only Mode is ON "
             f"(Observation Mode — Siren Only).",
         )
-        return
-
-    cd_on = bool(config.get("enable_open_cooldown", False))
-    if not cd_on:
         return
     if _launch_grace_syms:
         if any(
@@ -63475,13 +64771,57 @@ def _apply_rulebook_boundary_lock_state(
         )
         return was_locked
 
+    try:
+        _has_valid_start_eq = (
+            start_equity is not None and math.isfinite(float(start_equity))
+        )
+    except Exception:
+        _has_valid_start_eq = False
+
+    try:
+        _has_valid_eq_floor = (
+            new_rb_floor is not None
+            and current_eq is not None
+            and math.isfinite(float(new_rb_floor))
+            and math.isfinite(float(current_eq))
+        )
+    except Exception:
+        _has_valid_eq_floor = False
+
+    if was_locked and not _has_valid_eq_floor:
+        is_locked_down = True
+        if not done_for_today:
+            log_event(
+                "GUARDRAIL",
+                f"{boundary_label or 'Rulebook Transition'}: Missing floor/equity snapshot "
+                f"during boundary check — preserving Daily Stop lockout.",
+            )
+        return True
+
     if (
         was_locked
-        and new_rb_floor is not None
-        and current_eq is not None
+        and _has_valid_eq_floor
         and float(current_eq) <= float(new_rb_floor)
     ):
         is_locked_down = True
+        if not done_for_today:
+            if _has_valid_start_eq:
+                _rb_net_pnl = round(
+                    float(current_eq) - float(start_equity), 2
+                )
+                _rb_stop_pnl = round(
+                    float(new_rb_floor) - float(start_equity), 2
+                )
+                log_event(
+                    "GUARDRAIL",
+                    f"{boundary_label or 'Rulebook Transition'}: Daily Stop remains latched under incoming rulebook "
+                    f"(Net PnL {format_dollar(_rb_net_pnl)} vs Stop {format_dollar(_rb_stop_pnl)}).",
+                )
+            else:
+                log_event(
+                    "GUARDRAIL",
+                    f"{boundary_label or 'Rulebook Transition'}: Daily Stop remains latched under incoming rulebook.",
+                )
         return True
 
     is_locked_down = False
@@ -63493,6 +64833,22 @@ def _apply_rulebook_boundary_lock_state(
     _lock_from_presync_save = False
     daily_breach_settings_prompted = False
     _clear_daily_breach_alarm_latches()
+    if was_locked and not done_for_today:
+        if _has_valid_start_eq and _has_valid_eq_floor:
+            _rb_stop_pnl = round(float(new_rb_floor) - float(start_equity), 2)
+            _rb_net_pnl = round(float(current_eq) - float(start_equity), 2)
+            _rb_buf = round(float(current_eq) - float(new_rb_floor), 2)
+            log_event(
+                "SESSION",
+                f"{boundary_label or 'Rulebook Transition'}: Prior rulebook Daily Stop cleared under wider incoming floor "
+                f"{format_dollar(_rb_stop_pnl)} (Net PnL {format_dollar(_rb_net_pnl)}, "
+                f"{format_dollar(_rb_buf)} buffer to stop).",
+            )
+        else:
+            log_event(
+                "SESSION",
+                f"{boundary_label or 'Rulebook Transition'}: Prior rulebook Daily Stop cleared under wider incoming floor.",
+            )
     return False
 
 
@@ -83464,12 +84820,17 @@ def show_preflight_window(
                             else ""
                         )
                     )
+                    _rb_notice_sfx = (
+                        " (or until a wider 9:30 AM / 4:00 PM rulebook floor takes over)"
+                        if bool(new_cfg.get("reset_at_925", True))
+                        else ""
+                    )
                     log_event(
                         "GUARDRAIL",
                         f"Daily Stop remains BREACHED after Settings save "
                         f"(Breach Net PnL {format_dollar(shown_net_chk)} vs "
                         f"Daily Stop {stop_rel_str} [{new_tier_short}]{presync_sfx}). "
-                        f"New positions will be force-flattened until Daily Stop is raised or Re-Zeroed."
+                        f"New positions will be force-flattened until Daily Stop is raised or Re-Zeroed{_rb_notice_sfx}."
                         if (
                             not new_cfg.get("alarms_only_mode", False)
                             and new_cfg.get("enable_auto_flatten", False)
