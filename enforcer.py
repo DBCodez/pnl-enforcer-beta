@@ -5,7 +5,7 @@ Not financial advice; no guarantee of loss prevention; not affiliated with Schwa
 See LICENSE.txt for full terms, limitation of liability, and indemnification.
 """
 
-APP_VERSION = "0.9.120"
+APP_VERSION = "0.9.121"
 
 import os
 import io
@@ -4410,6 +4410,7 @@ SPOTLIGHT_PF_EXEMPT_CONTROLS = {
     "cb_kill_wb": "pre_catalog",
     "cb_lock_os": "pre_catalog",
     "btn_reanchor_pill": "pre_catalog",
+    "cb_pm_fence": "declined",
     "cb_pm_lock": "pre_catalog",
     "cb_t": "pre_catalog",
     "btn_restore_def": "action",
@@ -5026,6 +5027,7 @@ DEFAULT_CONFIG = {
     "enable_pm_warn_1": True,
     "enable_pm_warn_2": True,
     "enable_pm_lock": True,
+    "enable_pm_breach_fence": False,
     "pm_warn_1": 500.0,
     "pm_warn_2": 1000.0,
     "pm_max_loss": 1500.0,
@@ -5106,6 +5108,7 @@ PROFILE_RULE_KEYS = (
     "enable_pm_warn_1",
     "enable_pm_warn_2",
     "enable_pm_lock",
+    "enable_pm_breach_fence",
     "pm_warn_1",
     "pm_warn_2",
     "pm_max_loss",
@@ -6274,6 +6277,10 @@ _last_logged_unanchored_cash_flow = 0.0
 has_reset_at_open = False
 has_reset_at_close = False
 is_locked_down = False
+pm_breach_fenced = False
+_pending_pm_fence_rth_handover = False
+_pm_fence_930_cancel_retries = 0
+_pm_fence_930_defer_logged = False
 active_breach_source = ""
 _active_breach_was_enforced = False
 last_breach_trigger_net_pnl = None
@@ -12509,6 +12516,9 @@ def build_flight_plan_summary(fp_state):
             hl_segments.append(
                 f"{_wk_lk_p}Weekly cap {_fp_fmt_signed(wk_stop_wtd_fp)}{_wk_m_s}"
             )
+    pm_fence_fp = bool(st_d.get("enable_pm_breach_fence", False))
+    if pm_fence_fp and (not st_ao) and (not st_done):
+        hl_segments.append("PM Fence → 9:30 AM")
     vw_sum_fp = get_verbal_warnings_effective_summary(st_d)
     if vw_sum_fp["effective_count"] > 0 and not st_done:
         if vw_sum_fp["audio_conflict"]:
@@ -12562,6 +12572,10 @@ def build_flight_plan_summary(fp_state):
     if flat_on and (not rth_live or (et_mins_v < 570)) and (not st_done):
         stop_detail += f" (outside 9:30–{close_short_today} ET, stocks close via marketable limit orders)"
     tt_lines.append(f"• Daily Stop | {stop_detail}")
+    if pm_fence_fp and (not st_ao) and (not st_done):
+        tt_lines.append(
+            "• PM Fence | PM Fence → 9:30 AM (Pre-Market breach auto-flattens stocks & locks Card 4 until RTH bell)"
+        )
     if wk_on_fp and not st_done:
         if wk_mode_fp == "trailing":
             wk_tt_s = (
@@ -12801,6 +12815,7 @@ def format_config_summary(cfg):
         f"QuitChk={quit_chk_str} | "
         f"EH_Max=-${cfg.get('pm_max_loss', 0):,.0f} | "
         f"EH_Lock={eh_lock_str} | "
+        f"PM_Fence={'ON' if cfg.get('enable_pm_breach_fence', False) else 'OFF'} | "
         f"T1_Max=-${cfg.get('t1_max_loss', 0):,.0f} | "
         f"T2={t2_str} | T3={t3_str} | T4={t4_str} | "
         f"OnTop={'ON' if cfg.get('hud_always_on_top', True) else 'OFF'} | "
@@ -14741,6 +14756,34 @@ def apply_commit_week_action_clamps(cfg=None, s_key=None, week_start=None):
     return ao, flat, ktos, kwb, los, dl_m
 
 
+def get_effective_daily_breach_actions(
+    cfg=None, s_key=None, *, window_tag=None, pm_fenced=None
+):
+    """Single source of truth for daily/pre-market breach enforcement actions.
+    Wraps `apply_commit_week_action_clamps()` and overlays `enable_pm_breach_fence`
+    (during `'PRE_MARKET'`) or an active `pm_breach_fenced` latch onto effective
+    equity auto-flatten (`flat_eff`), while preserving raw Card 2 `flat_card2_raw`
+    for strict Invariant #2 Options Auto-Flatten isolation.
+    Returns `(ao, flat_eff, ktos, kwb, los, dl_mins, flat_card2_raw)`."""
+    c = cfg if isinstance(cfg, dict) else config
+    ao, flat_card2_raw, ktos, kwb, los, dl_mins = (
+        apply_commit_week_action_clamps(c, s_key=s_key)
+    )
+    eff_fenced = bool(pm_breach_fenced if pm_fenced is None else pm_fenced)
+    fence_arms_flat = bool(
+        (not ao)
+        and (
+            eff_fenced
+            or (
+                window_tag == "PRE_MARKET"
+                and bool(c.get("enable_pm_breach_fence", False))
+            )
+        )
+    )
+    flat_eff = bool((not ao) and (flat_card2_raw or fence_arms_flat))
+    return ao, flat_eff, ktos, kwb, los, dl_mins, flat_card2_raw
+
+
 def get_prior_week_summary(s_key, today_str=None, cfg=None, *, overlay_days=None):
     """Walks `[week_start .. yesterday]` in `enforcer_daily_ledger.json` for `s_key`
     (summing `true_realized_pnl` per `A1`) and reconciles against the `weekly_guard`
@@ -16630,6 +16673,8 @@ def _get_baseline_revert_block_reason(
         return "Active session is already on today's original baseline."
     if force_reanchor:
         return "A Force Re-Anchor reset is currently queued."
+    if is_pm_breach_fence_active():
+        return "Pre-Market Breach Fence is active until 9:30 AM ET."
     if is_locked_down or cooldown_active or dry_run_lock_active or pending_halt_breach is not None:
         return "Blocked while an active breach, cooldown lock, or halt watch is active."
     if done_for_today:
@@ -16702,6 +16747,8 @@ def restore_account_session(
     global start_equity, max_equity, daily_max_equity, daily_min_equity
     global last_flat_equity, anchor_cash_flow, _last_logged_unanchored_cash_flow
     global has_reset_at_open, has_reset_at_close, is_locked_down, active_breach_source
+    global pm_breach_fenced, _pending_pm_fence_rth_handover
+    global _pm_fence_930_cancel_retries, _pm_fence_930_defer_logged
     global _active_breach_was_enforced, _done_red_was_enforced
     global last_breach_trigger_net_pnl, _breach_pin_rt_pending, _breach_pin_retired, _lock_from_presync_save
     global _presync_rearm_token, daily_breach_settings_prompted
@@ -16775,6 +16822,10 @@ def restore_account_session(
     _off_session_pending_boundary = None
     _cold_launch_ignored_qty_mutated = False
     active_breach_source = ""
+    pm_breach_fenced = False
+    _pending_pm_fence_rth_handover = False
+    _pm_fence_930_cancel_retries = 0
+    _pm_fence_930_defer_logged = False
     _active_breach_was_enforced = False
     _done_red_was_enforced = False
     _manual_reanchor_pending = False
@@ -17047,6 +17098,15 @@ def restore_account_session(
                 _breach_pin_rt_pending = False
                 _breach_pin_retired = False
                 _lock_from_presync_save = False
+            win_rest = _get_rulebook_window_tag()
+            raw_pm_f = bool(
+                is_locked_down
+                and not has_reset_at_open
+                and s_data.get("pm_breach_fenced", False)
+                and active_breach_source not in ("DONE_RESTORE", "WEEKLY_CARRYOVER")
+            )
+            pm_breach_fenced = bool(raw_pm_f and win_rest == "PRE_MARKET")
+            _pending_pm_fence_rth_handover = bool(raw_pm_f and win_rest == "RTH")
             done_for_today = bool(
                 s_data.get("done_for_today", False)
                 and s_data.get("done_for_today_date") == today_str
@@ -17192,6 +17252,8 @@ def restore_account_session(
                     lock_tags.append(
                         f"LockedDown({active_breach_source or 'LIVE'})"
                     )
+                if pm_breach_fenced:
+                    lock_tags.append("PMFenced")
                 if done_for_today:
                     lock_tags.append("DoneToday")
                 if committed_for_today:
@@ -17253,6 +17315,8 @@ def restore_account_session(
         has_reset_at_open = bool(config.get("saved_has_reset_at_open", False))
         has_reset_at_close = bool(config.get("saved_has_reset_at_close", False))
         is_locked_down = False
+        pm_breach_fenced = False
+        _pending_pm_fence_rth_handover = False
         _active_breach_was_enforced = False
         daily_breach_settings_prompted = False
         done_for_today = False
@@ -17322,6 +17386,8 @@ def restore_account_session(
     has_reset_at_open = False
     has_reset_at_close = False
     is_locked_down = False
+    pm_breach_fenced = False
+    _pending_pm_fence_rth_handover = False
     _active_breach_was_enforced = False
     daily_breach_settings_prompted = False
     done_for_today = False
@@ -17407,6 +17473,17 @@ def restore_account_session(
                 _breach_pin_rt_pending = False
                 _breach_pin_retired = False
                 _lock_from_presync_save = False
+            win_rest_st = _get_rulebook_window_tag()
+            raw_pm_f_st = bool(
+                is_locked_down
+                and not has_reset_at_open
+                and s_stub.get("pm_breach_fenced", False)
+                and active_breach_source not in ("DONE_RESTORE", "WEEKLY_CARRYOVER")
+            )
+            pm_breach_fenced = bool(raw_pm_f_st and win_rest_st == "PRE_MARKET")
+            _pending_pm_fence_rth_handover = bool(
+                raw_pm_f_st and win_rest_st == "RTH"
+            )
             committed_for_today = bool(
                 committed_for_today
                 or (
@@ -18206,6 +18283,7 @@ _GUARDRAIL_RESEED_SIG_KEYS = (
     "enable_pm_warn_2",
     "pm_warn_2",
     "enable_pm_lock",
+    "enable_pm_breach_fence",
     "pm_lock_trigger",
     "pm_trail_cushion",
     "t1_max_loss",
@@ -18329,6 +18407,11 @@ def save_session_state(
                     pass
             latch_fields = {
                 "is_locked_down": bool(is_locked_down),
+                "pm_breach_fenced": bool(
+                    (pm_breach_fenced or _pending_pm_fence_rth_handover)
+                    and is_locked_down
+                    and not has_reset_at_open
+                ),
                 "breach_date": today_str if is_locked_down else "",
                 "breach_source": (
                     (active_breach_source or "LIVE") if is_locked_down else ""
@@ -18536,6 +18619,11 @@ def save_session_state(
             "has_reset_at_open": has_reset_at_open,
             "has_reset_at_close": has_reset_at_close,
             "is_locked_down": bool(is_locked_down),
+            "pm_breach_fenced": bool(
+                (pm_breach_fenced or _pending_pm_fence_rth_handover)
+                and is_locked_down
+                and not has_reset_at_open
+            ),
             "breach_date": today_str if is_locked_down else "",
             "breach_source": (
                 (active_breach_source or "LIVE") if is_locked_down else ""
@@ -42354,16 +42442,25 @@ def _get_halt_breach_lockout_info(hb_dict=None):
 def _is_halt_breach_auto_flatten_armed(hb_dict=None):
     """Returns True when the active pending_halt_breach was triggered by (or
     upgraded to) a guardrail rule with automated equity flattening enabled."""
-    ao_eff, flat_eff, _, _, _, _ = apply_commit_week_action_clamps(config)
-    if ao_eff and not done_for_today:
-        return False
-    if done_for_today:
-        return True
     hb_d = (
         hb_dict
         if isinstance(hb_dict, dict)
         else (pending_halt_breach or {})
     )
+    hb_win = hb_d.get("window_tag") or _get_rulebook_window_tag()
+    pure_wk_hb = bool(
+        hb_d.get("is_weekly_breach", False)
+        and not hb_d.get("also_daily_breach", False)
+    )
+    ao_eff, flat_eff, _, _, _, _, _ = get_effective_daily_breach_actions(
+        config,
+        window_tag=(None if pure_wk_hb else hb_win),
+        pm_fenced=(False if pure_wk_hb else None),
+    )
+    if ao_eff and not done_for_today:
+        return False
+    if done_for_today:
+        return True
     if "auto_flatten_armed" in hb_d:
         return bool(hb_d.get("auto_flatten_armed"))
     b_type = str(hb_d.get("type") or "OPEN_PNL").upper()
@@ -42524,6 +42621,10 @@ def get_full_idle_button_text():
                 f"🚨 WEEKLY STOP BREACHED ({b_name}): NEW TRADES AUTO-FLATTENED — "
                 f"ADJUST WEEKLY LIMIT IN SETTINGS"
             )
+        if is_pm_breach_fence_active() and not is_demo_mode_active():
+            return _with_mute_idle_prefix(
+                f"🔒 PRE-MARKET FENCED ({b_name}): NEW TRADES AUTO-FLATTENED UNTIL 9:30 AM RTH"
+            )
         return _with_mute_idle_prefix(
             f"🚨 BREACH LOCKOUT ({b_name}): NEW TRADES AUTO-FLATTENED — "
             f"RAISE LIMITS OR RE-ZERO IN SETTINGS"
@@ -42602,6 +42703,11 @@ def get_full_idle_button_text():
             daily_parts.append(
                 f"WK(-${abs(float(config.get('weekly_max_loss', 3000.0))):,.0f})"
             )
+        if (
+            config.get("enable_pm_breach_fence", False)
+            and _get_rulebook_window_tag() == "PRE_MARKET"
+        ):
+            daily_parts.append("PM FENCE")
         if daily_parts:
             pills.append(" + ".join(daily_parts))
 
@@ -42677,6 +42783,10 @@ def get_medium_idle_button_text():
             return _with_mute_idle_prefix(
                 "🚨 WEEKLY BREACH: NEW TRADES AUTO-FLATTENED"
             )
+        if is_pm_breach_fence_active() and not is_demo_mode_active():
+            return _with_mute_idle_prefix(
+                "🔒 PRE-MARKET FENCED: NEW TRADES AUTO-FLATTENED UNTIL 9:30 AM RTH"
+            )
         return _with_mute_idle_prefix(
             "🚨 BREACH LOCKOUT: NEW TRADES AUTO-FLATTENED"
         )
@@ -42748,6 +42858,11 @@ def get_medium_idle_button_text():
             daily_parts.append(
                 f"WK(-${abs(float(config.get('weekly_max_loss', 3000.0))):,.0f})"
             )
+        if (
+            config.get("enable_pm_breach_fence", False)
+            and _get_rulebook_window_tag() == "PRE_MARKET"
+        ):
+            daily_parts.append("PM FENCE")
         if daily_parts:
             pills.extend(daily_parts)
 
@@ -42797,6 +42912,8 @@ def get_idle_button_text():
             g_lbl = ", ".join(list(_launch_grace_syms.keys())[:1])
             return _with_mute_idle_prefix(f"⚠️ EXEMPT ({g_lbl})", compact=True)
         if is_post_breach_force_flatten_active():
+            if is_pm_breach_fence_active() and not is_demo_mode_active():
+                return _with_mute_idle_prefix("🔒 PM FENCED → 9:30", compact=True)
             return _with_mute_idle_prefix("🚨 BREACH (AUTO-FLATTEN)", compact=True)
         if is_demo_mode_active():
             return _with_mute_idle_prefix("🧪 DEMO SIM", compact=True)
@@ -44371,6 +44488,14 @@ def _prompt_daily_breach_settings_on_unlock(
         in ("OFF_SESSION", "WEEKLY_CARRYOVER", "DONE_RESTORE")
         or _is_done_today_display_active()
     ):
+        return
+    if is_pm_breach_fence_active():
+        daily_breach_settings_prompted = True
+        log_event(
+            "GUARDRAIL",
+            "Pre-Market Breach Fence active until 9:30 AM ET — suppressing post-lockout "
+            "Raise Limits prompt and holding Breach Mode auto-flatten.",
+        )
         return
     if is_demo_mode_active():
         # In Demo Mode, keep the user on the live HUD + Demo Simulator Pad
@@ -52765,6 +52890,7 @@ def unlock_done_for_today(ui_button=None, parent_win=None, mute_btn=None, **_ign
     """Disarms the voluntary 'Done for Today' state if and only if
     'Commit Rulebook for Today' is NOT active."""
     global done_for_today, _done_red_was_enforced, pending_halt_breach, _pending_done_today_push
+    global is_locked_down, active_breach_source, _active_breach_was_enforced, pm_breach_fenced
     if ui_button is None and mute_btn is not None:
         ui_button = mute_btn
     if is_committed_for_today():
@@ -52791,6 +52917,19 @@ def unlock_done_for_today(ui_button=None, parent_win=None, mute_btn=None, **_ign
             _pending_done_today_push = None
     done_for_today = False
     _done_red_was_enforced = False
+    if (
+        pm_breach_fenced
+        and not has_reset_at_open
+        and _get_rulebook_window_tag() == "PRE_MARKET"
+    ):
+        is_locked_down = True
+        pm_breach_fenced = True
+        if str(active_breach_source or "").strip().upper() in ("", "DONE_RESTORE"):
+            active_breach_source = "LIVE"
+        _active_breach_was_enforced = bool(
+            _active_breach_was_enforced
+            or not bool(apply_commit_week_action_clamps(config)[0])
+        )
     if (
         isinstance(pending_halt_breach, dict)
         and pending_halt_breach.get("type") == "DONE_TODAY"
@@ -53300,6 +53439,7 @@ def _enter_halt_breach_watch(
     wtd_net_pnl=None,
     also_daily_breach=False,
     owed_intraday_cd=None,
+    window_tag=None,
 ):
     """Transitions an unflattened breach (e.g. a stock stuck in an LULD volatility
     halt with a working Market close order queued, or unflattened options) into
@@ -53308,6 +53448,7 @@ def _enter_halt_breach_watch(
     observes 0 open shares (unhalt fill or manual exit), it completes the
     deferred lockdown/cooldown automatically."""
     global pending_halt_breach, alarm_active, active_non_breach_halted_syms
+    global pm_breach_fenced
     cancel_active_verbal_warning_audio()
     active_non_breach_halted_syms.clear()
     watched = {}
@@ -53398,10 +53539,41 @@ def _enter_halt_breach_watch(
         if isinstance(pending_halt_breach, dict)
         else False
     )
+    prev_win_tag = (
+        pending_halt_breach.get("window_tag")
+        if isinstance(pending_halt_breach, dict)
+        else None
+    )
+    eff_hb_win = (
+        str(window_tag)
+        if window_tag in ("PRE_MARKET", "RTH", "AFTER_HOURS")
+        else (
+            str(prev_win_tag)
+            if prev_win_tag in ("PRE_MARKET", "RTH", "AFTER_HOURS")
+            else _get_rulebook_window_tag()
+        )
+    )
     eff_owed_cd = _merge_owed_intraday_cd(prev_owed_cd, owed_intraday_cd)
-    curr_af = _is_halt_breach_auto_flatten_armed({"type": breach_type})
-    auto_flatten_armed = bool(force_armed or prev_af or curr_af)
     eff_type = "DAILY" if (prev_type == "DAILY" or breach_type == "DAILY") else breach_type
+    eff_is_wk_hb = bool(is_weekly_breach or prev_wk_b)
+    eff_also_d_hb = bool(also_daily_breach or prev_also_d)
+    curr_af = _is_halt_breach_auto_flatten_armed(
+        {
+            "type": breach_type,
+            "window_tag": eff_hb_win,
+            "is_weekly_breach": eff_is_wk_hb,
+            "also_daily_breach": eff_also_d_hb,
+        }
+    )
+    auto_flatten_armed = bool(force_armed or prev_af or curr_af)
+    if (
+        eff_type == "DAILY"
+        and eff_hb_win == "PRE_MARKET"
+        and bool(config.get("enable_pm_breach_fence", False))
+        and not bool(apply_commit_week_action_clamps(config)[0])
+        and (not eff_is_wk_hb or eff_also_d_hb)
+    ):
+        pm_breach_fenced = True
     eff_manual_opt = bool(manual_options_only and eff_type != "DAILY")
     eff_reason = (
         pending_halt_breach.get("reason", reason)
@@ -53439,6 +53611,7 @@ def _enter_halt_breach_watch(
     now_hb_init = time.time()
     pending_halt_breach = {
         "type": eff_type,
+        "window_tag": eff_hb_win,
         "reason": eff_reason,
         "context_str": eff_ctx,
         "has_options": bool(has_options),
@@ -53584,6 +53757,7 @@ def _handle_pending_halt_breach(
     - Once `is_flat` is confirmed True otherwise, executes the full deferred lockout.
     """
     global pending_halt_breach, alarm_active, last_alarm_reason
+    global pm_breach_fenced
     if pending_halt_breach is None:
         return False
     eff_adapter = adapter if adapter is not None else active_adapter
@@ -53682,8 +53856,18 @@ def _handle_pending_halt_breach(
             return True
         if hb_type == "DAILY":
             _purge_manual_options_deferred_alarms()
-            ao_hb, flat_hb, ktos_hb, kwb_hb, los_hb, _ = (
-                apply_commit_week_action_clamps(config, s_key=s_key_hb)
+            hb_win_flat = hb.get("window_tag") or _get_rulebook_window_tag()
+            pure_wk_flat_hb = bool(
+                hb.get("is_weekly_breach", False)
+                and not hb.get("also_daily_breach", False)
+            )
+            ao_hb, flat_hb, ktos_hb, kwb_hb, los_hb, _, _ = (
+                get_effective_daily_breach_actions(
+                    config,
+                    s_key=s_key_hb,
+                    window_tag=(None if pure_wk_flat_hb else hb_win_flat),
+                    pm_fenced=(False if pure_wk_flat_hb else None),
+                )
             )
             daily_actions_armed = (not ao_hb) and bool(
                 flat_hb or ktos_hb or kwb_hb or los_hb
@@ -53741,6 +53925,7 @@ def _handle_pending_halt_breach(
                     wtd_net_pnl=hb.get("wtd_net_pnl"),
                     also_daily_breach=bool(hb.get("also_daily_breach", False)),
                     owed_intraday_cd=owed_cd_resolved,
+                    window_tag=hb_win_flat,
                 )
             else:
                 clr_detail_txt = (
@@ -53882,8 +54067,26 @@ def _handle_pending_halt_breach(
                 )
         return True
 
+    win_tag_hb_now = _get_rulebook_window_tag()
+    _ao_hb_o, _, _, _, _, _, _flat_card2_hb_o = get_effective_daily_breach_actions(
+        config, s_key=s_key_hb, window_tag=win_tag_hb_now
+    )
     opt_armed_now = bool(
         has_opt_flag
+        and (not _ao_hb_o)
+        and (
+            done_for_today
+            or _flat_card2_hb_o
+            or (
+                hb_type == "OPEN_PNL"
+                and bool(config.get("enable_open_flatten", False))
+            )
+            or (
+                hb_type == "CONSEC_LOSS"
+                and bool(config.get("enable_consec_loss_cooldown", False))
+            )
+            or hb_type in ("COOLDOWN_STRAGGLER", "SESSION_PACING")
+        )
         and is_options_flatten_armed(config)
         and is_market_hours()
     )
@@ -53893,12 +54096,6 @@ def _handle_pending_halt_breach(
         and not is_locked_down
         and current_eq <= active_floor_now
     ):
-        ao_up, flat_up, ktos_up, kwb_up, los_up, _ = (
-            apply_commit_week_action_clamps(config, s_key=s_key_hb)
-        )
-        daily_actions_armed_up = (not ao_up) and bool(
-            flat_up or ktos_up or kwb_up or los_up
-        )
         _, _, _, tier_short_u, _, _ = describe_active_floor(
             config, rth_now, s_key=s_key_hb
         )
@@ -53919,6 +54116,18 @@ def _handle_pending_halt_breach(
         )
         also_d_up = bool(
             d_only_fl is not None and current_eq <= float(d_only_fl) + 1e-9
+        )
+        pure_wk_up = bool(hb_wk_hit and not also_d_up)
+        ao_up, flat_up, ktos_up, kwb_up, los_up, _, _flat_card2_up = (
+            get_effective_daily_breach_actions(
+                config,
+                s_key=s_key_hb,
+                window_tag=(None if pure_wk_up else win_tag_hb_now),
+                pm_fenced=(False if pure_wk_up else None),
+            )
+        )
+        daily_actions_armed_up = (not ao_up) and bool(
+            flat_up or ktos_up or kwb_up or los_up
         )
         up_reason = (
             f"Breached {tier_short_u} "
@@ -53956,6 +54165,7 @@ def _handle_pending_halt_breach(
                     ),
                     also_daily_breach=also_d_up,
                     observation_only_expected=True,
+                    window_tag=win_tag_hb_now,
                 )
                 if pending_halt_breach is not hb:
                     return True
@@ -53975,6 +54185,7 @@ def _handle_pending_halt_breach(
                 )
             hb["type"] = "DAILY"
             hb_type = "DAILY"
+            hb["window_tag"] = win_tag_hb_now
             hb["manual_options_only"] = False
             hb["is_weekly_breach"] = bool(
                 hb.get("is_weekly_breach", False) or hb_wk_hit
@@ -53993,6 +54204,13 @@ def _handle_pending_halt_breach(
             hb["reason"] = up_reason
             hb_reason = hb["reason"]
             hb["context_str"] = wtd_ctx_up if hb_wk_hit else ctx
+            if (
+                win_tag_hb_now == "PRE_MARKET"
+                and not ao_up
+                and bool(config.get("enable_pm_breach_fence", False))
+                and (not hb_wk_hit or also_d_up)
+            ):
+                pm_breach_fenced = True
             if (not ao_up) and flat_up:
                 if not _is_halt_breach_auto_flatten_armed(hb):
                     newly_armed_auto_flatten = True
@@ -54063,11 +54281,23 @@ def _handle_pending_halt_breach(
                 if k_h not in _launch_grace_syms
             )
         )
+        d_only_fl_re = describe_active_floor(
+            config, rth_now, s_key=s_key_hb, include_weekly=False
+        )[0]
+        re_daily_hit = bool(
+            d_only_fl_re is not None and current_eq <= float(d_only_fl_re) + 1e-9
+        )
+        _ao_hb_re, _flat_hb_re, _, _, _, _, _ = get_effective_daily_breach_actions(
+            config,
+            s_key=s_key_hb,
+            window_tag=(win_tag_hb_now if re_daily_hit else None),
+            pm_fenced=(None if re_daily_hit else False),
+        )
         if (open_flat_on and not is_flat and eff_hb_open_pnl <= -open_max) or (
             not is_locked_down
             and current_eq <= active_floor_now
-            and not config.get("alarms_only_mode", False)
-            and config.get("enable_auto_flatten", False)
+            and not _ao_hb_re
+            and _flat_hb_re
         ):
             hb["auto_flatten_armed"] = True
             newly_armed_auto_flatten = True
@@ -54345,11 +54575,7 @@ def _handle_pending_halt_breach(
             and _is_halt_breach_auto_flatten_armed(hb)
             and (now_hb - float(hb.get("last_reprice_ts", 0.0))) >= 15.0
         ):
-            opt_armed_hb = (
-                has_opt_flag
-                and is_options_flatten_armed(config)
-                and is_market_hours()
-            )
+            opt_armed_hb = opt_armed_now
             has_eq_hb = any(
                 d.get("asset_type") != "OPTION"
                 and abs(float(d.get("qty", 0.0))) > 1e-6
@@ -55132,16 +55358,75 @@ def _is_done_today_display_active():
     )
 
 
+def is_pm_breach_fence_active(
+    *,
+    locked_down=None,
+    done_today=None,
+    breach_source=None,
+    fenced_latch=None,
+):
+    """Zero-clock active check for the Pre-Market Breach Fence latch.
+    Returns True strictly when `pm_breach_fenced` and `is_locked_down` are both
+    active and the breach is neither `DONE_RESTORE` (with Done Today) nor
+    `WEEKLY_CARRYOVER`. Never calls `get_eastern_now()` directly."""
+    fl = pm_breach_fenced if fenced_latch is None else bool(fenced_latch)
+    if not fl:
+        return False
+    ld = is_locked_down if locked_down is None else bool(locked_down)
+    if not ld:
+        return False
+    dt = done_for_today if done_today is None else bool(done_today)
+    bsrc = str(
+        (active_breach_source if breach_source is None else breach_source) or ""
+    ).strip().upper()
+    if dt and bsrc == "DONE_RESTORE":
+        return False
+    if bsrc == "WEEKLY_CARRYOVER":
+        return False
+    return True
+
+
+def _is_stored_session_pm_fenced_now(sv, dt_et=None):
+    """Returns True ONLY when the Eastern clock is currently `'PRE_MARKET'` and
+    a persisted `account_sessions[s_key]` entry carries an active today
+    Pre-Market Breach Fence latch (excluding `DONE_RESTORE` and
+    `WEEKLY_CARRYOVER`). Never tamper-locks after 9:30 AM ET."""
+    if _get_rulebook_window_tag(dt_et) != "PRE_MARKET":
+        return False
+    if not isinstance(sv, dict):
+        return False
+    today_ref = (
+        dt_et.strftime("%Y-%m-%d") if dt_et is not None else get_today_str()
+    )
+    if str(sv.get("breach_date") or "")[:10] != today_ref:
+        return False
+    if not bool(sv.get("is_locked_down", False)):
+        return False
+    if bool(sv.get("has_reset_at_open", False)):
+        return False
+    if not bool(sv.get("pm_breach_fenced", False)):
+        return False
+    bsrc = str(sv.get("breach_source") or "").strip().upper()
+    if bsrc in ("DONE_RESTORE", "WEEKLY_CARRYOVER"):
+        return False
+    return True
+
+
 def is_post_breach_force_flatten_active(cfg=None):
     """Returns True when the Daily/Weekly Stop has been breached, Auto-Flatten
-    is ON, and Alarms-Only Mode is OFF — or when voluntary 'Done for Today'
-    lockout is active, or local HUD Breach Mode visual simulation is ON —
-    meaning any new tracked position opened will be immediately force-flattened."""
+    (or Pre-Market Breach Fence) is ON, and Alarms-Only Mode is OFF — or when
+    voluntary 'Done for Today' lockout is active, or local HUD Breach Mode
+    visual simulation is ON — meaning any new tracked position opened will be
+    immediately force-flattened."""
     if breach_visual_sim_active or done_for_today:
         return True
     c = cfg if isinstance(cfg, dict) else config
     ao_ff, flat_ff, _, _, _, _ = apply_commit_week_action_clamps(c)
-    return bool(is_locked_down and (not ao_ff) and flat_ff)
+    return bool(
+        is_locked_down
+        and (not ao_ff)
+        and (flat_ff or is_pm_breach_fence_active())
+    )
 
 
 def _extract_breach_trigger_net_pnl(context_str="", adapter=None):
@@ -55186,8 +55471,10 @@ def trigger_lockdown(
     also_daily_breach=False,
     owed_intraday_cd=None,
     observation_only_expected=False,
+    window_tag=None,
 ):
     global is_locked_down, active_breach_source, _active_breach_was_enforced, last_breach_trigger_net_pnl
+    global pm_breach_fenced, _pending_pm_fence_rth_handover
     global _breach_pin_rt_pending, _breach_pin_retired, _lock_from_presync_save
     global alarm_active, pending_halt_breach, current_is_flat
     global daily_breach_settings_prompted, _lockdown_latch_seq, recent_loss_timestamps
@@ -55210,11 +55497,28 @@ def trigger_lockdown(
             else None
         )
     )
-    alarms_only, flat_raw, ktos_raw, kwb_raw, los_raw, dl_mins = (
-        apply_commit_week_action_clamps(config, s_key=s_key_lk)
+    eff_lk_win = (
+        str(window_tag)
+        if window_tag in ("PRE_MARKET", "RTH", "AFTER_HOURS")
+        else _get_rulebook_window_tag()
     )
-    flat_on = (not alarms_only) and flat_raw
-    opt_armed = flat_on and is_options_flatten_armed(config)
+    eff_lk_daily_eligible = bool(not is_weekly_breach or also_daily_breach)
+    (
+        alarms_only,
+        flat_eff_lk,
+        ktos_raw,
+        kwb_raw,
+        los_raw,
+        dl_mins,
+        flat_card2_raw,
+    ) = get_effective_daily_breach_actions(
+        config,
+        s_key=s_key_lk,
+        window_tag=(eff_lk_win if eff_lk_daily_eligible else None),
+        pm_fenced=(pm_breach_fenced if eff_lk_daily_eligible else False),
+    )
+    flat_on = (not alarms_only) and flat_eff_lk
+    opt_armed = (not alarms_only) and flat_card2_raw and is_options_flatten_armed(config)
     kill_tos = (not alarms_only) and ktos_raw
     kill_wb = (not alarms_only) and kwb_raw
     lock_on = (not alarms_only) and los_raw
@@ -55350,6 +55654,7 @@ def trigger_lockdown(
     try:
         all_flat = flatten_equities(
             adapter,
+            force_flatten=bool(flat_on),
             include_options=opt_exec_now,
         )
         if _is_breach_epoch_superseded(adapter, eff_epoch):
@@ -55372,6 +55677,7 @@ def trigger_lockdown(
                 wtd_net_pnl=wtd_net_pnl,
                 also_daily_breach=also_daily_breach,
                 owed_intraday_cd=owed_norm,
+                window_tag=eff_lk_win,
             )
             return
 
@@ -55396,6 +55702,7 @@ def trigger_lockdown(
                 wtd_net_pnl=wtd_net_pnl,
                 also_daily_breach=also_daily_breach,
                 owed_intraday_cd=owed_norm,
+                window_tag=eff_lk_win,
             )
             return
 
@@ -55419,6 +55726,7 @@ def trigger_lockdown(
                     wtd_net_pnl=wtd_net_pnl,
                     also_daily_breach=also_daily_breach,
                     owed_intraday_cd=owed_norm,
+                    window_tag=eff_lk_win,
                 )
                 return
             if rem_eq_final is not None and len(rem_eq_final) > 0:
@@ -55437,6 +55745,7 @@ def trigger_lockdown(
                     wtd_net_pnl=wtd_net_pnl,
                     also_daily_breach=also_daily_breach,
                     owed_intraday_cd=owed_norm,
+                    window_tag=eff_lk_win,
                 )
                 return
             if rem_eq_final is None or rem_opts_final is None:
@@ -55456,6 +55765,7 @@ def trigger_lockdown(
                     wtd_net_pnl=wtd_net_pnl,
                     also_daily_breach=also_daily_breach,
                     owed_intraday_cd=owed_norm,
+                    window_tag=eff_lk_win,
                 )
                 return
 
@@ -55465,6 +55775,13 @@ def trigger_lockdown(
             pending_halt_breach = None
             is_locked_down = True
             active_breach_source = "LIVE"
+            if (
+                eff_lk_win == "PRE_MARKET"
+                and not alarms_only
+                and bool(config.get("enable_pm_breach_fence", False))
+                and eff_lk_daily_eligible
+            ):
+                pm_breach_fenced = True
             _active_breach_was_enforced = not bool(
                 apply_commit_week_action_clamps(
                     config, s_key=s_key_lk or None, week_start=wk_start_lk
@@ -55503,6 +55820,7 @@ def trigger_lockdown(
                 wtd_net_pnl=wtd_net_pnl,
                 also_daily_breach=also_daily_breach,
                 owed_intraday_cd=owed_norm,
+                window_tag=eff_lk_win,
             )
             return
 
@@ -59194,6 +59512,7 @@ def _recheck_presync_save_lock_after_sync(
     global is_locked_down, active_breach_source, _active_breach_was_enforced, last_breach_trigger_net_pnl
     global _breach_pin_rt_pending, _breach_pin_retired, daily_breach_settings_prompted
     global _lock_from_presync_save, _presync_rearm_token
+    global pm_breach_fenced, _pending_pm_fence_rth_handover
     rearm_tok = _presync_rearm_token
     _presync_rearm_token = None
     if _lock_from_presync_save:
@@ -59201,6 +59520,7 @@ def _recheck_presync_save_lock_after_sync(
         if (
             not is_locked_down
             or is_committed_for_today()
+            or is_pm_breach_fence_active()
             or start_equity is None
             or settled_flat_eq is None
             or get_live_weekly_status_snapshot(cfg=config)["weekly_breached_latched"]
@@ -59209,6 +59529,8 @@ def _recheck_presync_save_lock_after_sync(
         fl_eq, _, _, tier_short, _, _ = describe_active_floor(config)
         if fl_eq is not None and float(settled_flat_eq) > float(fl_eq):
             is_locked_down = False
+            pm_breach_fenced = False
+            _pending_pm_fence_rth_handover = False
             active_breach_source = ""
             _active_breach_was_enforced = False
             last_breach_trigger_net_pnl = None
@@ -59224,6 +59546,17 @@ def _recheck_presync_save_lock_after_sync(
                 f"{format_dollar(round(float(fl_eq) - float(start_equity), 2))} [{tier_short}]).",
             )
             return True
+        if (
+            fl_eq is not None
+            and float(settled_flat_eq) <= float(fl_eq)
+            and _get_rulebook_window_tag() == "PRE_MARKET"
+            and bool(config.get("enable_pm_breach_fence", False))
+            and not bool(apply_commit_week_action_clamps(config)[0])
+            and str(active_breach_source or "").strip().upper()
+            not in ("DONE_RESTORE", "WEEKLY_CARRYOVER")
+        ):
+            pm_breach_fenced = True
+            save_session_state()
         return False
 
     if not (isinstance(rearm_tok, tuple) and len(rearm_tok) == 4):
@@ -59246,6 +59579,7 @@ def _recheck_presync_save_lock_after_sync(
     if (
         not is_locked_down
         or is_committed_for_today()
+        or is_pm_breach_fence_active()
         or start_equity is None
         or settled_flat_eq is None
         or get_live_weekly_status_snapshot(cfg=config)["weekly_breached_latched"]
@@ -59274,6 +59608,8 @@ def _recheck_presync_save_lock_after_sync(
     )
     if eff_eq > float(fl_eq) and not pinless_blocks:
         is_locked_down = False
+        pm_breach_fenced = False
+        _pending_pm_fence_rth_handover = False
         active_breach_source = ""
         _active_breach_was_enforced = False
         last_breach_trigger_net_pnl = None
@@ -60665,6 +61001,7 @@ def evaluate_stop_decisions(
     suppress_mutations=False,
     defer_alarm_seeds=False,
     reverify_deferred=False,
+    window_tag=None,
 ):
     """Evaluates position transitions, RTH / Extended-Hours tier floors, Open PnL
     Stop, Consecutive Loss Cooldown, Post-Breach Force-Flatten, Cooldown sweeps,
@@ -60678,6 +61015,7 @@ def evaluate_stop_decisions(
     global start_equity, max_equity, daily_max_equity, daily_min_equity, last_flat_equity
     global prev_pos_snapshot, prev_flat_realized_pnl, settled_realized_pnl
     global is_locked_down, active_breach_source, _active_breach_was_enforced, last_breach_trigger_net_pnl
+    global pm_breach_fenced, _pending_pm_fence_rth_handover
     global _breach_pin_rt_pending, _breach_pin_retired, _lock_from_presync_save
     global daily_breach_settings_prompted, done_for_today, _done_red_was_enforced
     global cooldown_active, pending_halt_breach
@@ -60742,6 +61080,10 @@ def evaluate_stop_decisions(
             settled_realized_pnl = float(state["settled_realized_pnl"])
         if "is_locked_down" in state:
             is_locked_down = bool(state["is_locked_down"])
+        if "pm_breach_fenced" in state:
+            pm_breach_fenced = bool(state["pm_breach_fenced"])
+        elif "is_locked_down" in state and not is_locked_down:
+            pm_breach_fenced = False
         active_breach_source = str(state.get("active_breach_source", "") or "")
         if "_active_breach_was_enforced" in state:
             _active_breach_was_enforced = bool(
@@ -60884,8 +61226,21 @@ def evaluate_stop_decisions(
     if eff_s_key is None and active_adapter is not None and getattr(active_adapter, "account_id", None):
         eff_s_key = get_session_key(active_adapter.name, active_adapter.account_id)
 
-    alarms_only, auto_flatten_eff, kill_tos_eff, kill_wb_eff, lock_os_eff, _ = (
-        apply_commit_week_action_clamps(cfg, s_key=eff_s_key)
+    eff_win_tag = (
+        str(window_tag)
+        if window_tag in ("PRE_MARKET", "RTH", "AFTER_HOURS")
+        else ("RTH" if rth_now else None)
+    )
+    (
+        alarms_only,
+        auto_flatten_eff,
+        kill_tos_eff,
+        kill_wb_eff,
+        lock_os_eff,
+        _,
+        _flat_card2_raw_ev,
+    ) = get_effective_daily_breach_actions(
+        cfg, s_key=eff_s_key or None, window_tag=eff_win_tag
     )
     daily_actions_armed_ev = (not alarms_only) and bool(
         auto_flatten_eff or kill_tos_eff or kill_wb_eff or lock_os_eff
@@ -61233,6 +61588,13 @@ def evaluate_stop_decisions(
                     )
                 else:
                     _active_breach_was_enforced = False
+                if (
+                    eff_win_tag == "PRE_MARKET"
+                    and not alarms_only
+                    and bool(cfg.get("enable_pm_breach_fence", False))
+                    and active_breach_source not in ("DONE_RESTORE", "WEEKLY_CARRYOVER")
+                ):
+                    pm_breach_fenced = True
     elif first_poll_of_launch and _launch_grace_pending and not is_flat:
         _launch_grace_pending = False
         first_poll_of_launch = False
@@ -61263,6 +61625,13 @@ def evaluate_stop_decisions(
                 )
             else:
                 _active_breach_was_enforced = False
+            if (
+                eff_win_tag == "PRE_MARKET"
+                and not alarms_only
+                and bool(cfg.get("enable_pm_breach_fence", False))
+                and active_breach_source not in ("DONE_RESTORE", "WEEKLY_CARRYOVER")
+            ):
+                pm_breach_fenced = True
         flatten_now_armed = False
         if isinstance(_launch_flatten_now_pending, tuple) and len(_launch_flatten_now_pending) == 2:
             fn_skey, fn_ep = _launch_flatten_now_pending
@@ -61395,7 +61764,11 @@ def evaluate_stop_decisions(
     actions = []
     post_breach_ff = bool(
         done_for_today
-        or (is_locked_down and (not alarms_only) and auto_flatten_eff)
+        or (
+            is_locked_down
+            and (not alarms_only)
+            and (_flat_card2_raw_ev or is_pm_breach_fence_active())
+        )
     )
 
     if pending_halt_breach is None and not is_flat:
@@ -61439,11 +61812,15 @@ def evaluate_stop_decisions(
                     }
                 )
         elif post_breach_ff and has_non_grace_open:
-            if ng_has_eq_open or ng_opt_can_flatten:
+            pb_opt_can_flatten = bool(
+                ng_opt_can_flatten
+                and (done_for_today or _flat_card2_raw_ev)
+            )
+            if ng_has_eq_open or pb_opt_can_flatten:
                 actions.append(
                     {
                         "action": "POST_BREACH_FLATTEN",
-                        "include_options": ng_opt_can_flatten,
+                        "include_options": pb_opt_can_flatten,
                         "has_options": ng_has_opt,
                         "ctx": ctx,
                         "symbols": list(non_grace_pos.keys()),
@@ -61860,13 +62237,26 @@ def evaluate_stop_decisions(
 
     lk_act_ev = next((a for a in actions if a.get("action") == "LOCKDOWN"), None)
     if lk_act_ev is not None:
-        lk_act_ev["daily_actions_armed"] = bool(daily_actions_armed_ev)
+        lk_act_ev["window_tag"] = eff_win_tag
+        lk_is_pure_wk_ev = bool(
+            lk_act_ev.get("is_weekly_breach", False)
+            and not lk_act_ev.get("also_daily_breach", False)
+        )
+        eff_lk_actions_armed_ev = (
+            bool(
+                (not alarms_only)
+                and (_flat_card2_raw_ev or kill_tos_eff or kill_wb_eff or lock_os_eff)
+            )
+            if lk_is_pure_wk_ev
+            else bool(daily_actions_armed_ev)
+        )
+        lk_act_ev["daily_actions_armed"] = eff_lk_actions_armed_ev
         if (
             open_flat_on
             and has_non_grace_open
             and eff_open_pnl_for_stop <= -open_max
         ):
-            if not daily_actions_armed_ev:
+            if not eff_lk_actions_armed_ev:
                 if not any(a.get("action") == "OPEN_PNL_FLATTEN" for a in actions):
                     r_open = f"Open PnL -${open_max:,.0f} Stop"
                     actions.append(
@@ -61892,7 +62282,7 @@ def evaluate_stop_decisions(
         and not cooldown_active
         and pending_halt_breach is None
     ):
-        if lk_act_ev is not None and daily_actions_armed_ev:
+        if lk_act_ev is not None and lk_act_ev.get("daily_actions_armed", daily_actions_armed_ev):
             if (not alarms_only) and bool(cfg.get("enable_open_cooldown", False)):
                 open_cd_mins_ev = float(cfg.get("open_cooldown_mins", 1.0) or 0.0)
                 if open_cd_mins_ev > 0.0:
@@ -62329,10 +62719,14 @@ def evaluate_stop_decisions(
         is_locked_down
         and is_flat
         and not post_breach_ff
+        and not is_pm_breach_fence_active()
+        and not _pending_pm_fence_rth_handover
         and not wk_snap["weekly_breached_latched"]
         and current_eq >= (floor_equity + RECOVERY_BUFFER_DOLLARS)
     ):
         is_locked_down = False
+        pm_breach_fenced = False
+        _pending_pm_fence_rth_handover = False
         active_breach_source = ""
         _active_breach_was_enforced = False
         last_breach_trigger_net_pnl = None
@@ -64309,6 +64703,8 @@ def _apply_pending_baseline_revert(
     global start_equity, max_equity, daily_max_equity, daily_min_equity
     global last_flat_equity, anchor_cash_flow, _last_logged_unanchored_cash_flow
     global has_reset_at_open, has_reset_at_close, is_locked_down, active_breach_source
+    global pm_breach_fenced, _pending_pm_fence_rth_handover
+    global _pm_fence_930_cancel_retries, _pm_fence_930_defer_logged
     global _active_breach_was_enforced, _done_red_was_enforced
     global last_breach_trigger_net_pnl, _breach_pin_rt_pending, _breach_pin_retired
     global _lock_from_presync_save, _presync_rearm_token, done_for_today, daily_breach_settings_prompted
@@ -64523,6 +64919,10 @@ def _apply_pending_baseline_revert(
     )
     _pending_seg_flat_high_cand = None
     is_locked_down = False
+    pm_breach_fenced = False
+    _pending_pm_fence_rth_handover = False
+    _pm_fence_930_cancel_retries = 0
+    _pm_fence_930_defer_logged = False
     active_breach_source = ""
     _active_breach_was_enforced = False
     _manual_reanchor_pending = False
@@ -64712,6 +65112,8 @@ def _apply_rulebook_boundary_lock_state(
         stop) clears `is_locked_down = False` cleanly.
       - Fails closed (preserves `is_locked_down`) if floor evaluation raises."""
     global is_locked_down, active_breach_source, _active_breach_was_enforced, last_breach_trigger_net_pnl
+    global pm_breach_fenced, _pending_pm_fence_rth_handover
+    global _pm_fence_930_cancel_retries, _pm_fence_930_defer_logged
     global _breach_pin_rt_pending, _breach_pin_retired, _lock_from_presync_save
     global daily_breach_settings_prompted
     c = cfg if isinstance(cfg, dict) else config
@@ -64825,6 +65227,10 @@ def _apply_rulebook_boundary_lock_state(
         return True
 
     is_locked_down = False
+    pm_breach_fenced = False
+    _pending_pm_fence_rth_handover = False
+    _pm_fence_930_cancel_retries = 0
+    _pm_fence_930_defer_logged = False
     active_breach_source = ""
     _active_breach_was_enforced = False
     last_breach_trigger_net_pnl = None
@@ -64865,25 +65271,37 @@ def _is_latched_daily_breach_active_for_window(
     dt_et,
     saved_pending_peak=None,
     was_flat=True,
+    pm_fenced=False,
 ):
     """Fail-closed helper mirroring `_apply_rulebook_boundary_lock_state()` when
-    `data_loop()` has not yet polled across a `reset_at_925` rulebook boundary
-    (`09:30 ET` RTH or `16:00`/`13:00 ET` After-Hours). Returns `False` ONLY
-    when `reset_at_925` is True, the session is/was flat (`was_flat=True`), the
-    incoming window transition is still unapplied, `start_eq > 0`,
+    `data_loop()` has not yet polled across a `reset_at_925` or Pre-Market
+    Breach Fence rulebook boundary (`09:30 ET` RTH or `16:00`/`13:00 ET`
+    After-Hours). Returns `True` immediately during `'PRE_MARKET'` when
+    `pm_fenced=True` (uptick-fill bounce immune). Returns `False` ONLY when the
+    session is/was flat (`was_flat=True`), the incoming window transition is
+    still unapplied (`reset_at_925` OR `pm_fenced` at RTH), `start_eq > 0`,
     `last_flat_eq > 0`, and `last_flat_eq` is strictly above the incoming daily
     floor; otherwise fails closed (`True`)."""
-    if not bool(c.get("reset_at_925", True)):
-        return True
-    if not bool(was_flat):
-        return True
     try:
         win_tag = _get_rulebook_window_tag(dt_et)
     except Exception:
         return True
-    pending_rth = bool(win_tag == "RTH" and not bool(has_rst_open))
-    pending_ah = bool(win_tag == "AFTER_HOURS" and not bool(has_rst_close))
+    if bool(pm_fenced) and win_tag == "PRE_MARKET":
+        return True
+    reset_925_on = bool(c.get("reset_at_925", True))
+    pending_rth = bool(
+        win_tag == "RTH"
+        and not bool(has_rst_open)
+        and (reset_925_on or bool(pm_fenced))
+    )
+    pending_ah = bool(
+        win_tag == "AFTER_HOURS"
+        and not bool(has_rst_close)
+        and reset_925_on
+    )
     if not (pending_rth or pending_ah):
+        return True
+    if not bool(was_flat):
         return True
     try:
         if start_eq is None or last_flat_eq is None:
@@ -64925,7 +65343,16 @@ def _is_latched_daily_breach_active_for_window(
                 st_pk_val = max(st_pk_val, sp_v)
         except Exception:
             pass
-    recal_hwm = max(st_f, lf_f, st_pk_val)
+    if reset_925_on:
+        recal_hwm = max(st_f, lf_f, st_pk_val)
+    else:
+        try:
+            mx_f = float(max_eq or 0.0)
+            if not math.isfinite(mx_f):
+                mx_f = 0.0
+        except Exception:
+            mx_f = 0.0
+        recal_hwm = max(st_f, lf_f, mx_f, st_pk_val)
     try:
         new_floor = describe_active_floor(
             c,
@@ -65384,6 +65811,8 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
     global start_equity, max_equity, daily_max_equity, daily_min_equity, last_flat_equity
     global anchor_cash_flow, _last_logged_unanchored_cash_flow
     global has_reset_at_open, has_reset_at_close, is_locked_down, active_breach_source
+    global pm_breach_fenced, _pending_pm_fence_rth_handover
+    global _pm_fence_930_cancel_retries, _pm_fence_930_defer_logged
     global _active_breach_was_enforced, _done_red_was_enforced
     global last_breach_trigger_net_pnl, _breach_pin_rt_pending, _breach_pin_retired, _lock_from_presync_save
     global force_reanchor, _manual_reanchor_pending
@@ -65687,6 +66116,10 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     pending_baseline_revert_done_today = False
                     pending_weekly_carry_entry = None
                     is_locked_down = False
+                    pm_breach_fenced = False
+                    _pending_pm_fence_rth_handover = False
+                    _pm_fence_930_cancel_retries = 0
+                    _pm_fence_930_defer_logged = False
                     active_breach_source = ""
                     _active_breach_was_enforced = False
                     last_breach_trigger_net_pnl = None
@@ -65821,6 +66254,23 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                         f"Midnight ET date rollover ({old_session_date} -> {today_now}): "
                         f"New trading day session initialized at ${start_equity:,.2f} "
                         f"({poll_ad.name}).",
+                    )
+
+                if (
+                    (force_reanchor or _manual_reanchor_pending)
+                    and start_equity is not None
+                    and float(start_equity or 0.0) > 0.0
+                    and is_pm_breach_fence_active()
+                    and not is_demo_mode_active(poll_ad)
+                ):
+                    force_reanchor = False
+                    _manual_reanchor_pending = False
+                    save_session_state(
+                        expected_epoch=poll_epoch, adapter_override=poll_ad
+                    )
+                    log_event(
+                        "GUARDRAIL",
+                        "Blocked mid-session Re-Zero Baseline while Pre-Market Breach Fence is active until 9:30 AM ET.",
                     )
 
                 if snap_was_cached and (
@@ -66141,6 +66591,10 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     pending_baseline_revert = None
                     pending_baseline_revert_done_today = False
                     is_locked_down = False
+                    pm_breach_fenced = False
+                    _pending_pm_fence_rth_handover = False
+                    _pm_fence_930_cancel_retries = 0
+                    _pm_fence_930_defer_logged = False
                     active_breach_source = ""
                     _active_breach_was_enforced = False
                     last_breach_trigger_net_pnl = None
@@ -66378,186 +66832,335 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                 reset_925 = config.get("reset_at_925", True)
                 if is_rth() and not has_reset_at_open:
                     s_k_930 = get_session_key(poll_ad.name, poll_ad.account_id)
-                    was_locked_pre_930 = bool(is_locked_down)
-                    if (
-                        not is_demo_mode_active(poll_ad)
-                        and is_quit_check_window_open()
-                        and isinstance(_pm_last_fresh, dict)
-                        and _pm_last_fresh.get("today") == today_now
-                        and _pm_last_fresh.get("s_key") == s_k_930
-                        and _rth_handover_latched != (today_now, s_k_930)
+                    fenced_at_930 = bool(
+                        pm_breach_fenced or _pending_pm_fence_rth_handover
+                    )
+                    has_open_ng_eq_930 = any(
+                        isinstance(d_930, dict)
+                        and d_930.get("asset_type") != "OPTION"
+                        and abs(float(d_930.get("qty", 0.0) or 0.0)) > 1e-6
+                        for k_930, d_930 in (pos_details or {}).items()
+                        if k_930 not in _launch_grace_syms
+                    )
+                    _defer_930_handover = False
+                    if pm_breach_fenced and (
+                        has_open_ng_eq_930
+                        or _flatten_in_flight_count > 0
+                        or pending_halt_breach is not None
                     ):
-                        prev_pm_stop_930 = _pm_last_fresh.get("stop_pnl")
-                        if prev_pm_stop_930 is None:
+                        _defer_930_handover = True
+                        if not _pm_fence_930_defer_logged:
+                            _pm_fence_930_defer_logged = True
+                            log_event(
+                                "GUARDRAIL",
+                                "9:30 AM RTH Transition: Pre-Market Breach Fence handover deferred "
+                                "until active equity position / halt watch settles flat.",
+                            )
+                    elif (
+                        fenced_at_930
+                        and (pm_breach_fenced or is_flat)
+                        and not bool(
+                            apply_commit_week_action_clamps(
+                                config, s_key=s_k_930
+                            )[0]
+                        )
+                        and hasattr(poll_ad, "cancel_all_working_orders")
+                    ):
+                        _c930_err = False
+                        try:
+                            poll_ad.cancel_all_working_orders(
+                                cancel_options=False
+                            )
+                        except TypeError:
                             try:
-                                prev_pm_stop_930 = describe_active_floor(
-                                    config,
-                                    rth_mode=False,
-                                    start_eq=start_equity,
-                                    hwm_eq=max_equity,
-                                    s_key=s_k_930,
-                                )[1]
-                            except Exception:
-                                prev_pm_stop_930 = None
-                        _rth_handover_latched = (today_now, s_k_930)
-                        _pm_last_fresh = None
-                        _pending_rth_handover_push = {
-                            "epoch": poll_epoch,
-                            "today": today_now,
-                            "s_key": s_k_930,
-                            "broker": poll_broker,
-                            "prev_stop_pnl": prev_pm_stop_930,
-                            "was_locked_pre": was_locked_pre_930,
-                        }
-                    has_reset_at_open = True
-                    first_poll_of_launch = True
-                    _bnd_eq_930 = (
-                        float(last_flat_equity)
-                        if (
-                            is_flat
-                            and last_flat_equity is not None
-                            and float(last_flat_equity) > 0.0
-                            and (
-                                _off_session_flat_transfer_defer
-                                or _has_active_pending_flat_transfer_hold(
-                                    poll_ad, poll_epoch
+                                poll_ad.cancel_all_working_orders()
+                            except Exception as _c930_ex2:
+                                _c930_err = True
+                                log_event(
+                                    "WARN",
+                                    f"9:30 AM RTH Transition: Pre-Market Fence boundary order-cancel sweep error ({type(_c930_ex2).__name__}).",
+                                )
+                        except Exception as _c930_ex:
+                            _c930_err = True
+                            log_event(
+                                "WARN",
+                                f"9:30 AM RTH Transition: Pre-Market Fence boundary order-cancel sweep error ({type(_c930_ex).__name__}).",
+                            )
+                        _race_930 = bool(
+                            getattr(poll_ad, "last_race_filled_any", False)
+                        )
+                        _inc_930 = (
+                            bool(
+                                getattr(
+                                    poll_ad,
+                                    "last_cancel_sweep_incomplete",
+                                    False,
                                 )
                             )
+                            or _c930_err
                         )
-                        else current_eq
-                    )
-                    t_off_930 = (
-                        get_today_unmerged_segments_summary(
-                            s_k_930, today_str=today_now
-                        )[0]
-                        if s_k_930
-                        else 0.0
-                    )
-                    net_at_rth_open = _round_cents(
-                        t_off_930 + (_bnd_eq_930 - start_equity)
-                    )
-                    settled_realized_pnl = (
-                        round(last_flat_equity - start_equity, 2)
-                        if last_flat_equity is not None
-                        else 0.0
-                    )
-                    flat_desync_streak = 0
-                    in_trade_desync_streak = 0
-                    pending_scale_out_tol = 0.0
-                    if reset_925:
-                        old_hwm = max_equity - start_equity
-                        st_pk_930 = _get_stashed_reconstructed_window_peak_eq(
-                            s_key=s_k_930,
-                            today_str=today_now,
-                            win_tag="RTH",
-                        )
-                        _reconstructed_window_peak_eq = None
-                        base_930_hwm = max(start_equity, last_flat_equity)
-                        max_equity = (
-                            max(base_930_hwm, st_pk_930)
-                            if st_pk_930 is not None
-                            else base_930_hwm
-                        )
-                        new_hwm = max_equity - start_equity
-                        st_930_note = (
-                            " [reconstructed RTH off-session peak applied]"
-                            if (
-                                st_pk_930 is not None
-                                and st_pk_930 > base_930_hwm + 0.005
-                            )
-                            else ""
-                        )
-                        arch_925 = _get_valid_baseline_archive(
-                            s_key=s_k_930,
-                            today_str=today_now,
-                        )
-                        if arch_925 is not None:
-                            off_925 = float(arch_925.get("active_shift", 0.0) or 0.0)
-                            s0_cands_925 = [
-                                float(arch_925["orig_start_equity"]),
-                                _round_cents(float(last_flat_equity) + off_925),
-                            ]
-                            if st_pk_930 is not None:
-                                s0_cands_925.append(
-                                    _round_cents(float(st_pk_930) + off_925)
-                                )
-                            arch_925["rb_reset_s0"] = max(s0_cands_925)
-                            arch_925["rb_reset_seg_max"] = float(max_equity)
-                        wk_930 = get_live_weekly_status_snapshot(
-                            cfg=config,
-                            s_key=s_k_930,
-                            today_str=today_now,
-                            start_eq=start_equity,
-                            live_seg_net_pnl=_round_cents(_bnd_eq_930 - start_equity),
-                            live_seg_flat_high=seg_flat_realized_high_pnl,
-                        )
-                        _apply_rulebook_boundary_lock_state(
-                            rth_target=True,
-                            current_eq=_bnd_eq_930,
-                            wk_snap=wk_930,
-                            cfg=config,
-                            boundary_label="9:30 AM RTH Transition",
-                        )
-                        if is_flat:
-                            pending_halt_breach = None
-                        recent_loss_timestamps.clear()
-                        _last_flat_rt_score_ctx = None
-                        _pending_subpoll_consec_reason = None
-                        triggered_alarms.clear()
-                        _deferred_alarms.clear()
-                        save_session_state(
-                            expected_epoch=poll_epoch, adapter_override=poll_ad
-                        )
-                        sync_active_session_to_ledger(
-                            adapter=poll_ad,
-                            s_key=s_k_930,
-                            today_str=today_now,
-                            open_pnl_val=(0.0 if is_flat else live_open_pnl),
-                            is_flat_override=is_flat,
-                            include_curve=True,
-                            flush_disk=True,
-                        )
-                        log_event(
-                            "SESSION",
-                            f"9:30 AM RTH Transition: Rulebook HWM recalibrated "
-                            f"from {format_dollar(old_hwm)} to "
-                            f"{format_dollar(new_hwm)} (Session High preserved at "
-                            f"{format_dollar(daily_max_equity - start_equity)}){st_930_note}."
-                        )
-                    else:
-                        st_pk_930_nr = _get_stashed_reconstructed_window_peak_eq(
-                            s_key=s_k_930,
-                            today_str=today_now,
-                            win_tag="RTH",
-                        )
-                        _reconstructed_window_peak_eq = None
-                        st_930_nr_note = ""
-                        if st_pk_930_nr is not None and st_pk_930_nr > (
-                            float(max_equity or start_equity) + 0.005
+                        if _race_930 or (
+                            _inc_930 and _pm_fence_930_cancel_retries < 2
                         ):
-                            max_equity = float(st_pk_930_nr)
-                            st_930_nr_note = " [reconstructed RTH off-session peak applied]"
-                        save_session_state(
-                            expected_epoch=poll_epoch, adapter_override=poll_ad
+                            _pm_fence_930_cancel_retries += 1
+                            if _race_930 and is_locked_down:
+                                pm_breach_fenced = True
+                            if hasattr(poll_ad, "invalidate_cached_snapshots"):
+                                try:
+                                    poll_ad.invalidate_cached_snapshots()
+                                except Exception:
+                                    pass
+                            log_event(
+                                "GUARDRAIL",
+                                "9:30 AM RTH Transition: Pre-Market Fence boundary order-cancel sweep "
+                                "detected race-fill / incomplete status — deferring handover 1 poll to verify flat.",
+                            )
+                            _defer_930_handover = True
+
+                    if not _defer_930_handover:
+                        was_locked_pre_930 = bool(is_locked_down)
+                        was_pm_fenced_930 = bool(fenced_at_930)
+                        pm_breach_fenced = False
+                        _pending_pm_fence_rth_handover = False
+                        _pm_fence_930_cancel_retries = 0
+                        _pm_fence_930_defer_logged = False
+                        if (
+                            not is_demo_mode_active(poll_ad)
+                            and is_quit_check_window_open()
+                            and isinstance(_pm_last_fresh, dict)
+                            and _pm_last_fresh.get("today") == today_now
+                            and _pm_last_fresh.get("s_key") == s_k_930
+                            and _rth_handover_latched != (today_now, s_k_930)
+                        ):
+                            prev_pm_stop_930 = _pm_last_fresh.get("stop_pnl")
+                            if prev_pm_stop_930 is None:
+                                try:
+                                    prev_pm_stop_930 = describe_active_floor(
+                                        config,
+                                        rth_mode=False,
+                                        start_eq=start_equity,
+                                        hwm_eq=max_equity,
+                                        s_key=s_k_930,
+                                    )[1]
+                                except Exception:
+                                    prev_pm_stop_930 = None
+                            _rth_handover_latched = (today_now, s_k_930)
+                            _pm_last_fresh = None
+                            _pending_rth_handover_push = {
+                                "epoch": poll_epoch,
+                                "today": today_now,
+                                "s_key": s_k_930,
+                                "broker": poll_broker,
+                                "prev_stop_pnl": prev_pm_stop_930,
+                                "was_locked_pre": was_locked_pre_930,
+                            }
+                        has_reset_at_open = True
+                        first_poll_of_launch = True
+                        _bnd_eq_930 = (
+                            float(last_flat_equity)
+                            if (
+                                is_flat
+                                and last_flat_equity is not None
+                                and float(last_flat_equity) > 0.0
+                                and (
+                                    _off_session_flat_transfer_defer
+                                    or _has_active_pending_flat_transfer_hold(
+                                        poll_ad, poll_epoch
+                                    )
+                                )
+                            )
+                            else current_eq
                         )
-                        sync_active_session_to_ledger(
-                            adapter=poll_ad,
-                            s_key=s_k_930,
-                            today_str=today_now,
-                            open_pnl_val=(0.0 if is_flat else live_open_pnl),
-                            is_flat_override=is_flat,
-                            include_curve=True,
-                            flush_disk=True,
+                        t_off_930 = (
+                            get_today_unmerged_segments_summary(
+                                s_k_930, today_str=today_now
+                            )[0]
+                            if s_k_930
+                            else 0.0
                         )
-                        log_event(
-                            "SESSION",
-                            f"9:30 AM RTH Transition: Switched from Extended-Hours "
-                            f"Rulebook to RTH Rulebook{st_930_nr_note}."
+                        net_at_rth_open = _round_cents(
+                            t_off_930 + (_bnd_eq_930 - start_equity)
                         )
+                        settled_realized_pnl = (
+                            round(last_flat_equity - start_equity, 2)
+                            if last_flat_equity is not None
+                            else 0.0
+                        )
+                        flat_desync_streak = 0
+                        in_trade_desync_streak = 0
+                        pending_scale_out_tol = 0.0
+                        _rb_930_kept = bool(is_locked_down)
+                        if reset_925:
+                            old_hwm = max_equity - start_equity
+                            st_pk_930 = _get_stashed_reconstructed_window_peak_eq(
+                                s_key=s_k_930,
+                                today_str=today_now,
+                                win_tag="RTH",
+                            )
+                            _reconstructed_window_peak_eq = None
+                            base_930_hwm = max(start_equity, last_flat_equity)
+                            max_equity = (
+                                max(base_930_hwm, st_pk_930)
+                                if st_pk_930 is not None
+                                else base_930_hwm
+                            )
+                            new_hwm = max_equity - start_equity
+                            st_930_note = (
+                                " [reconstructed RTH off-session peak applied]"
+                                if (
+                                    st_pk_930 is not None
+                                    and st_pk_930 > base_930_hwm + 0.005
+                                )
+                                else ""
+                            )
+                            arch_925 = _get_valid_baseline_archive(
+                                s_key=s_k_930,
+                                today_str=today_now,
+                            )
+                            if arch_925 is not None:
+                                off_925 = float(
+                                    arch_925.get("active_shift", 0.0) or 0.0
+                                )
+                                s0_cands_925 = [
+                                    float(arch_925["orig_start_equity"]),
+                                    _round_cents(
+                                        float(last_flat_equity) + off_925
+                                    ),
+                                ]
+                                if st_pk_930 is not None:
+                                    s0_cands_925.append(
+                                        _round_cents(float(st_pk_930) + off_925)
+                                    )
+                                arch_925["rb_reset_s0"] = max(s0_cands_925)
+                                arch_925["rb_reset_seg_max"] = float(max_equity)
+                            wk_930 = get_live_weekly_status_snapshot(
+                                cfg=config,
+                                s_key=s_k_930,
+                                today_str=today_now,
+                                start_eq=start_equity,
+                                live_seg_net_pnl=_round_cents(
+                                    _bnd_eq_930 - start_equity
+                                ),
+                                live_seg_flat_high=seg_flat_realized_high_pnl,
+                            )
+                            _rb_930_kept = _apply_rulebook_boundary_lock_state(
+                                rth_target=True,
+                                current_eq=_bnd_eq_930,
+                                wk_snap=wk_930,
+                                cfg=config,
+                                boundary_label="9:30 AM RTH Transition",
+                            )
+                            if is_flat:
+                                pending_halt_breach = None
+                            recent_loss_timestamps.clear()
+                            _last_flat_rt_score_ctx = None
+                            _pending_subpoll_consec_reason = None
+                            triggered_alarms.clear()
+                            _deferred_alarms.clear()
+                            if was_pm_fenced_930 and is_locked_down:
+                                daily_breach_settings_prompted = False
+                            save_session_state(
+                                expected_epoch=poll_epoch,
+                                adapter_override=poll_ad,
+                            )
+                            sync_active_session_to_ledger(
+                                adapter=poll_ad,
+                                s_key=s_k_930,
+                                today_str=today_now,
+                                open_pnl_val=(0.0 if is_flat else live_open_pnl),
+                                is_flat_override=is_flat,
+                                include_curve=True,
+                                flush_disk=True,
+                            )
+                            log_event(
+                                "SESSION",
+                                f"9:30 AM RTH Transition: Rulebook HWM recalibrated "
+                                f"from {format_dollar(old_hwm)} to "
+                                f"{format_dollar(new_hwm)} (Session High preserved at "
+                                f"{format_dollar(daily_max_equity - start_equity)}){st_930_note}."
+                            )
+                        else:
+                            st_pk_930_nr = _get_stashed_reconstructed_window_peak_eq(
+                                s_key=s_k_930,
+                                today_str=today_now,
+                                win_tag="RTH",
+                            )
+                            _reconstructed_window_peak_eq = None
+                            st_930_nr_note = ""
+                            if st_pk_930_nr is not None and st_pk_930_nr > (
+                                float(max_equity or start_equity) + 0.005
+                            ):
+                                max_equity = float(st_pk_930_nr)
+                                st_930_nr_note = " [reconstructed RTH off-session peak applied]"
+                            if was_pm_fenced_930:
+                                wk_930_nr = get_live_weekly_status_snapshot(
+                                    cfg=config,
+                                    s_key=s_k_930,
+                                    today_str=today_now,
+                                    start_eq=start_equity,
+                                    live_seg_net_pnl=_round_cents(
+                                        _bnd_eq_930 - start_equity
+                                    ),
+                                    live_seg_flat_high=seg_flat_realized_high_pnl,
+                                )
+                                _rb_930_kept = _apply_rulebook_boundary_lock_state(
+                                    rth_target=True,
+                                    current_eq=_bnd_eq_930,
+                                    wk_snap=wk_930_nr,
+                                    cfg=config,
+                                    boundary_label="9:30 AM RTH Transition",
+                                )
+                                if is_locked_down:
+                                    daily_breach_settings_prompted = False
+                            save_session_state(
+                                expected_epoch=poll_epoch,
+                                adapter_override=poll_ad,
+                            )
+                            sync_active_session_to_ledger(
+                                adapter=poll_ad,
+                                s_key=s_k_930,
+                                today_str=today_now,
+                                open_pnl_val=(0.0 if is_flat else live_open_pnl),
+                                is_flat_override=is_flat,
+                                include_curve=True,
+                                flush_disk=True,
+                            )
+                            log_event(
+                                "SESSION",
+                                f"9:30 AM RTH Transition: Switched from Extended-Hours "
+                                f"Rulebook to RTH Rulebook{st_930_nr_note}."
+                            )
+                        if was_pm_fenced_930:
+                            if not _rb_930_kept:
+                                log_event(
+                                    "SESSION",
+                                    "9:30 AM RTH Transition: Pre-Market Breach Fence lifted under wider RTH rulebook.",
+                                )
+                            elif (
+                                is_locked_down
+                                and is_flat
+                                and not cooldown_active
+                                and not alarm_active
+                                and not _is_done_today_display_active()
+                                and root is not None
+                            ):
+                                try:
+                                    root.after(
+                                        0,
+                                        lambda _mb=mute_btn: _prompt_daily_breach_settings_on_unlock(
+                                            _mb
+                                        ),
+                                    )
+                                except Exception:
+                                    pass
 
                 if is_after_hours() and not has_reset_at_close:
                     has_reset_at_open = True
                     has_reset_at_close = True
+                    pm_breach_fenced = False
+                    _pending_pm_fence_rth_handover = False
+                    _pm_fence_930_cancel_retries = 0
+                    _pm_fence_930_defer_logged = False
                     first_poll_of_launch = True
                     _bnd_eq_400 = (
                         float(last_flat_equity)
@@ -66749,6 +67352,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                             pre_poll_hwm_profit=pre_poll_hwm_profit,
                             on_before_stop_checks=None,
                             suppress_mutations=True,
+                            window_tag=_get_rulebook_window_tag(),
                         )
                         prev_breach_p1 = bool(
                             is_locked_down or breach_visual_sim_active
@@ -67839,6 +68443,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     if isinstance(pending_halt_breach, dict)
                     else None
                 )
+                poll_win_tag_ev = _get_rulebook_window_tag()
                 dec = evaluate_stop_decisions(
                     current_eq=current_eq,
                     pos_details=pos_details,
@@ -67861,6 +68466,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                     ),
                     defer_alarm_seeds=True,
                     reverify_deferred=reverify_deferred_cached,
+                    window_tag=poll_win_tag_ev,
                 )
                 if not _poll_still_valid():
                     continue
@@ -68068,6 +68674,7 @@ def data_loop(ui_labels, mute_btn, settings_btn, close_btn, root):
                                     act.get("also_daily_breach", False)
                                 ),
                                 owed_intraday_cd=act.get("owed_intraday_cd"),
+                                window_tag=act.get("window_tag") or poll_win_tag_ev,
                             )
                     elif act_type == "OPEN_PNL_FLATTEN":
                         if pending_halt_breach is None:
@@ -69429,6 +70036,8 @@ def _cleanup_demo_runtime_state(reset_demo_adapter=False, outgoing_adapter=None)
     global _active_penalty_box_overlay, _demo_sim_pad_win
     global current_is_flat, prev_pos_snapshot, committed_for_today
     global is_locked_down, _active_breach_was_enforced, done_for_today, _done_red_was_enforced, daily_breach_settings_prompted
+    global pm_breach_fenced, _pending_pm_fence_rth_handover
+    global _pm_fence_930_cancel_retries, _pm_fence_930_defer_logged
     global dry_run_lock_active, penalty_box_until
     global flat_desync_streak, in_trade_desync_streak, pending_scale_out_tol
 
@@ -69472,6 +70081,10 @@ def _cleanup_demo_runtime_state(reset_demo_adapter=False, outgoing_adapter=None)
     _deferred_alarms.clear()
     breach_visual_sim_active = False
     is_locked_down = False
+    pm_breach_fenced = False
+    _pending_pm_fence_rth_handover = False
+    _pm_fence_930_cancel_retries = 0
+    _pm_fence_930_defer_logged = False
     _active_breach_was_enforced = False
     done_for_today = False
     _done_red_was_enforced = False
@@ -71104,6 +71717,10 @@ def evaluate_lockout_quit_check(
             act_max_eq = max_equity
             act_has_rst_open = bool(has_reset_at_open)
             act_has_rst_close = bool(has_reset_at_close)
+            act_pm_fenced = bool(
+                (pm_breach_fenced or _pending_pm_fence_rth_handover)
+                and not act_has_rst_open
+            )
             act_was_flat = bool(
                 current_is_flat
                 and (not first_poll_of_launch or _restored_session_was_flat)
@@ -71254,6 +71871,7 @@ def evaluate_lockout_quit_check(
                 today_str=today_str,
                 dt_et=dt_et,
                 was_flat=act_was_flat,
+                pm_fenced=act_pm_fenced,
             )
             and _acct_hard_ok(act_s_key, enforced_flag=act_breach_enforced)
         ):
@@ -71297,6 +71915,14 @@ def evaluate_lockout_quit_check(
                                     "pending_reconstructed_window_peak"
                                 ),
                                 was_flat=bool(sv.get("was_flat_at_save", True)),
+                                pm_fenced=bool(
+                                    sv.get("pm_breach_fenced", False)
+                                    and not bool(
+                                        sv.get("has_reset_at_open", False)
+                                    )
+                                    and _get_rulebook_window_tag(dt_et)
+                                    in ("PRE_MARKET", "RTH")
+                                ),
                             )
                             and _acct_hard_ok(_sk, enforced_flag=sv_enf)
                         ):
@@ -73918,6 +74544,16 @@ def show_preflight_window(
     var_pm_lock_on = tk.BooleanVar(
         value=config.get("enable_pm_lock", True)
     )
+    var_pm_fence_on = tk.BooleanVar(
+        value=bool(config.get("enable_pm_breach_fence", False))
+    )
+    _PM_FENCE_CARD4_DOLLAR_KEYS = (
+        "pm_max_loss",
+        "pm_warn_1",
+        "pm_warn_2",
+        "pm_lock_trigger",
+        "pm_trail_cushion",
+    )
     var_t1_w1_on = tk.BooleanVar(
         value=config.get("enable_t1_warn_1", True)
     )
@@ -74547,6 +75183,45 @@ def show_preflight_window(
             or is_committed_for_today()
         )
 
+    def is_pm_fence_tamper_locked():
+        """Returns True on real brokers when the selected broker/account is
+        actively fenced off in Pre-Market (< 9:30 AM ET): either matching the
+        live HUD account with `is_pm_breach_fence_active()` OR matching a
+        stored real account with `_is_stored_session_pm_fenced_now(sv)`."""
+        sel_b = str(
+            var_broker.get() or config.get("active_broker", "SCHWAB")
+        ).upper()
+        if sel_b == "DEMO":
+            return False
+        sel_sk = _get_pf_selected_session_key()
+        live_b = (
+            str(getattr(active_adapter, "name", "") or "").upper()
+            if active_adapter is not None
+            else ""
+        )
+        live_aid = (
+            str(getattr(active_adapter, "account_id", "") or "")
+            if active_adapter is not None
+            else ""
+        )
+        live_sk = (
+            get_session_key(live_b, live_aid)
+            if (live_b and live_b != "DEMO" and live_aid)
+            else ""
+        )
+        if sel_sk and live_sk and sel_sk == live_sk:
+            if is_pm_breach_fence_active():
+                return True
+        elif not sel_sk and live_b and live_b != "DEMO":
+            if is_pm_breach_fence_active():
+                return True
+        if sel_sk and not _is_demo_session_key(sel_sk):
+            acct_s = config.get("account_sessions")
+            if isinstance(acct_s, dict):
+                if _is_stored_session_pm_fenced_now(acct_s.get(sel_sk)):
+                    return True
+        return False
+
     def _has_active_real_lockout_for_tamper():
         """Returns True when ANY real-broker active trade, Commit Today/Week,
         Tilt Streak (including long-window `> 300s` streaks across saved real
@@ -74624,6 +75299,10 @@ def show_preflight_window(
             q_max_eq = max_equity
             q_has_rst_open = bool(has_reset_at_open)
             q_has_rst_close = bool(has_reset_at_close)
+            q_pm_fenced = bool(
+                (pm_breach_fenced or _pending_pm_fence_rth_handover)
+                and not q_has_rst_open
+            )
             q_was_flat = bool(
                 current_is_flat
                 and (not first_poll_of_launch or _restored_session_was_flat)
@@ -74676,6 +75355,7 @@ def show_preflight_window(
                 today_str=today_t,
                 dt_et=dt_t,
                 was_flat=q_was_flat,
+                pm_fenced=q_pm_fenced,
             ):
                 return True
         rth_t = bool(
@@ -74778,6 +75458,11 @@ def show_preflight_window(
                         "pending_reconstructed_window_peak"
                     ),
                     was_flat=bool(sv.get("was_flat_at_save", True)),
+                    pm_fenced=bool(
+                        sv.get("pm_breach_fenced", False)
+                        and not bool(sv.get("has_reset_at_open", False))
+                        and win_tag_t in ("PRE_MARKET", "RTH")
+                    ),
                 ):
                     return True
             elif sv_sdate == today_t:
@@ -75527,6 +76212,7 @@ def show_preflight_window(
                 var_ignore_preexisting.get()
             )
             draft["enable_pm_lock"] = bool(var_pm_lock_on.get())
+            draft["enable_pm_breach_fence"] = bool(var_pm_fence_on.get())
             draft["enable_t2"] = bool(var_t2_on.get())
             draft["enable_t3"] = bool(var_t3_on.get())
             draft["enable_t4"] = bool(var_t4_on.get())
@@ -81347,6 +82033,7 @@ def show_preflight_window(
             "enable_pm_warn_1": bool(var_pm_w1_on.get()),
             "enable_pm_warn_2": bool(var_pm_w2_on.get()),
             "enable_pm_lock": bool(var_pm_lock_on.get()),
+            "enable_pm_breach_fence": bool(var_pm_fence_on.get()),
             "enable_t1_warn_1": bool(var_t1_w1_on.get()),
             "enable_t1_warn_2": bool(var_t1_w2_on.get()),
             "enable_t2": bool(var_t2_on.get()),
@@ -81367,7 +82054,23 @@ def show_preflight_window(
             and not config.get("alarms_only_mode", False)
         )
         _sk_pm, wk_comm_pm, wg_pm, lk_a_pm = _get_pf_commit_week_state()
+        pm_fence_lk_pm = is_pm_fence_tamper_locked()
         for k in PROFILE_RULE_KEYS:
+            if pm_fence_lk_pm and (
+                k
+                in (
+                    "enable_pm_breach_fence",
+                    "enable_pm_warn_1",
+                    "enable_pm_warn_2",
+                    "enable_pm_lock",
+                )
+                or k in _PM_FENCE_CARD4_DOLLAR_KEYS
+                or (
+                    k == "enable_auto_flatten"
+                    and bool(config.get("enable_auto_flatten", False))
+                )
+            ):
+                continue
             if tamper_lk and k in (
                 "enable_consec_loss_cooldown",
                 "consec_loss_count",
@@ -81469,6 +82172,7 @@ def show_preflight_window(
                     else round(abs(raw_v))
                 )
             _sk_det, wk_comm_det, _, _ = _get_pf_commit_week_state()
+            pm_fence_lk_det = is_pm_fence_tamper_locked()
             cmp_keys = [
                 k
                 for k in dollar_keys
@@ -81480,6 +82184,9 @@ def show_preflight_window(
                 and not (
                     wk_comm_det
                     and k in ("weekly_max_loss", "weekly_warn_loss")
+                )
+                and not (
+                    pm_fence_lk_det and k in _PM_FENCE_CARD4_DOLLAR_KEYS
                 )
             ]
             if all(abs(curr_d[k] - full_d[k]) < 0.5 for k in cmp_keys):
@@ -81569,12 +82276,15 @@ def show_preflight_window(
         if is_in_trade_tamper_locked():
             return
         tamper_lk = is_tilt_streak_tamper_locked()
+        pm_fence_lk = is_pm_fence_tamper_locked()
         for k, val in preset_dict.items():
             if k in dollar_vars:
                 if tamper_lk and k in (
                     "consec_loss_min_dollars",
                     "consec_win_reset_dollars",
                 ):
+                    continue
+                if pm_fence_lk and k in _PM_FENCE_CARD4_DOLLAR_KEYS:
                     continue
                 dollar_vars[k].set(_fmt_ui_dollar(k, val))
         _enforce_commit_week_ui_clamps()
@@ -81642,9 +82352,10 @@ def show_preflight_window(
         if not isinstance(prof, dict):
             return False
         tamper_lk = is_tilt_streak_tamper_locked()
+        pm_fence_lk = is_pm_fence_tamper_locked()
         open_cd_lk = bool(tamper_lk and config.get("enable_open_cooldown", False))
         ao_lk = bool(
-            (tamper_lk or _has_active_real_lockout_for_tamper())
+            (tamper_lk or pm_fence_lk or _has_active_real_lockout_for_tamper())
             and not config.get("alarms_only_mode", False)
         )
         prev_ao = bool(var_alarms_only.get())
@@ -81670,7 +82381,8 @@ def show_preflight_window(
             var_mt_enable.set(bool(prof["enable_max_trades_per_day"]))
             var_mt_max.set(str(int(prof["max_trades_per_day"])))
             # Note: var_flatten_options is intentionally excluded from profiles
-            var_flatten.set(bool(prof["enable_auto_flatten"]))
+            if not (pm_fence_lk and bool(config.get("enable_auto_flatten", False))):
+                var_flatten.set(bool(prof["enable_auto_flatten"]))
             var_kill_tos.set(bool(prof["enable_kill_tos"]))
             var_kill_wb.set(bool(prof["enable_kill_webull"]))
             var_lock_os.set(bool(prof["enable_lock_os"]))
@@ -81687,9 +82399,11 @@ def show_preflight_window(
                 var_ignore_preexisting.set(
                     bool(prof["ignore_preexisting_positions"])
                 )
-            var_pm_w1_on.set(bool(prof["enable_pm_warn_1"]))
-            var_pm_w2_on.set(bool(prof["enable_pm_warn_2"]))
-            var_pm_lock_on.set(bool(prof["enable_pm_lock"]))
+            if not pm_fence_lk:
+                var_pm_w1_on.set(bool(prof["enable_pm_warn_1"]))
+                var_pm_w2_on.set(bool(prof["enable_pm_warn_2"]))
+                var_pm_lock_on.set(bool(prof["enable_pm_lock"]))
+                var_pm_fence_on.set(bool(prof["enable_pm_breach_fence"]))
             var_t1_w1_on.set(bool(prof["enable_t1_warn_1"]))
             var_t1_w2_on.set(bool(prof["enable_t1_warn_2"]))
             var_t2_on.set(bool(prof["enable_t2"]))
@@ -81700,6 +82414,8 @@ def show_preflight_window(
                     "consec_loss_min_dollars",
                     "consec_win_reset_dollars",
                 ):
+                    continue
+                if pm_fence_lk and dk in _PM_FENCE_CARD4_DOLLAR_KEYS:
                     continue
                 dollar_vars[dk].set(_fmt_ui_dollar(dk, prof[dk]))
             _enforce_commit_week_ui_clamps()
@@ -82386,6 +83102,7 @@ def show_preflight_window(
         "pm_w1_on": var_pm_w1_on,
         "pm_w2_on": var_pm_w2_on,
         "pm_lock_on": var_pm_lock_on,
+        "pm_fence_on": var_pm_fence_on,
         "t1_w1_on": var_t1_w1_on,
         "t1_w2_on": var_t1_w2_on,
         "t2_on": var_t2_on,
@@ -82447,9 +83164,10 @@ def show_preflight_window(
             return False
         cur = _collect_pf_undo_state()
         tamper_lk = is_tilt_streak_tamper_locked()
+        pm_fence_lk = is_pm_fence_tamper_locked()
         open_cd_lk = bool(tamper_lk and config.get("enable_open_cooldown", False))
         ao_lk = bool(
-            (tamper_lk or _has_active_real_lockout_for_tamper())
+            (tamper_lk or pm_fence_lk or _has_active_real_lockout_for_tamper())
             and not config.get("alarms_only_mode", False)
         )
         quit_chk_lk = _is_quit_confirm_tamper_locked()
@@ -82463,6 +83181,11 @@ def show_preflight_window(
             if ao_lk and k == "alarms_only":
                 continue
             if quit_chk_lk and k == "confirm_quit_lockout":
+                continue
+            if pm_fence_lk and (
+                k in ("pm_w1_on", "pm_w2_on", "pm_lock_on", "pm_fence_on", "reanchor")
+                or (k == "flatten" and bool(config.get("enable_auto_flatten", False)))
+            ):
                 continue
             if wk_comm_u:
                 if k == "weekly_enable":
@@ -82512,6 +83235,8 @@ def show_preflight_window(
                 "consec_loss_min_dollars",
                 "consec_win_reset_dollars",
             ):
+                continue
+            if pm_fence_lk and k in _PM_FENCE_CARD4_DOLLAR_KEYS:
                 continue
             if norm_d != snap["dollars"][k][1]:
                 return True
@@ -82600,9 +83325,10 @@ def show_preflight_window(
         if not isinstance(snap, dict):
             return
         tamper_lk = is_tilt_streak_tamper_locked()
+        pm_fence_lk = is_pm_fence_tamper_locked()
         open_cd_lk = bool(tamper_lk and config.get("enable_open_cooldown", False))
         ao_lk = bool(
-            (tamper_lk or _has_active_real_lockout_for_tamper())
+            (tamper_lk or pm_fence_lk or _has_active_real_lockout_for_tamper())
             and not config.get("alarms_only_mode", False)
         )
         quit_chk_lk = _is_quit_confirm_tamper_locked()
@@ -82622,6 +83348,11 @@ def show_preflight_window(
                 if open_cd_lk and k == "open_cd":
                     continue
                 if quit_chk_lk and k == "confirm_quit_lockout":
+                    continue
+                if pm_fence_lk and (
+                    k in ("pm_w1_on", "pm_w2_on", "pm_lock_on", "pm_fence_on", "reanchor")
+                    or (k == "flatten" and bool(config.get("enable_auto_flatten", False)))
+                ):
                     continue
                 val_b = bool(snap["bools"].get(k, False))
                 if k == "flatten_options":
@@ -82649,6 +83380,8 @@ def show_preflight_window(
                     "consec_loss_min_dollars",
                     "consec_win_reset_dollars",
                 ):
+                    continue
+                if pm_fence_lk and k in _PM_FENCE_CARD4_DOLLAR_KEYS:
                     continue
                 dollar_vars[k].set(snap["dollars"][k][0])
             if isinstance(snap.get("vw"), dict):
@@ -82686,6 +83419,7 @@ def show_preflight_window(
             return
         src = config.get("user_defaults") or DEFAULT_CONFIG
         tamper_lk = is_tilt_streak_tamper_locked()
+        pm_fence_lk = is_pm_fence_tamper_locked()
         _tilt_cd_popup_guard["suppress"] = True
         try:
             var_open_flat.set(
@@ -82753,15 +83487,16 @@ def show_preflight_window(
                 )
             )
             if not (
-                (tamper_lk or _has_active_real_lockout_for_tamper())
+                (tamper_lk or pm_fence_lk or _has_active_real_lockout_for_tamper())
                 and not config.get("alarms_only_mode", False)
             ):
                 var_alarms_only.set(
                     src.get("alarms_only_mode", DEFAULT_CONFIG["alarms_only_mode"])
                 )
-            var_flatten.set(
-                src.get("enable_auto_flatten", DEFAULT_CONFIG["enable_auto_flatten"])
-            )
+            if not (pm_fence_lk and bool(config.get("enable_auto_flatten", False))):
+                var_flatten.set(
+                    src.get("enable_auto_flatten", DEFAULT_CONFIG["enable_auto_flatten"])
+                )
             _opt_waiver_guard["suppress"] = True
             try:
                 var_flatten_options.set(
@@ -82904,15 +83639,24 @@ def show_preflight_window(
             )
         finally:
             _prefs_trace_state["suppress_user_toggle"] = False
-        var_pm_w1_on.set(
-            src.get("enable_pm_warn_1", DEFAULT_CONFIG["enable_pm_warn_1"])
-        )
-        var_pm_w2_on.set(
-            src.get("enable_pm_warn_2", DEFAULT_CONFIG["enable_pm_warn_2"])
-        )
-        var_pm_lock_on.set(
-            src.get("enable_pm_lock", DEFAULT_CONFIG["enable_pm_lock"])
-        )
+        if not pm_fence_lk:
+            var_pm_w1_on.set(
+                src.get("enable_pm_warn_1", DEFAULT_CONFIG["enable_pm_warn_1"])
+            )
+            var_pm_w2_on.set(
+                src.get("enable_pm_warn_2", DEFAULT_CONFIG["enable_pm_warn_2"])
+            )
+            var_pm_lock_on.set(
+                src.get("enable_pm_lock", DEFAULT_CONFIG["enable_pm_lock"])
+            )
+            var_pm_fence_on.set(
+                bool(
+                    src.get(
+                        "enable_pm_breach_fence",
+                        DEFAULT_CONFIG["enable_pm_breach_fence"],
+                    )
+                )
+            )
         var_t1_w1_on.set(
             src.get("enable_t1_warn_1", DEFAULT_CONFIG["enable_t1_warn_1"])
         )
@@ -83072,6 +83816,7 @@ def show_preflight_window(
                 "enable_pm_warn_1": bool(var_pm_w1_on.get()),
                 "enable_pm_warn_2": bool(var_pm_w2_on.get()),
                 "enable_pm_lock": bool(var_pm_lock_on.get()),
+                "enable_pm_breach_fence": bool(var_pm_fence_on.get()),
                 "enable_t1_warn_1": bool(var_t1_w1_on.get()),
                 "enable_t1_warn_2": bool(var_t1_w2_on.get()),
                 "enable_t2": bool(var_t2_on.get()),
@@ -83110,6 +83855,8 @@ def show_preflight_window(
     def save_and_launch():
         global settings_win_open, triggered_alarms, first_poll_of_launch
         global force_reanchor, _manual_reanchor_pending, is_locked_down, active_breach_source, _active_breach_was_enforced
+        global pm_breach_fenced, _pending_pm_fence_rth_handover
+        global _pm_fence_930_cancel_retries, _pm_fence_930_defer_logged
         global _pending_reanchor_curve_seed, pending_baseline_revert, pending_baseline_revert_done_today
         global last_breach_trigger_net_pnl, _breach_pin_rt_pending, _breach_pin_retired, _lock_from_presync_save
         global _presync_rearm_token
@@ -83467,6 +84214,8 @@ def show_preflight_window(
                 global _restored_has_open_pos_snapshot, current_upside_tier
                 global _cold_session_reconstructed, _cold_recon_unlaunched
                 global _cold_recon_ctx_cache, _cold_recon_unverified_state, force_reanchor
+                global pm_breach_fenced, _pending_pm_fence_rth_handover
+                global _pm_fence_930_cancel_retries, _pm_fence_930_defer_logged
                 last_flat_equity = start_equity
                 max_equity = start_equity
                 daily_max_equity = start_equity
@@ -83490,6 +84239,10 @@ def show_preflight_window(
                 _launch_flatten_now_pending = None
                 has_reset_at_open = False
                 has_reset_at_close = False
+                pm_breach_fenced = False
+                _pending_pm_fence_rth_handover = False
+                _pm_fence_930_cancel_retries = 0
+                _pm_fence_930_defer_logged = False
                 net_at_rth_open = None
                 net_at_rth_close = None
                 current_upside_tier = 1
@@ -83803,6 +84556,7 @@ def show_preflight_window(
             new_cfg["enable_pm_warn_1"] = bool(var_pm_w1_on.get())
             new_cfg["enable_pm_warn_2"] = bool(var_pm_w2_on.get())
             new_cfg["enable_pm_lock"] = bool(var_pm_lock_on.get())
+            new_cfg["enable_pm_breach_fence"] = bool(var_pm_fence_on.get())
             new_cfg["enable_t1_warn_1"] = bool(var_t1_w1_on.get())
             new_cfg["enable_t1_warn_2"] = bool(var_t1_w2_on.get())
             new_cfg["enable_t2"] = bool(var_t2_on.get())
@@ -83826,6 +84580,102 @@ def show_preflight_window(
             new_cfg["signed_tier_stops"] = True
 
             s_key_sl = get_session_key(chosen_b, active_adapter.account_id)
+            saved_target_sv_sl = (
+                config.get("account_sessions", {}).get(s_key_sl)
+                if (
+                    s_key_sl
+                    and isinstance(config.get("account_sessions"), dict)
+                )
+                else None
+            )
+            is_live_hud_target_sl = bool(
+                parent is not None
+                and chosen_b != "DEMO"
+                and (
+                    chosen_b,
+                    str(getattr(active_adapter, "account_id", "") or ""),
+                )
+                == (_pf_opened_broker_name, _pf_opened_account_id)
+            )
+            pm_fenced_for_target = bool(
+                chosen_b != "DEMO"
+                and not is_demo_mode_active(active_adapter)
+                and (
+                    is_pm_breach_fence_active()
+                    if is_live_hud_target_sl
+                    else (
+                        _is_stored_session_pm_fenced_now(saved_target_sv_sl)
+                        or (
+                            _get_rulebook_window_tag() == "PRE_MARKET"
+                            and is_pm_breach_fence_active()
+                            and (
+                                not s_key_sl
+                                or (
+                                    chosen_b,
+                                    str(
+                                        getattr(
+                                            active_adapter, "account_id", ""
+                                        )
+                                        or ""
+                                    ),
+                                )
+                                == (_pf_opened_broker_name, _pf_opened_account_id)
+                            )
+                        )
+                    )
+                )
+            )
+            if pm_fenced_for_target:
+                new_cfg["enable_pm_breach_fence"] = True
+                new_cfg["pm_max_loss"] = abs(
+                    float(
+                        config.get("pm_max_loss", DEFAULT_CONFIG["pm_max_loss"])
+                    )
+                )
+                new_cfg["enable_pm_warn_1"] = bool(
+                    config.get(
+                        "enable_pm_warn_1", DEFAULT_CONFIG["enable_pm_warn_1"]
+                    )
+                )
+                new_cfg["pm_warn_1"] = abs(
+                    float(config.get("pm_warn_1", DEFAULT_CONFIG["pm_warn_1"]))
+                )
+                new_cfg["enable_pm_warn_2"] = bool(
+                    config.get(
+                        "enable_pm_warn_2", DEFAULT_CONFIG["enable_pm_warn_2"]
+                    )
+                )
+                new_cfg["pm_warn_2"] = abs(
+                    float(config.get("pm_warn_2", DEFAULT_CONFIG["pm_warn_2"]))
+                )
+                new_cfg["enable_pm_lock"] = bool(
+                    config.get(
+                        "enable_pm_lock", DEFAULT_CONFIG["enable_pm_lock"]
+                    )
+                )
+                new_cfg["pm_lock_trigger"] = abs(
+                    float(
+                        config.get(
+                            "pm_lock_trigger", DEFAULT_CONFIG["pm_lock_trigger"]
+                        )
+                    )
+                )
+                new_cfg["pm_trail_cushion"] = abs(
+                    float(
+                        config.get(
+                            "pm_trail_cushion",
+                            DEFAULT_CONFIG["pm_trail_cushion"],
+                        )
+                    )
+                )
+                new_cfg["alarms_only_mode"] = bool(
+                    config.get("alarms_only_mode", False)
+                )
+                if bool(config.get("enable_auto_flatten", False)):
+                    new_cfg["enable_auto_flatten"] = True
+                var_reanchor.set(False)
+                var_revert_baseline.set(False)
+                var_revert_done_today.set(False)
             if new_cfg.get("enable_weekly_loss_limit", False):
                 if float(new_cfg.get("weekly_max_loss", 0.0) or 0.0) <= 0.0:
                     hide_all_tooltips()
@@ -84253,6 +85103,7 @@ def show_preflight_window(
             _sl_cur_acct = str(getattr(active_adapter, "account_id", "") or "")
             _sl_reanchor_accepted = bool(
                 var_reanchor.get()
+                and not pm_fenced_for_target
                 and not _is_rezero_blocked_by_tilt_streak()
                 and not _is_rezero_blocked_by_danger_zone()
             )
@@ -84296,6 +85147,7 @@ def show_preflight_window(
 
             if (
                 var_reanchor.get()
+                and not pm_fenced_for_target
                 and not _is_rezero_blocked_by_tilt_streak()
                 and not _is_rezero_blocked_by_danger_zone()
             ):
@@ -84490,6 +85342,10 @@ def show_preflight_window(
                     == get_week_start_str()
                 )
                 is_locked_down = bool(wk_still_latched_rz)
+                pm_breach_fenced = False
+                _pending_pm_fence_rth_handover = False
+                _pm_fence_930_cancel_retries = 0
+                _pm_fence_930_defer_logged = False
                 active_breach_source = (
                     "WEEKLY_CARRYOVER" if wk_still_latched_rz else ""
                 )
@@ -84711,6 +85567,8 @@ def show_preflight_window(
                     )
                 keep_locked = bool(
                     wk_latched_sl
+                    or pm_fenced_for_target
+                    or (was_ld and pm_breach_fenced)
                     or (
                         eff_check_eq is not None
                         and new_floor is not None
@@ -84757,6 +85615,24 @@ def show_preflight_window(
                         )
                     else:
                         _active_breach_was_enforced = False
+                    if (
+                        pm_fenced_for_target
+                        or (
+                            (was_ld or not presync_save)
+                            and _get_rulebook_window_tag() == "PRE_MARKET"
+                            and bool(
+                                new_cfg.get("enable_pm_breach_fence", False)
+                            )
+                            and not bool(
+                                apply_commit_week_action_clamps(
+                                    new_cfg, s_key=s_key or None
+                                )[0]
+                            )
+                            and active_breach_source
+                            not in ("DONE_RESTORE", "WEEKLY_CARRYOVER")
+                        )
+                    ):
+                        pm_breach_fenced = True
                     if (
                         (not was_ld)
                         and (not presync_save)
@@ -84833,7 +85709,10 @@ def show_preflight_window(
                         f"New positions will be force-flattened until Daily Stop is raised or Re-Zeroed{_rb_notice_sfx}."
                         if (
                             not new_cfg.get("alarms_only_mode", False)
-                            and new_cfg.get("enable_auto_flatten", False)
+                            and (
+                                new_cfg.get("enable_auto_flatten", False)
+                                or is_pm_breach_fence_active()
+                            )
                         )
                         else f"Daily Stop remains BREACHED / DISARMED after Settings save "
                         f"(Breach Net PnL {format_dollar(shown_net_chk)} vs "
@@ -84841,7 +85720,16 @@ def show_preflight_window(
                         f"Card 1 Trade/Tilt Stops remain active.",
                     )
                 else:
+                    _keep_pending_rth_ho = bool(
+                        _pending_pm_fence_rth_handover
+                        and not has_reset_at_open
+                        and _get_rulebook_window_tag() == "RTH"
+                    )
                     is_locked_down = False
+                    pm_breach_fenced = False
+                    _pending_pm_fence_rth_handover = _keep_pending_rth_ho
+                    _pm_fence_930_cancel_retries = 0
+                    _pm_fence_930_defer_logged = False
                     active_breach_source = ""
                     _active_breach_was_enforced = False
                     last_breach_trigger_net_pnl = None
@@ -84888,6 +85776,11 @@ def show_preflight_window(
                         existing_s = None
                     _sl_latch_fields = {
                         "is_locked_down": bool(is_locked_down),
+                        "pm_breach_fenced": bool(
+                            (pm_breach_fenced or _pending_pm_fence_rth_handover)
+                            and is_locked_down
+                            and not has_reset_at_open
+                        ),
                         "breach_date": _sl_today_latch if is_locked_down else "",
                         "breach_source": (
                             (active_breach_source or "LIVE")
@@ -90179,6 +91072,16 @@ def show_preflight_window(
             )
             var_reanchor.set(False)
             return
+        if is_pm_fence_tamper_locked():
+            messagebox.showwarning(
+                "Locked — Pre-Market Breach Fence Active",
+                "Re-Zero is locked because your Pre-Market Breach Fence is active.\n\n"
+                "Pre-Market trading is fenced off until 9:30 AM ET, when your Regular Hours "
+                "(Card 5) rulebook takes over automatically.",
+                parent=pf,
+            )
+            var_reanchor.set(False)
+            return
         if _is_rezero_blocked_by_tilt_streak():
             cur_s, req_l, next_s, _full_s, _is_en = get_loss_streak_status()
             messagebox.showwarning(
@@ -90243,6 +91146,7 @@ def show_preflight_window(
             "🔒 In Trade",
             "🔒 Committed",
             "🔒 Done Today",
+            "🔒 PM Fenced",
         ),
         command=_on_click_reanchor_pill,
     )
@@ -91089,8 +91993,10 @@ def show_preflight_window(
         if not is_only_in_trade_locked():
             staged_commit_updates = {}
             try:
-                staged_commit_updates["alarms_only_mode"] = bool(
-                    var_alarms_only.get()
+                staged_commit_updates["alarms_only_mode"] = (
+                    bool(config.get("alarms_only_mode", False))
+                    if (_is_alarms_only_tamper_locked() or is_pm_fence_tamper_locked())
+                    else bool(var_alarms_only.get())
                 )
                 staged_commit_updates["enable_open_flatten"] = bool(
                     var_open_flat.get()
@@ -91204,6 +92110,9 @@ def show_preflight_window(
                 staged_commit_updates["enable_pm_lock"] = bool(
                     var_pm_lock_on.get()
                 )
+                staged_commit_updates["enable_pm_breach_fence"] = bool(
+                    var_pm_fence_on.get()
+                )
                 staged_commit_updates["enable_t1_warn_1"] = bool(
                     var_t1_w1_on.get()
                 )
@@ -91225,6 +92134,45 @@ def show_preflight_window(
                     staged_commit_updates["consec_win_reset_dollars"] = abs(
                         float(config.get("consec_win_reset_dollars", 10.0))
                     )
+                if is_pm_fence_tamper_locked():
+                    staged_commit_updates["alarms_only_mode"] = bool(
+                        config.get("alarms_only_mode", False)
+                    )
+                    staged_commit_updates["enable_pm_breach_fence"] = True
+                    staged_commit_updates["pm_max_loss"] = abs(
+                        float(config.get("pm_max_loss", DEFAULT_CONFIG["pm_max_loss"]))
+                    )
+                    staged_commit_updates["enable_pm_warn_1"] = bool(
+                        config.get("enable_pm_warn_1", DEFAULT_CONFIG["enable_pm_warn_1"])
+                    )
+                    staged_commit_updates["pm_warn_1"] = abs(
+                        float(config.get("pm_warn_1", DEFAULT_CONFIG["pm_warn_1"]))
+                    )
+                    staged_commit_updates["enable_pm_warn_2"] = bool(
+                        config.get("enable_pm_warn_2", DEFAULT_CONFIG["enable_pm_warn_2"])
+                    )
+                    staged_commit_updates["pm_warn_2"] = abs(
+                        float(config.get("pm_warn_2", DEFAULT_CONFIG["pm_warn_2"]))
+                    )
+                    staged_commit_updates["enable_pm_lock"] = bool(
+                        config.get("enable_pm_lock", DEFAULT_CONFIG["enable_pm_lock"])
+                    )
+                    staged_commit_updates["pm_lock_trigger"] = abs(
+                        float(
+                            config.get(
+                                "pm_lock_trigger", DEFAULT_CONFIG["pm_lock_trigger"]
+                            )
+                        )
+                    )
+                    staged_commit_updates["pm_trail_cushion"] = abs(
+                        float(
+                            config.get(
+                                "pm_trail_cushion", DEFAULT_CONFIG["pm_trail_cushion"]
+                            )
+                        )
+                    )
+                    if bool(config.get("enable_auto_flatten", False)):
+                        staged_commit_updates["enable_auto_flatten"] = True
             except ValueError as commit_val_err:
                 hide_all_tooltips()
                 messagebox.showerror(
@@ -91388,6 +92336,18 @@ def show_preflight_window(
                 fg="#6ee7b7",
                 disabledforeground="#6ee7b7",
                 state="disabled",
+            )
+        elif is_pm_fence_tamper_locked():
+            btn_reanchor_pill.config(
+                text="🔒 PM Fenced",
+                fill_color="#2a1d0d",
+                fill_top_color="#382712",
+                border_color="#b45309",
+                hover_fill="#362511",
+                hover_fill_top="#453016",
+                hover_border="#f59e0b",
+                fg="#fde68a",
+                state="normal",
             )
         elif var_reanchor.get():
             btn_reanchor_pill.config(
@@ -96793,6 +97753,26 @@ def show_preflight_window(
         )
     )
     _accentuate_max_loss_row(lbl_pm_max, ent_pm_max)
+    cb_pm_fence = make_glass_checkbutton(
+        lbl_pm_max.master,
+        text="Fence Pre-Market → 9:30 AM",
+        variable=var_pm_fence_on,
+        font=("Arial", 10, "bold"),
+        fg="#dce4ee",
+        bg="#131922",
+        anchor="w",
+    )
+    cb_pm_fence.grid(row=0, column=2, columnspan=2, sticky="w")
+    attach_tooltip(
+        cb_pm_fence,
+        "Fence Off Pre-Market After Breach (Until 9:30 AM ET):\n"
+        "• Keeps a morning mistake contained to Pre-Market so you still arrive fresh for the opening bell.\n"
+        "• If your Pre-Market Daily Stop triggers (before 9:30 AM ET), Enforcer auto-flattens equities\n"
+        "  (even if Card 2 Auto-Flatten is OFF), suppresses the post-lockout Raise Limits popup,\n"
+        "  and locks Card 4 + Re-Zero until 9:30 AM ET (Card 5 Regular Hours stays editable).\n"
+        "• At 9:30 AM ET, any resting unfilled orders are swept and the fence lifts cleanly if your\n"
+        "  Regular Hours (Card 5) limit is wider (never auto-flattens options outside Card 2 + RTH).",
+    )
     cb_pm_w1, ent_pm_w1, cb_pm_w2, ent_pm_w2 = make_dual_field_row(
         c4,
         "Warning Alarm 1 ($):",
@@ -96963,13 +97943,18 @@ def show_preflight_window(
             _now_et_rh = get_eastern_now()
             _d_rh = _now_et_rh.strftime("%Y-%m-%d")
             _idle_t_rh, _idle_fg_rh = _compute_pf_idle_status(_now_et_rh)
+            _win_tag_rh = _get_rulebook_window_tag(_now_et_rh)
+            _pm_fenced_rh = bool(pm_breach_fenced)
             _sig_rh = (
                 _d_rh,
                 is_nyse_early_close_day(_now_et_rh),
                 _idle_t_rh,
                 _idle_fg_rh,
+                _win_tag_rh,
+                _pm_fenced_rh,
             )
             if _sig_rh != _pf_sched_state["sig"]:
+                _prev_sig_rh = _pf_sched_state["sig"]
                 _date_rolled = bool(
                     _pf_sched_state["date"] and _pf_sched_state["date"] != _d_rh
                 )
@@ -96978,6 +97963,14 @@ def show_preflight_window(
                 if _c4_sub is not None:
                     _c4_sub.config(text=build_preflight_card4_subtitle(_now_et_rh))
                 _refresh_card3_prefs_summary()
+                if (
+                    isinstance(_prev_sig_rh, tuple)
+                    and len(_prev_sig_rh) >= 6
+                    and (_prev_sig_rh[4], _prev_sig_rh[5])
+                    != (_win_tag_rh, _pm_fenced_rh)
+                ):
+                    refresh_smart_dimming()
+                    _refresh_reanchor_pill()
                 if (
                     default_status_lbl is not None
                     and default_status_lbl.winfo_exists()
@@ -98450,6 +99443,7 @@ def show_preflight_window(
             return
         in_trade_locked = is_in_trade_tamper_locked()
         tamper_locked = is_tilt_streak_tamper_locked()
+        pm_fence_locked = is_pm_fence_tamper_locked()
 
         if in_trade_locked:
             _tamper_sync_guard["busy"] = True
@@ -98529,6 +99523,9 @@ def show_preflight_window(
                 var_pm_w1_on.set(bool(config.get("enable_pm_warn_1", True)))
                 var_pm_w2_on.set(bool(config.get("enable_pm_warn_2", True)))
                 var_pm_lock_on.set(bool(config.get("enable_pm_lock", True)))
+                var_pm_fence_on.set(
+                    bool(config.get("enable_pm_breach_fence", False))
+                )
                 var_t1_w1_on.set(bool(config.get("enable_t1_warn_1", True)))
                 var_t1_w2_on.set(bool(config.get("enable_t1_warn_2", True)))
                 var_t2_on.set(bool(config.get("enable_t2", True)))
@@ -98586,6 +99583,50 @@ def show_preflight_window(
                         )
                     if _is_rezero_blocked_by_tilt_streak() and var_reanchor.get():
                         var_reanchor.set(False)
+                if pm_fence_locked:
+                    if (
+                        not config.get("alarms_only_mode", False)
+                        and var_alarms_only.get()
+                    ):
+                        var_alarms_only.set(False)
+                    if (
+                        bool(config.get("enable_auto_flatten", False))
+                        and not var_flatten.get()
+                    ):
+                        var_flatten.set(True)
+                    var_pm_fence_on.set(True)
+                    var_pm_w1_on.set(
+                        bool(
+                            config.get(
+                                "enable_pm_warn_1",
+                                DEFAULT_CONFIG["enable_pm_warn_1"],
+                            )
+                        )
+                    )
+                    var_pm_w2_on.set(
+                        bool(
+                            config.get(
+                                "enable_pm_warn_2",
+                                DEFAULT_CONFIG["enable_pm_warn_2"],
+                            )
+                        )
+                    )
+                    var_pm_lock_on.set(
+                        bool(
+                            config.get(
+                                "enable_pm_lock",
+                                DEFAULT_CONFIG["enable_pm_lock"],
+                            )
+                        )
+                    )
+                    for _pm_dk in _PM_FENCE_CARD4_DOLLAR_KEYS:
+                        dollar_vars[_pm_dk].set(
+                            _fmt_ui_dollar(
+                                _pm_dk,
+                                config.get(_pm_dk, DEFAULT_CONFIG[_pm_dk]),
+                            )
+                        )
+                    var_reanchor.set(False)
                 if _is_rezero_blocked_by_danger_zone() and var_reanchor.get():
                     var_reanchor.set(False)
                 if _is_alarms_only_tamper_locked() and var_alarms_only.get():
@@ -98836,6 +99877,12 @@ def show_preflight_window(
             _style_locked_entry(ent_pm_w2, bool(var_pm_w2_on.get()))
             lbl_pm_max.config(fg="#fbbf24")
             _style_locked_entry(ent_pm_max, True)
+            cb_pm_fence.config(
+                state="disabled",
+                disabledforeground=(
+                    "#fde68a" if var_pm_fence_on.get() else "#526070"
+                ),
+            )
             cb_pm_lock.config(
                 state="disabled",
                 disabledforeground=(
@@ -98906,6 +99953,7 @@ def show_preflight_window(
             cb_pm_w1,
             cb_pm_w2,
             cb_pm_lock,
+            cb_pm_fence,
             cb_t1_w1,
             cb_t1_w2,
         ):
@@ -99066,7 +100114,9 @@ def show_preflight_window(
             _refresh_session_pacing_btn_style(in_trade_locked=False)
 
             _, _wk_comm_sd, _, _lk_a_sd = _get_pf_commit_week_state()
-            if bool(_lk_a_sd.get("auto_flatten", False)):
+            if bool(_lk_a_sd.get("auto_flatten", False)) or (
+                pm_fence_locked and bool(config.get("enable_auto_flatten", False))
+            ):
                 cb_day_flat.config(
                     state="disabled",
                     fg="#fde68a",
@@ -99131,32 +100181,78 @@ def show_preflight_window(
                     lbl_daily_lock_mins.config(fg="#526070")
             _refresh_weekly_limit_btn_style(in_trade_locked=False)
 
-        # Card 4: Pre-Market Warning Alarms & Profit Lock
-        cb_pm_w1.config(
-            state="normal",
-            fg="#dce4ee" if var_pm_w1_on.get() else "#526070",
-        )
-        ent_pm_w1.config(state="normal" if var_pm_w1_on.get() else "disabled")
-        cb_pm_w2.config(
-            state="normal",
-            fg="#dce4ee" if var_pm_w2_on.get() else "#526070",
-        )
-        ent_pm_w2.config(state="normal" if var_pm_w2_on.get() else "disabled")
-        cb_pm_lock.config(state="normal")
-        if var_pm_lock_on.get():
-            cb_pm_lock.config(fg="#4ec994")
-            lbl_pm_trig.config(fg="#97a7b9")
-            ent_pm_trig.config(state="normal")
-            lbl_pm_arrow.config(fg="#64748b")
-            lbl_pm_trail.config(fg="#97a7b9")
-            ent_pm_trail.config(state="normal")
+        # Card 4: Pre-Market Warning Alarms, Breach Fence & Profit Lock
+        if pm_fence_locked:
+            cb_pm_w1.config(
+                state="disabled",
+                disabledforeground=(
+                    "#fde68a" if var_pm_w1_on.get() else "#526070"
+                ),
+            )
+            _style_locked_entry(ent_pm_w1, bool(var_pm_w1_on.get()))
+            cb_pm_w2.config(
+                state="disabled",
+                disabledforeground=(
+                    "#fde68a" if var_pm_w2_on.get() else "#526070"
+                ),
+            )
+            _style_locked_entry(ent_pm_w2, bool(var_pm_w2_on.get()))
+            lbl_pm_max.config(fg="#fbbf24")
+            _style_locked_entry(ent_pm_max, True)
+            cb_pm_fence.config(
+                state="disabled",
+                disabledforeground="#fde68a",
+            )
+            cb_pm_lock.config(
+                state="disabled",
+                disabledforeground=(
+                    "#fde68a" if var_pm_lock_on.get() else "#526070"
+                ),
+            )
+            lbl_pm_trig.config(
+                fg="#fbbf24" if var_pm_lock_on.get() else "#526070"
+            )
+            _style_locked_entry(ent_pm_trig, bool(var_pm_lock_on.get()))
+            lbl_pm_arrow.config(
+                fg="#fbbf24" if var_pm_lock_on.get() else "#526070"
+            )
+            lbl_pm_trail.config(
+                fg="#fbbf24" if var_pm_lock_on.get() else "#526070"
+            )
+            _style_locked_entry(ent_pm_trail, bool(var_pm_lock_on.get()))
         else:
-            cb_pm_lock.config(fg="#526070")
-            lbl_pm_trig.config(fg="#526070")
-            ent_pm_trig.config(state="disabled")
-            lbl_pm_arrow.config(fg="#3b4756")
-            lbl_pm_trail.config(fg="#526070")
-            ent_pm_trail.config(state="disabled")
+            if var_alarms_only.get():
+                cb_pm_fence.config(state="disabled", fg="#526070")
+            else:
+                cb_pm_fence.config(
+                    state="normal",
+                    fg="#7dd3fc" if var_pm_fence_on.get() else "#dce4ee",
+                )
+            cb_pm_w1.config(
+                state="normal",
+                fg="#dce4ee" if var_pm_w1_on.get() else "#526070",
+            )
+            ent_pm_w1.config(state="normal" if var_pm_w1_on.get() else "disabled")
+            cb_pm_w2.config(
+                state="normal",
+                fg="#dce4ee" if var_pm_w2_on.get() else "#526070",
+            )
+            ent_pm_w2.config(state="normal" if var_pm_w2_on.get() else "disabled")
+            cb_pm_lock.config(state="normal")
+            if var_pm_lock_on.get():
+                cb_pm_lock.config(fg="#4ec994")
+                lbl_pm_trig.config(fg="#97a7b9")
+                ent_pm_trig.config(state="normal")
+                lbl_pm_arrow.config(fg="#64748b")
+                lbl_pm_trail.config(fg="#97a7b9")
+                ent_pm_trail.config(state="normal")
+            else:
+                cb_pm_lock.config(fg="#526070")
+                lbl_pm_trig.config(fg="#526070")
+                ent_pm_trig.config(state="disabled")
+                lbl_pm_arrow.config(fg="#3b4756")
+                lbl_pm_trail.config(fg="#526070")
+                ent_pm_trail.config(state="disabled")
 
         # Card 5: RTH Tier 1 Warning Alarms & Profit Ratchet Tiers 2-4
         cb_t1_w1.config(
@@ -99203,7 +100299,7 @@ def show_preflight_window(
         var_weekly_enable,
         var_weekly_mode,
         var_weekly_warn_on,
-        var_pm_w1_on, var_pm_w2_on, var_pm_lock_on,
+        var_pm_w1_on, var_pm_w2_on, var_pm_lock_on, var_pm_fence_on,
         var_t1_w1_on, var_t1_w2_on, var_t2_on, var_t3_on, var_t4_on
     ):
         trace_var.trace_add("write", refresh_smart_dimming)
@@ -99259,6 +100355,7 @@ def show_preflight_window(
         var_pm_w1_on,
         var_pm_w2_on,
         var_pm_lock_on,
+        var_pm_fence_on,
         var_t1_w1_on,
         var_t1_w2_on,
         var_t2_on,
@@ -99299,6 +100396,7 @@ def show_preflight_window(
         "only_in_trade": is_only_in_trade_locked(),
         "open_trade": _is_open_daytrade_now(),
         "dz_locked": _is_danger_zone_tamper_locked(),
+        "pm_fenced": is_pm_fence_tamper_locked(),
     }
 
     def _tick_preflight_streak():
@@ -99315,12 +100413,14 @@ def show_preflight_window(
             now_only_in_trade = is_only_in_trade_locked()
             now_open_trade = _is_open_daytrade_now()
             now_dz_locked = _is_danger_zone_tamper_locked()
+            now_pm_fenced = is_pm_fence_tamper_locked()
             if (
                 now_locked != _pf_streak_prev_locked["val"]
                 or now_in_trade != _pf_streak_prev_locked["in_trade"]
                 or now_only_in_trade != _pf_streak_prev_locked["only_in_trade"]
                 or now_open_trade != _pf_streak_prev_locked["open_trade"]
                 or now_dz_locked != _pf_streak_prev_locked["dz_locked"]
+                or now_pm_fenced != _pf_streak_prev_locked["pm_fenced"]
             ):
                 was_only_in_trade = _pf_streak_prev_locked["only_in_trade"]
                 was_open_trade = _pf_streak_prev_locked["open_trade"]
@@ -99329,7 +100429,9 @@ def show_preflight_window(
                 _pf_streak_prev_locked["only_in_trade"] = now_only_in_trade
                 _pf_streak_prev_locked["open_trade"] = now_open_trade
                 _pf_streak_prev_locked["dz_locked"] = now_dz_locked
+                _pf_streak_prev_locked["pm_fenced"] = now_pm_fenced
                 refresh_smart_dimming()
+                _refresh_reanchor_pill()
                 _refresh_ignored_positions_pill()
                 _render_card3_telemetry_live(force=True)
                 tr_log, tr_txt, tr_fg = _resolve_preflight_in_trade_transition(
@@ -99476,6 +100578,7 @@ def show_preflight_window(
             "enable_pm_warn_1": bool(var_pm_w1_on.get()),
             "enable_pm_warn_2": bool(var_pm_w2_on.get()),
             "enable_pm_lock": bool(var_pm_lock_on.get()),
+            "enable_pm_breach_fence": bool(var_pm_fence_on.get()),
             "pm_warn_1": dollar_vars["pm_warn_1"].get(),
             "pm_warn_2": dollar_vars["pm_warn_2"].get(),
             "pm_max_loss": dollar_vars["pm_max_loss"].get(),
@@ -101157,8 +102260,17 @@ def show_preflight_window(
             kwb_eff_dlg,
             los_eff_dlg,
             _,
-        ) = apply_commit_week_action_clamps(config)
-        ff_armed = bool(is_sim or (not ao_eff_dlg and flat_eff_dlg))
+            _,
+        ) = get_effective_daily_breach_actions(
+            config, window_tag=_get_rulebook_window_tag()
+        )
+        ff_armed = bool(
+            is_sim
+            or (
+                not ao_eff_dlg
+                and (flat_eff_dlg or is_pm_breach_fence_active())
+            )
+        )
         any_daily_enf_dlg = bool(
             is_sim
             or (
@@ -101243,7 +102355,11 @@ def show_preflight_window(
                     pass
                 if mute_btn is not None and not alarm_active and not cooldown_active:
                     apply_idle_button_config(mute_btn)
-            if not is_tilt_streak_tamper_locked() and not is_in_trade_tamper_locked():
+            if (
+                not is_tilt_streak_tamper_locked()
+                and not is_in_trade_tamper_locked()
+                and not is_pm_fence_tamper_locked()
+            ):
                 var_reanchor.set(True)
             _restore_pf_modal_focus(dlg)
 
@@ -101525,7 +102641,13 @@ def show_preflight_window(
         txt_box.insert("end", "─" * 78 + "\n", "div_line")
 
         comm_now = is_committed_for_today()
-        any_locked_dlg = bool(comm_now or wk_comm_dlg)
+        pm_fence_dlg = bool(
+            not is_sim
+            and not is_wk_breach_dlg
+            and not is_demo_mode_active()
+            and is_pm_breach_fence_active()
+        )
+        any_locked_dlg = bool(comm_now or wk_comm_dlg or pm_fence_dlg)
         txt_box.insert(
             "end",
             (
@@ -101535,12 +102657,16 @@ def show_preflight_window(
                     "🔒  2. RULEBOOK COMMITTED FOR TODAY — LOCKED UNTIL MIDNIGHT ET\n"
                     if comm_now
                     else (
-                        "✔  2. HOW WEEKLY POST-BREACH PROTECTION WORKS\n"
-                        if is_wk_breach_dlg
+                        "🔒  2. PRE-MARKET FENCED OFF UNTIL 9:30 AM ET\n"
+                        if pm_fence_dlg
                         else (
-                            "✔  2. TO UNLOCK & RESUME TRADING TODAY\n"
-                            if ff_armed
-                            else "✔  2. TO RE-ARM YOUR DAILY STOP TODAY\n"
+                            "✔  2. HOW WEEKLY POST-BREACH PROTECTION WORKS\n"
+                            if is_wk_breach_dlg
+                            else (
+                                "✔  2. TO UNLOCK & RESUME TRADING TODAY\n"
+                                if ff_armed
+                                else "✔  2. TO RE-ARM YOUR DAILY STOP TODAY\n"
+                            )
                         )
                     )
                 )
@@ -101572,6 +102698,21 @@ def show_preflight_window(
                     "    • Your session remains protected in Post-Breach Lockout for the rest of today's session.\n"
                     if ff_armed
                     else "    • Your Daily Stop remains latched in BREACHED status until 00:00 Midnight ET (Card 1 Trade/Tilt Stops stay active).\n",
+                    ("body",),
+                ),
+            ]
+        elif pm_fence_dlg:
+            s2_spans = [
+                ("    • Because ", ("body",)),
+                (" Fence Pre-Market → 9:30 AM ", ("body", "pill_blue")),
+                (" is active, Card 4 limits and ", ("body",)),
+                (" ↺ Re-Zero Baseline ", ("body", "pill_blue")),
+                ("\n      stay locked until ", ("body",)),
+                (" 9:30 AM ET ", ("body", "pill_amber")),
+                (" — keeping a Pre-Market mistake contained before the opening bell.\n", ("body",)),
+                (
+                    "    • Any new equity position opened before 9:30 AM ET is immediately auto-flattened.\n"
+                    "      Your Regular Hours (Card 5) rulebook stays editable and takes over cleanly at 9:30 AM ET.\n",
                     ("body",),
                 ),
             ]
@@ -101735,6 +102876,7 @@ def show_preflight_window(
 
         if (
             not is_wk_breach_dlg
+            and not pm_fence_dlg
             and not is_tilt_streak_tamper_locked()
             and not is_in_trade_tamper_locked()
         ):
@@ -102875,21 +104017,12 @@ def _get_hud_breach_banner_text(n_cols=None):
             ),
             ("Arial", 9, "bold"),
         )
-    if n_cols <= 2:
-        return (
-            "🚨 [PREVIEW] BREACH MODE" if is_prev_sim else "🚨 DAILY BREACH MODE",
-            ("Arial", 10, "bold"),
-            (
-                "VISUAL PREVIEW · CLICK TO EXIT ✕"
-                if is_prev_sim
-                else (
-                    "OS LOCK TIMER ACTIVE"
-                    if live_cd_locked
-                    else "NEW TRADES AUTO-FLATTENED · RAISE LIMITS"
-                )
-            ),
-            ("Arial", 8, "bold"),
-        )
+    pm_fence_banner_now = bool(
+        not is_prev_sim
+        and not demo_now
+        and not wk_breach_now
+        and is_pm_breach_fence_active()
+    )
     live_trig_tag_3 = ""
     live_trig_tag_4 = ""
     live_trig_tag_5 = ""
@@ -102912,6 +104045,67 @@ def _get_hud_breach_banner_text(n_cols=None):
             live_trig_tag_3 = f"HIT {t_s} NET · "
             live_trig_tag_4 = f"Triggered at {t_s} Net  ·  "
             live_trig_tag_5 = f"Triggered at {t_s} Net  ·  "
+
+    if pm_fence_banner_now:
+        if n_cols <= 2:
+            return (
+                "🔒 PM FENCED → 9:30",
+                ("Arial", 10, "bold"),
+                (
+                    "OS LOCK TIMER ACTIVE"
+                    if live_cd_locked
+                    else "AUTO-FLATTEN UNTIL RTH"
+                ),
+                ("Arial", 8, "bold"),
+            )
+        if n_cols == 3:
+            return (
+                "🔒 PRE-MARKET FENCED OFF — LOCKOUT MODE",
+                ("Arial", 10, "bold"),
+                (
+                    "OS LOCK COOLDOWN ACTIVE · SETTINGS UNLOCKS AFTER TIMER"
+                    if live_cd_locked
+                    else f"{live_trig_tag_3}AUTO-FLATTENED UNTIL 9:30 AM RTH"
+                ),
+                ("Arial", 8, "bold"),
+            )
+        if n_cols == 4:
+            return (
+                "🔒 PRE-MARKET FENCED OFF — NEW POSITIONS AUTO-FLATTENED",
+                ("Arial", 11, "bold"),
+                (
+                    "OS Lock Cooldown Active — '⚙ SETTINGS' unlocks when timer finishes"
+                    if live_cd_locked
+                    else f"{live_trig_tag_4}Locked Until 9:30 AM ET (RTH Rulebook Takes Over at Bell)"
+                ),
+                ("Arial", 8, "bold"),
+            )
+        return (
+            "🔒 PRE-MARKET FENCED OFF — ANY NEW POSITIONS WILL BE AUTO-FLATTENED UNTIL 9:30 AM",
+            ("Arial", 11, "bold"),
+            (
+                "OS Lock Cooldown Active  ·  '⚙ SETTINGS' unlocks when the cooldown timer finishes"
+                if live_cd_locked
+                else f"{live_trig_tag_5}Pre-Market Locked Until 9:30 AM ET  ·  Regular Hours (Card 5) Rulebook Takes Over at Opening Bell"
+            ),
+            ("Arial", 9, "bold"),
+        )
+
+    if n_cols <= 2:
+        return (
+            "🚨 [PREVIEW] BREACH MODE" if is_prev_sim else "🚨 DAILY BREACH MODE",
+            ("Arial", 10, "bold"),
+            (
+                "VISUAL PREVIEW · CLICK TO EXIT ✕"
+                if is_prev_sim
+                else (
+                    "OS LOCK TIMER ACTIVE"
+                    if live_cd_locked
+                    else "NEW TRADES AUTO-FLATTENED · RAISE LIMITS"
+                )
+            ),
+            ("Arial", 8, "bold"),
+        )
 
     if n_cols == 3:
         return (
@@ -103177,7 +104371,7 @@ def _sync_hud_settings_btn_state(btn_widget=None, is_flat_now=None):
         elif is_post_breach_force_flatten_active():
             s_txt = (
                 f"{s_ico} SETTINGS"
-                if is_committed_for_today()
+                if (is_committed_for_today() or is_pm_breach_fence_active())
                 else (
                     f"{s_ico} LIMITS"
                     if compact_set
@@ -104973,7 +106167,12 @@ def attach_hud_mute_tooltip(widget, hud_win):
                 config
             )
             if is_locked_down or breach_visual_sim_active:
-                if is_post_breach_force_flatten_active():
+                if is_pm_breach_fence_active() and not is_demo_mode_active():
+                    ld_txt = (
+                        f"PRE-MARKET BREACH FENCE ACTIVE ({format_dollar(st_pnl)} · {tier_short_tip}): "
+                        f"New tracked equity positions auto-flatten until 9:30 AM ET, when Regular Hours (Card 5) takes over."
+                    )
+                elif is_post_breach_force_flatten_active():
                     ld_txt = (
                         f"POST-BREACH FORCE-FLATTEN ACTIVE ({format_dollar(st_pnl)} · {tier_short_tip}): "
                         f"New tracked positions auto-flatten immediately! Raise {hint_tip} or Re-Zero in Settings."
@@ -105067,10 +106266,19 @@ def attach_hud_mute_tooltip(widget, hud_win):
                 if is_rth()
                 else "Extended Hours (Pre-Market & After-Hours)"
             )
+            pm_fence_tip_sfx = (
+                "   ·   PM Fence: ON → 9:30 AM"
+                if (
+                    config.get("enable_pm_breach_fence", False)
+                    and not config.get("alarms_only_mode", False)
+                    and _get_rulebook_window_tag() == "PRE_MARKET"
+                )
+                else ""
+            )
             sub_txt = (
                 f"Active Rulebook: {r_mode}   ·   "
                 f"Active Floor: {format_dollar(st_pnl)} ({tier_short_tip})   ·   "
-                f"Poll Interval: {config.get('poll_interval', 2)}s"
+                f"Poll Interval: {config.get('poll_interval', 2)}s{pm_fence_tip_sfx}"
             )
             tk.Label(
                 inner,
@@ -105299,6 +106507,8 @@ def reset_demo_sandbox_state(on_done=None):
     global _last_round_trip_close_ts, _pending_subpoll_consec_reason, _last_flat_rt_score_ctx
     global settled_realized_pnl, max_equity, daily_max_equity, daily_min_equity
     global win_trades, loss_trades, is_locked_down, active_breach_source, _active_breach_was_enforced
+    global pm_breach_fenced, _pending_pm_fence_rth_handover
+    global _pm_fence_930_cancel_retries, _pm_fence_930_defer_logged
     global last_breach_trigger_net_pnl, _breach_pin_rt_pending, _breach_pin_retired, _lock_from_presync_save
     global done_for_today, _done_red_was_enforced
     global committed_for_today, cooldown_active, cooldown_end_time
@@ -105373,6 +106583,10 @@ def reset_demo_sandbox_state(on_done=None):
         triggered_alarms.clear()
         _deferred_alarms.clear()
         is_locked_down = False
+        pm_breach_fenced = False
+        _pending_pm_fence_rth_handover = False
+        _pm_fence_930_cancel_retries = 0
+        _pm_fence_930_defer_logged = False
         active_breach_source = ""
         _active_breach_was_enforced = False
         last_breach_trigger_net_pnl = None
@@ -106164,6 +107378,8 @@ def open_demo_simulator_pad(parent_win=None, from_user_click=False):
         global start_equity, last_flat_equity, prev_flat_realized_pnl
         global settled_realized_pnl, max_equity, daily_max_equity, daily_min_equity
         global is_locked_down, _active_breach_was_enforced, done_for_today, _done_red_was_enforced, daily_breach_settings_prompted
+        global pm_breach_fenced, _pending_pm_fence_rth_handover
+        global _pm_fence_930_cancel_retries, _pm_fence_930_defer_logged
         global cooldown_active, cooldown_end_time, dry_run_lock_active, penalty_box_until
         global pending_halt_breach, active_non_breach_halted_syms, _notified_non_breach_halt_syms
         global alarm_active, last_alarm_reason, breach_visual_sim_active
@@ -106192,6 +107408,10 @@ def open_demo_simulator_pad(parent_win=None, from_user_click=False):
             dry_run_lock_active = False
             penalty_box_until = 0.0
             is_locked_down = False
+            pm_breach_fenced = False
+            _pending_pm_fence_rth_handover = False
+            _pm_fence_930_cancel_retries = 0
+            _pm_fence_930_defer_logged = False
             _active_breach_was_enforced = False
             done_for_today = False
             _done_red_was_enforced = False
